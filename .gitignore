@@ -1,0 +1,10 @@
+node_modules/
+.vein-dev.db*
+*.db
+*.db-wal
+*.db-shm
+.blood/
+.DS_Store
+sdk/dist/
+cli/dist/
+bin/

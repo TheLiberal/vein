@@ -1,0 +1,252 @@
+namespace vein
+
+// Durable execution worker: invokes registered app endpoints using the Inngest HTTP execution
+// protocol, processes 200 / 206 opcode streams / 4xx-5xx retries, and supports pull-syncing apps.
+// Crucially, the Store mutex is NEVER held during outbound HTTP calls, preventing deadlocks when
+// user functions call back into Vein (e.g. step.sendEvent or realtime publish).
+
+/// Build the JSON request body sent to an app endpoint for a single execution turn.
+pub fn build_execution_payload(run: RunRecord) -> str {
+    let steps_str = if run.steps_json.is_empty() { "{}" } else { run.steps_json.clone() }
+    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"env\":\"dev\",\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
+}
+
+/// Append `?fnId=...&stepId=step` (or `&fnId=...` if query exists) to `app_url`.
+pub fn build_invoke_url(app_url: str, fn_id: str) -> str {
+    let sep = if app_url.contains("?") { "&" } else { "?" }
+    "$app_url${sep}fnId=$fn_id&stepId=step"
+}
+
+/// Parse a `Retry-After` header value (integer seconds) into milliseconds.
+priv fn parse_retry_after_ms(raw: str) -> i64 {
+    let s = raw.trim()
+    let secs = try { std.num.parse_i64(s)? } catch { _ => 0 }
+    if secs > 0 { secs * 1_000 } else { 0 }
+}
+
+/// Execute one claimed run against its app HTTP endpoint and update durable state in `store_lock`.
+pub fn execute_run(
+    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+    run: RunRecord,
+    signing_key: str,
+) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let ts_now = now_ms()
+    let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
+    let payload = build_execution_payload(run.clone())
+    let sig = sign_request(signing_key, payload.clone(), ts_now / 1_000)
+
+    let req = try {
+        http.ClientRequest.post(invoke_url)
+            .with_json_body(payload)
+            .with_header("X-Inngest-Signature", sig)?
+            .with_header("X-Inngest-SDK", "vein:v0.1.0")?
+            .with_header("X-Inngest-Server-Kind", "dev")?
+            .with_header("X-Inngest-Run-Id", run.id.clone())?
+            .with_header("X-Inngest-Attempt", "${run.attempt}")?
+            .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 600_000 })
+    } catch {
+        _ => {
+            std.sync.Shared.with_mutex(store_lock, { mut st =>
+                let _ = try st.retry_or_fail_run(run.clone(), "Failed to build HTTP request", false, 0, ts_now)
+            })
+            return
+        }
+    }
+
+    // Outbound HTTP call runs WITHOUT holding store_lock!
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r
+        .Err(_) => {
+            let f_ms = now_ms()
+            std.sync.Shared.with_mutex(store_lock, { mut st =>
+                let _ = try st.retry_or_fail_run(run.clone(), "Failed to connect to app endpoint", false, 0, f_ms)
+            })
+            return
+        }
+    }
+
+    let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
+    let trimmed = body_str.trim()
+    let finish_ms = now_ms()
+
+    // 200 OK -> Run completed!
+    if resp.status == 200u16 {
+        let out_json = if trimmed.is_empty() { "null" } else { trimmed }
+        std.sync.Shared.with_mutex(store_lock, { mut st =>
+            let _ = try st.complete_run(run.id.clone(), out_json.clone(), finish_ms)
+        })
+        return
+    }
+
+    // 206 Partial Content -> Step generator opcodes!
+    if resp.status == 206u16 {
+        let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch {
+            _ => {
+                std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    let _ = try st.retry_or_fail_run(run.clone(), "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)
+                })
+                return
+            }
+        }
+        std.sync.Shared.with_mutex(store_lock, { mut st =>
+            match parsed {
+                .List { items } => {
+                    if items.len() == 0 {
+                        let _ = try st.complete_run(run.id.clone(), "null", finish_ms)
+                    } else {
+                        for i in 0..items.len() {
+                            let op_obj = items[i].clone()
+                            let op_kind = match op_obj.get_view("op") {
+                                .Some(v) => v.as_str() ?? ""
+                                .None => ""
+                            }
+                            let step_id = match op_obj.get_view("id") {
+                                .Some(v) => v.as_str() ?? ""
+                                .None => ""
+                            }
+
+                            if op_kind == "StepRun" || op_kind == "Step" {
+                                let data_val = match op_obj.get_view("data") {
+                                    .Some(v) => { let own = v.to_owned(); "$own" }
+                                    .None => "null"
+                                }
+                                let _ = try st.save_step_and_requeue(run.id.clone(), step_id, data_val, finish_ms)
+                            } else if op_kind == "Sleep" {
+                                let dur_str = match op_obj.get_view("opts") {
+                                    .Some(ov) => match ov.get_view("duration") {
+                                        .Some(dv) => dv.as_str() ?? "0s"
+                                        .None => "0s"
+                                    }
+                                    .None => "0s"
+                                }
+                                let wake_ms = if dur_str.contains("T") && dur_str.contains("-") {
+                                    try { parse_iso8601_ms(dur_str)? } catch { _ => finish_ms }
+                                } else {
+                                    let delta = try { parse_duration_ms(dur_str)? } catch { _ => 0 }
+                                    finish_ms + delta
+                                }
+                                let _ = try st.sleep_run(run.id.clone(), step_id, wake_ms)
+                                break
+                            } else if op_kind == "WaitForEvent" {
+                                let ev_name = match op_obj.get_view("opts") {
+                                    .Some(ov) => match ov.get_view("event") {
+                                        .Some(v) => v.as_str() ?? ""
+                                        .None => ""
+                                    }
+                                    .None => ""
+                                }
+                                let if_expr = match op_obj.get_view("opts") {
+                                    .Some(ov) => match ov.get_view("if") {
+                                        .Some(v) => v.as_str() ?? ""
+                                        .None => ""
+                                    }
+                                    .None => ""
+                                }
+                                let timeout_str = match op_obj.get_view("opts") {
+                                    .Some(ov) => match ov.get_view("timeout") {
+                                        .Some(v) => v.as_str() ?? "1h"
+                                        .None => "1h"
+                                    }
+                                    .None => "1h"
+                                }
+                                let timeout_ms = try { parse_duration_ms(timeout_str)? } catch { _ => 3_600_000 }
+                                let _ = try st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)
+                                break
+                            } else if op_kind == "InvokeFunction" {
+                                let target_fn = match op_obj.get_view("opts") {
+                                    .Some(ov) => match ov.get_view("function_id") {
+                                        .Some(v) => v.as_str() ?? ""
+                                        .None => ""
+                                    }
+                                    .None => ""
+                                }
+                                let payload_data = match op_obj.get_view("opts") {
+                                    .Some(ov) => match ov.get_view("payload") {
+                                        .Some(pv) => match pv.get_view("data") {
+                                            .Some(dv) => { let own = dv.to_owned(); "$own" }
+                                            .None => "{}"
+                                        }
+                                        .None => "{}"
+                                    }
+                                    .None => "{}"
+                                }
+                                let _ = try st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)
+                                break
+                            } else if op_kind == "StepError" {
+                                let err_msg = match op_obj.get_view("error") {
+                                    .Some(ev) => match ev.get_view("message") {
+                                        .Some(mv) => mv.as_str() ?? "Step error"
+                                        .None => "Step error"
+                                    }
+                                    .None => "Step error"
+                                }
+                                let no_retry = match resp.headers.get("x-inngest-no-retry") {
+                                    .Some(v) => v == "true"
+                                    .None => false
+                                }
+                                let _ = try st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)
+                                break
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let _ = try st.complete_run(run.id.clone(), trimmed.clone(), finish_ms)
+                }
+            }
+        })
+        return
+    }
+
+    // 4xx / 5xx -> Failure or Retry
+    let no_retry = match resp.headers.get("x-inngest-no-retry") {
+        .Some(v) => v == "true"
+        .None => resp.status == 400u16 || resp.status == 401u16 || resp.status == 403u16 || resp.status == 404u16
+    }
+    let retry_after_ms = match resp.headers.get("retry-after") {
+        .Some(v) => parse_retry_after_ms(v)
+        .None => 0
+    }
+    let err_msg = if trimmed.is_empty() {
+        "HTTP ${resp.status} from app endpoint"
+    } else {
+        trimmed
+    }
+    std.sync.Shared.with_mutex(store_lock, { mut st =>
+        let _ = try st.retry_or_fail_run(run.clone(), err_msg.clone(), no_retry, retry_after_ms, finish_ms)
+    })
+}
+
+/// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
+/// Returns number of functions registered if the app responded with a registration payload.
+pub fn sync_app_url(
+    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+    app_url: str,
+    signing_key: str,
+) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let ts_now = now_ms()
+    let sig = sign_request(signing_key, "", ts_now / 1_000)
+    let req = try {
+        http.ClientRequest.put(app_url.clone())
+            .with_header("X-Inngest-Signature", sig)?
+            .with_header("X-Inngest-Server-Kind", "dev")?
+            .with_header("X-Vein-Pull-Sync", "1")?
+            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
+    } catch {
+        _ => return 0
+    }
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r
+        .Err(_) => return 0
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
+        if body.contains("functions") {
+            return std.sync.Shared.with_mutex(store_lock, { mut st =>
+                try { st.register_app(body.clone(), ts_now)? } catch { _ => 0 }
+            })
+        }
+    }
+    0
+}

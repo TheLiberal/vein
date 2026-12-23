@@ -1,0 +1,15 @@
+services:
+  vein:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8288:8288"
+    volumes:
+      - vein-data:/data
+    environment:
+      - INNGEST_SIGNING_KEY=${INNGEST_SIGNING_KEY:-signkey-prod-change-me}
+    restart: unless-stopped
+
+volumes:
+  vein-data:

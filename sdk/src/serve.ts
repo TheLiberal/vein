@@ -1,0 +1,353 @@
+import type { Inngest } from "./client.js";
+import {
+  internalEvents,
+  NonRetriableError,
+  RetryAfterError,
+  StepInterrupt,
+} from "./errors.js";
+import type { InngestFunction } from "./function.js";
+import { createStepTools } from "./step.js";
+import type { EventPayload, MiddlewareRunHooks } from "./types.js";
+
+export interface ServeHandlerOptions {
+  client: Inngest.Any;
+  functions: readonly InngestFunction.Any[];
+  servePath?: string;
+  serveHost?: string;
+  signingKey?: string;
+  streaming?: "allow" | "force" | false;
+  logLevel?: "fatal" | "error" | "warn" | "info" | "debug" | "silent";
+}
+
+function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
+  if (retryAfter instanceof Date) {
+    return String(Math.max(1, Math.ceil((retryAfter.getTime() - Date.now()) / 1000)));
+  }
+  if (typeof retryAfter === "number") {
+    return String(Math.max(1, Math.ceil(retryAfter)));
+  }
+  const m = String(retryAfter).trim().match(/^(\d+)(ms|s|m|h|d)?$/);
+  if (m) {
+    const n = Number(m[1]);
+    const unit = m[2] ?? "s";
+    if (unit === "ms") return String(Math.max(1, Math.ceil(n / 1000)));
+    if (unit === "s") return String(n);
+    if (unit === "m") return String(n * 60);
+    if (unit === "h") return String(n * 3600);
+    if (unit === "d") return String(n * 86400);
+  }
+  return "60";
+}
+
+export function createServeHandler(opts: ServeHandlerOptions) {
+  const { client, functions } = opts;
+
+  // Build fast O(1) lookup table by full ID and raw slug
+  const fnMap = new Map<string, InngestFunction.Any>();
+  for (const fn of functions) {
+    fnMap.set(fn.id(client.id), fn);
+    fnMap.set(fn.id(), fn);
+  }
+
+  function resolveAppUrl(req: Request): string {
+    const u = new URL(req.url);
+    const host = opts.serveHost ?? `${u.protocol}//${u.host}`;
+    const path = opts.servePath ?? u.pathname;
+    return `${host.replace(/\/$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
+  }
+
+  function buildRegistrationPayload(appUrl: string) {
+    return {
+      appName: client.id,
+      url: appUrl,
+      appVersion: client.appVersion ?? "",
+      env: client.env ?? "",
+      framework: "vein-fetch",
+      sdk: "vein:v0.1.0",
+      deployType: "ping",
+      functions: functions.map((fn) => fn.getConfig(client.id, appUrl)),
+    };
+  }
+
+  async function handleGet(req: Request): Promise<Response> {
+    const appUrl = resolveAppUrl(req);
+    return Response.json(
+      {
+        function_count: functions.length,
+        has_event_key: Boolean(client.getEventKey()),
+        has_signing_key: Boolean(
+          opts.signingKey ?? (globalThis as any).process?.env?.INNGEST_SIGNING_KEY
+        ),
+        mode: client.isDev ? "dev" : "cloud",
+        schema_version: "2024-05-24",
+        sdk_language: "ts",
+        sdk_version: "vein-0.1.0",
+        app_id: client.id,
+        url: appUrl,
+      },
+      {
+        status: 200,
+        headers: {
+          "X-Inngest-SDK": "vein:v0.1.0",
+          "X-Vein-SDK": "0.1.0",
+        },
+      }
+    );
+  }
+
+  async function handlePut(req: Request): Promise<Response> {
+    const appUrl = resolveAppUrl(req);
+    const payload = buildRegistrationPayload(appUrl);
+
+    // Push registration to Vein engine unless Vein itself initiated this pull-sync
+    const isPullSync = req.headers.get("x-vein-pull-sync") === "1";
+    const baseUrl = client.getBaseUrl();
+    if (baseUrl && !isPullSync) {
+      try {
+        await globalThis.fetch(`${baseUrl}/fn/register`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Inngest-SDK": "vein:v0.1.0",
+          },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        // Non-fatal if Vein engine pulled via PUT and will read our response body directly
+      }
+    }
+
+    return Response.json(payload, {
+      status: 200,
+      headers: {
+        "X-Inngest-SDK": "vein:v0.1.0",
+      },
+    });
+  }
+
+  async function handlePost(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const fnId = url.searchParams.get("fnId") ?? "";
+    const fn = fnMap.get(fnId);
+
+    if (!fn) {
+      return Response.json(
+        { error: `Function '${fnId}' not found` },
+        { status: 404, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
+
+    let body: {
+      event: EventPayload;
+      events?: EventPayload[];
+      steps?: Record<string, any>;
+      ctx?: {
+        fn_id?: string;
+        run_id?: string;
+        attempt?: number;
+        max_attempts?: number;
+      };
+    };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return Response.json(
+        { error: "Invalid JSON body" },
+        { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
+
+    const event = body.event;
+    const events = body.events && body.events.length > 0 ? body.events : [event];
+    const memoizedSteps = body.steps ?? {};
+    const runId = body.ctx?.run_id ?? req.headers.get("x-inngest-run-id") ?? "";
+    const attempt =
+      body.ctx?.attempt ?? Number(req.headers.get("x-inngest-attempt") ?? 0);
+    const maxAttempts =
+      body.ctx?.max_attempts ??
+      (req.headers.get("x-inngest-max-attempts")
+        ? Number(req.headers.get("x-inngest-max-attempts"))
+        : (fn.opts.retries ?? 3) + 1);
+
+    const step = createStepTools({
+      memoizedSteps,
+      sendEvents: (payloads) => client.send(payloads),
+      appId: client.id,
+    });
+
+    const isOwnFailure =
+      event?.name === internalEvents.FunctionFailed &&
+      typeof fn.opts.onFailure === "function" &&
+      event?.data?.function_id === fn.id(client.id);
+
+    let runCtx: Record<string, any> = {
+      event,
+      events,
+      step,
+      logger: client.logger,
+      runId,
+      attempt,
+      maxAttempts,
+      ...(isOwnFailure
+        ? {
+            error: Object.assign(
+              new Error(event?.data?.error?.message ?? "Function failed"),
+              {
+                name: event?.data?.error?.name ?? "Error",
+                stack: event?.data?.error?.stack,
+              }
+            ),
+          }
+        : {}),
+    };
+
+    // Initialize all middleware (client-level + function-level)
+    const allMiddleware = [...client.middleware, ...(fn.opts.middleware ?? [])];
+    const runHooksList: MiddlewareRunHooks[] = [];
+
+    for (const mw of allMiddleware) {
+      const reg = await mw.init({ client, fn });
+      if (reg.onFunctionRun) {
+        const hooks = await reg.onFunctionRun({
+          ctx: runCtx as any,
+          fn,
+          steps: memoizedSteps,
+          reqArgs: [req],
+        });
+        runHooksList.push(hooks);
+      }
+    }
+
+    // transformInput
+    for (const hooks of runHooksList) {
+      if (hooks.transformInput) {
+        const transformed = await hooks.transformInput({
+          ctx: runCtx,
+          fn,
+          steps: memoizedSteps,
+        });
+        if (transformed?.ctx) {
+          runCtx = { ...runCtx, ...transformed.ctx };
+        }
+      }
+    }
+
+    for (const hooks of runHooksList) {
+      if (hooks.beforeExecution) await hooks.beforeExecution();
+    }
+
+    let resultData: any = undefined;
+    let resultError: any = undefined;
+    let interrupt: StepInterrupt | undefined = undefined;
+
+    try {
+      const targetHandler = isOwnFailure ? fn.opts.onFailure! : fn.fn;
+      resultData = await targetHandler(runCtx);
+    } catch (err) {
+      if (err instanceof StepInterrupt) {
+        interrupt = err;
+      } else {
+        resultError = err;
+      }
+    }
+
+    for (const hooks of runHooksList) {
+      if (hooks.afterExecution) await hooks.afterExecution();
+    }
+
+    // If a durable step interrupted execution, return 206 with opcodes immediately
+    if (interrupt) {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Inngest-SDK": "vein:v0.1.0",
+      };
+      if (interrupt.noRetry) {
+        headers["X-Inngest-No-Retry"] = "true";
+      }
+      for (const hooks of runHooksList) {
+        if (hooks.beforeResponse) await hooks.beforeResponse();
+      }
+      return new Response(JSON.stringify(interrupt.opcodes), {
+        status: 206,
+        headers,
+      });
+    }
+
+    // Run transformOutput hooks (e.g. error classification, Sentry, logging)
+    let resultBox: { data?: any; error?: any } = {
+      data: resultData,
+      error: resultError,
+    };
+    for (const hooks of runHooksList) {
+      if (hooks.transformOutput) {
+        const transformed = await hooks.transformOutput({ result: resultBox });
+        if (transformed?.result) {
+          resultBox = { ...resultBox, ...transformed.result };
+        }
+      }
+    }
+
+    for (const hooks of runHooksList) {
+      if (hooks.finished) {
+        await hooks.finished({ result: resultBox });
+      }
+    }
+
+    for (const hooks of runHooksList) {
+      if (hooks.beforeResponse) {
+        await hooks.beforeResponse();
+      }
+    }
+
+    if (resultBox.error !== undefined) {
+      const err = resultBox.error;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Inngest-SDK": "vein:v0.1.0",
+      };
+      let status = 500;
+      if (
+        err instanceof NonRetriableError ||
+        (err instanceof Error && (err as any).noRetry === true)
+      ) {
+        status = 400;
+        headers["X-Inngest-No-Retry"] = "true";
+      } else if (err instanceof RetryAfterError || (err instanceof Error && err.name === "RetryAfterError")) {
+        status = 500;
+        headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? 60);
+      }
+
+      const payload =
+        err instanceof Error
+          ? { name: err.name, message: err.message, stack: err.stack }
+          : { name: "Error", message: String(err) };
+
+      return new Response(JSON.stringify(payload), { status, headers });
+    }
+
+    return new Response(
+      JSON.stringify(resultBox.data === undefined ? null : resultBox.data),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Inngest-SDK": "vein:v0.1.0",
+        },
+      }
+    );
+  }
+
+  return {
+    GET: handleGet,
+    POST: handlePost,
+    PUT: handlePut,
+    fetch: (req: Request) => {
+      if (req.method === "GET") return handleGet(req);
+      if (req.method === "PUT") return handlePut(req);
+      if (req.method === "POST") return handlePost(req);
+      return new Response("Method Not Allowed", { status: 405 });
+    },
+  };
+}
+
+export const serve = createServeHandler;

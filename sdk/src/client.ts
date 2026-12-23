@@ -1,0 +1,208 @@
+import { InngestFunction } from "./function.js";
+import type { InngestMiddleware } from "./middleware.js";
+import type {
+  BaseHandlerCtx,
+  ClientOptions,
+  EventPayload,
+  EventsFromRecord,
+  FailureEventArgs,
+  FailureEventPayload,
+  FunctionOptions,
+  Logger,
+  MergeCtx,
+  MiddlewareCtx,
+  TriggerOptions,
+} from "./types.js";
+
+const defaultLogger: Logger = {
+  info: (...args) => console.info(...args),
+  warn: (...args) => console.warn(...args),
+  error: (...args) => console.error(...args),
+  debug: (...args) => console.debug(...args),
+};
+
+export class EventSchemas {
+  public fromRecord<T extends Record<string, any>>(): EventsFromRecord<T> {
+    return {} as EventsFromRecord<T>;
+  }
+
+  public fromZod<T extends Record<string, any>>(_schemas: T): Record<string, EventPayload> {
+    return {} as Record<string, EventPayload>;
+  }
+
+  public fromUnion<T extends EventPayload>(): Record<string, T> {
+    return {} as Record<string, T>;
+  }
+}
+
+type TriggerEvent<TTrigger, TEvents extends Record<string, EventPayload>> =
+  TTrigger extends { event: infer E extends string }
+    ? E extends keyof TEvents
+      ? TEvents[E]
+      : EventPayload & { name: E }
+    : EventPayload;
+
+export class Inngest<
+  TMiddleware extends readonly InngestMiddleware.Any[] | undefined = undefined,
+  TEvents extends Record<string, EventPayload> = Record<string, EventPayload>,
+  TResolvedCtx extends Record<string, any> = MiddlewareCtx<TMiddleware>,
+> {
+  public readonly id: string;
+  public readonly name: string;
+  public readonly appVersion?: string;
+  public readonly env?: string;
+  public readonly isDev: boolean;
+  public readonly logger: Logger;
+  public readonly middleware: readonly InngestMiddleware.Any[];
+  private eventKey: string;
+  private baseUrl: string;
+  private readonly fetchImpl: typeof globalThis.fetch;
+
+  constructor(opts: ClientOptions<TMiddleware, any>) {
+    this.id = opts.id;
+    this.name = opts.name ?? opts.id;
+    this.appVersion = opts.appVersion;
+    this.env = opts.env;
+    const procEnv: Record<string, string | undefined> | undefined = (
+      globalThis as any
+    ).process?.env;
+    this.isDev = Boolean(
+      opts.isDev ??
+        (procEnv?.INNGEST_DEV === "1" ||
+          procEnv?.INNGEST_DEV === "true" ||
+          procEnv?.VEIN_DEV === "1")
+    );
+    this.eventKey =
+      opts.eventKey ??
+      procEnv?.VEIN_EVENT_KEY ??
+      procEnv?.INNGEST_EVENT_KEY ??
+      "local";
+    this.baseUrl = (
+      opts.baseUrl ??
+      procEnv?.VEIN_BASE_URL ??
+      procEnv?.INNGEST_BASE_URL ??
+      "http://127.0.0.1:8288"
+    ).replace(/\/$/, "");
+    this.logger = opts.logger ?? defaultLogger;
+    this.middleware = opts.middleware ?? [];
+    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  public setEventKey(eventKey: string): void {
+    this.eventKey = eventKey;
+  }
+
+  public getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  public getEventKey(): string {
+    return this.eventKey;
+  }
+
+  public createFunction<
+    TTrigger extends TriggerOptions | readonly TriggerOptions[],
+    THandler extends (
+      ctx: MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>
+    ) => any,
+    TFailureHandler extends (
+      ctx: Omit<
+        MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>,
+        "event"
+      > &
+        FailureEventArgs<TriggerEvent<TTrigger, TEvents>>
+    ) => any = (
+      ctx: Omit<
+        MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>,
+        "event"
+      > &
+        FailureEventArgs<TriggerEvent<TTrigger, TEvents>>
+    ) => any,
+  >(
+    options: FunctionOptions<TFailureHandler>,
+    trigger: TTrigger,
+    handler: THandler
+  ): InngestFunction<
+    FunctionOptions<TFailureHandler>,
+    THandler,
+    TFailureHandler,
+    this,
+    TMiddleware extends readonly InngestMiddleware.Any[] ? TMiddleware : readonly InngestMiddleware.Any[],
+    TTrigger extends readonly TriggerOptions[] ? TTrigger : [TTrigger & TriggerOptions]
+  > {
+    const normalizedOpts = (
+      typeof options === "string" ? { id: options } : options
+    ) as FunctionOptions<TFailureHandler>;
+    const normalizedTriggers = (
+      Array.isArray(trigger) ? trigger : [trigger]
+    ) as TTrigger extends readonly TriggerOptions[] ? TTrigger : [TTrigger & TriggerOptions];
+
+    return new InngestFunction(
+      this,
+      normalizedOpts,
+      normalizedTriggers,
+      handler
+    );
+  }
+
+  public async send(
+    payload: EventPayload | EventPayload[]
+  ): Promise<{ ids: string[] }> {
+    let payloads: EventPayload[] = Array.isArray(payload)
+      ? payload.map((p) => ({ ...p }))
+      : [{ ...payload }];
+
+    // Run onSendEvent middleware hooks
+    const initializedSendHooks: Array<
+      Awaited<ReturnType<NonNullable<Awaited<ReturnType<InngestMiddleware.Any["init"]>>["onSendEvent"]>>>
+    > = [];
+
+    for (const mw of this.middleware) {
+      const reg = await mw.init({ client: this });
+      if (reg.onSendEvent) {
+        const hooks = await reg.onSendEvent();
+        initializedSendHooks.push(hooks);
+        if (hooks.transformInput) {
+          const transformed = await hooks.transformInput({ payloads });
+          if (transformed?.payloads) {
+            payloads = transformed.payloads;
+          }
+        }
+      }
+    }
+
+    const url = `${this.baseUrl}/e/${encodeURIComponent(this.eventKey || "local")}`;
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Inngest-SDK": "vein:v0.1.0",
+      },
+      body: JSON.stringify(payloads),
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`Vein event send failed (${res.status}): ${text}`);
+    }
+
+    const result = (await res.json()) as { ids: string[]; status?: number };
+
+    for (const hooks of initializedSendHooks) {
+      if (hooks.transformOutput) {
+        await hooks.transformOutput({ result });
+      }
+    }
+
+    return { ids: result.ids ?? [] };
+  }
+}
+
+export namespace Inngest {
+  export type Any = Inngest<any, any>;
+  export type CreateFunction<TClient extends Inngest.Any = Inngest.Any> =
+    TClient["createFunction"];
+}
+
+export const fetch: typeof globalThis.fetch = (...args) =>
+  globalThis.fetch(...args);

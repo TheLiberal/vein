@@ -1,0 +1,16 @@
+[Unit]
+Description=Vein Durable Execution Engine (Blood)
+After=network.target
+
+[Service]
+Type=simple
+User=vein
+Group=vein
+WorkingDirectory=/var/lib/vein
+ExecStart=/usr/local/bin/vein --port 8288 --db /var/lib/vein/vein.db --poll-ms 15 --signing-key ${VEIN_SIGNING_KEY}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

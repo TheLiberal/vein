@@ -1,0 +1,12 @@
+{
+  "name": "vein-example-human-approvals",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun src/server.ts"
+  },
+  "dependencies": {
+    "vein-sdk": "file:../../sdk"
+  }
+}

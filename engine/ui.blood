@@ -1,0 +1,130 @@
+namespace vein
+
+/// Built-in zero-dependency dark-mode Vein Inspector UI served at `GET /`.
+pub fn inspector_html() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Vein — Durable Execution Inspector</title>
+<style>
+  :root {
+    --bg: #08080a; --panel: #101014; --border: #1f1f26;
+    --text: #eae6df; --muted: #8a8792; --red: #ff3b30;
+    --green: #10b981; --amber: #f59e0b; --blue: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px; line-height: 1.5;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 24px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #0d0d11 0%, #08080a 100%);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.08em; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--red); box-shadow: 0 0 10px var(--red); }
+  .badge { font-size: 11px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); }
+  main { max-width: 1280px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .metric { font-size: 26px; font-weight: 700; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; }
+  .pill { padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+  .COMPLETED { background: rgba(16,185,129,.15); color: var(--green); }
+  .RUNNING, .QUEUED { background: rgba(59,130,246,.15); color: var(--blue); }
+  .SLEEPING, .WAITING, .DEBOUNCING { background: rgba(245,158,11,.15); color: var(--amber); }
+  .FAILED, .CANCELLED { background: rgba(255,59,48,.15); color: var(--red); }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input, button {
+    background: #14141a; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 11px; font-family: inherit; font-size: 12px;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button.primary { background: var(--red); border-color: var(--red); color: #fff; }
+  button:hover { opacity: 0.9; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span>VEIN <span class="badge">BLOOD ENGINE</span></div>
+  <div class="toolbar">
+    <input id="syncUrl" placeholder="http://localhost:3000/api/inngest" style="width:270px" />
+    <button onclick="syncApp()">Sync App</button>
+    <button class="primary" onclick="refresh()">Refresh</button>
+  </div>
+</header>
+<main>
+  <div class="stats">
+    <div class="card"><h3>Apps</h3><div class="metric" id="s-apps">0</div></div>
+    <div class="card"><h3>Functions</h3><div class="metric" id="s-fns">0</div></div>
+    <div class="card"><h3>Events</h3><div class="metric" id="s-evs">0</div></div>
+    <div class="card"><h3>Completed</h3><div class="metric" style="color:var(--green)" id="s-ok">0</div></div>
+    <div class="card"><h3>In Flight</h3><div class="metric" style="color:var(--amber)" id="s-q">0</div></div>
+    <div class="card"><h3>Failed</h3><div class="metric" style="color:var(--red)" id="s-fail">0</div></div>
+  </div>
+  <div class="card">
+    <h3>Send Test Event</h3>
+    <div class="toolbar">
+      <input id="evName" value="demo/hello" style="width:220px" />
+      <input id="evData" value='{"message":"hello from vein"}' style="flex:1;min-width:240px" />
+      <button class="primary" onclick="sendEvent()">Emit Event</button>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="card">
+      <h3>Recent Runs</h3>
+      <table><thead><tr><th>Function</th><th>Status</th><th>Attempt</th><th>ID</th></tr></thead><tbody id="runs"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Registered Functions</h3>
+      <table><thead><tr><th>ID</th><th>App</th><th>Retries</th></tr></thead><tbody id="fns"></tbody></table>
+    </div>
+  </div>
+</main>
+<script>
+async function refresh() {
+  const [st, runs, fns] = await Promise.all([
+    fetch('/health').then(r => r.json()),
+    fetch('/v1/runs').then(r => r.json()),
+    fetch('/v1/functions').then(r => r.json()),
+  ]);
+  document.getElementById('s-apps').textContent = st.apps;
+  document.getElementById('s-fns').textContent = st.functions;
+  document.getElementById('s-evs').textContent = st.events;
+  document.getElementById('s-ok').textContent = st.runs.completed;
+  document.getElementById('s-q').textContent = st.runs.queued + st.runs.running;
+  document.getElementById('s-fail').textContent = st.runs.failed;
+  document.getElementById('runs').innerHTML = (runs.data || []).slice(0, 25).map(r =>
+    `<tr><td>${r.functionId}</td><td><span class="pill ${r.status}">${r.status}</span></td><td>${r.attempt}/${r.maxAttempts}</td><td style="color:var(--muted)">${r.id.slice(0,12)}</td></tr>`
+  ).join('');
+  document.getElementById('fns').innerHTML = (fns.data || []).slice(0, 50).map(f =>
+    `<tr><td>${f.id}</td><td style="color:var(--muted)">${f.appId}</td><td>${f.retries}</td></tr>`
+  ).join('');
+}
+async function syncApp() {
+  const url = document.getElementById('syncUrl').value.trim();
+  if (!url) return;
+  await fetch('/api/v1/apps/sync', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ url }) });
+  refresh();
+}
+async function sendEvent() {
+  const name = document.getElementById('evName').value.trim();
+  const data = JSON.parse(document.getElementById('evData').value || '{}');
+  await fetch('/e/local', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ name, data }) });
+  setTimeout(refresh, 200);
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>"#
+}
