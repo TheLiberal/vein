@@ -26,18 +26,29 @@
   - Built-in dark-mode Inspector UI at `http://localhost:8288/`
 - **AI-Native MCP Server (`vein mcp`):** 14 MCP tools + 3 live resources so Claude Code, Cursor, Codex, and Antigravity can inspect step traces, emit test events, sync apps, and replay failed runs directly.
 
-## Quick Start
+## Quick Start (Zero Blood Install Required)
 
 ```bash
-# 1. Build the native Blood engine
-cd engine && blood build vein.main -o ../bin/vein --release
+# 1. Swap the SDK (zero code changes)
+bun add inngest@npm:@vein-dev/sdk
 
-# 2. Start Vein locally (replaces `inngest-cli dev` & Docker)
-./bin/vein --port 8288 --db .vein-dev.db
+# 2. Local dev (auto-downloads SHA-256 verified native binary)
+npx @vein-dev/cli dev
 
 # 3. Open the built-in Inspector UI
 open http://127.0.0.1:8288/
 ```
+
+## One-Click Self-Hosting
+
+- **Render (1-Click Blueprint):** [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/TheLiberal/vein)
+- **Fly.io:** `fly launch --config deploy/fly.toml` (pulls `ghcr.io/theliberal/vein:latest`, NVMe volume + auto-TLS)
+- **Docker Compose:** `VEIN_SIGNING_KEY=$(openssl rand -hex 32) docker compose -f deploy/docker-compose.yml up -d`
+- **Ubuntu/Debian VPS (auto-HTTPS + systemd + random secrets):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/deploy/vps-setup.sh | sudo sh -s -- vein.yourdomain.com
+  ```
+- **Zero-config S3/R2 WAL backups:** set `VEIN_BACKUP_S3_URL=s3://your-bucket/vein.db` (+ AWS/R2 creds) and the container automatically restores on boot and streams SQLite WAL every 1s via Litestream.
 
 ## Monorepo Layout
 

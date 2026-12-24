@@ -138,10 +138,12 @@ jobs:
     env:
       VEIN_VERSION: ${{ inputs.version }}
     steps:
-      - name: Checkout Dockerfile
+      - name: Checkout Dockerfile & entrypoint
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          sparse-checkout: /deploy/Dockerfile
+          sparse-checkout: |
+            /deploy/Dockerfile
+            /deploy/entrypoint.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -154,11 +156,12 @@ jobs:
       - name: Prepare multi-arch build context
         run: |
           set -euo pipefail
-          mkdir -p ctx/amd64 ctx/arm64
+          mkdir -p ctx/amd64 ctx/arm64 ctx/deploy
           cp deploy/Dockerfile ctx/Dockerfile
+          cp deploy/entrypoint.sh ctx/deploy/entrypoint.sh
           cp "$RUNNER_TEMP/docker-bins/bin-linux-x86_64/vein" ctx/amd64/vein
           cp "$RUNNER_TEMP/docker-bins/bin-linux-arm64/vein" ctx/arm64/vein
-          chmod 755 ctx/amd64/vein ctx/arm64/vein
+          chmod 755 ctx/amd64/vein ctx/arm64/vein ctx/deploy/entrypoint.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0

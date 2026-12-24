@@ -1,0 +1,32 @@
+# One-click Render Blueprint for Vein (Blood Durable Execution Engine)
+# Deploy URL: https://render.com/deploy?repo=https://github.com/TheLiberal/vein
+services:
+  - type: web
+    name: vein-engine
+    runtime: image
+    image:
+      url: ghcr.io/theliberal/vein:latest
+    plan: starter
+    region: virginia
+    healthCheckPath: /healthz
+    disk:
+      name: vein-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: VEIN_PORT
+        value: "8288"
+      - key: VEIN_DB
+        value: "/data/vein.db"
+      - key: VEIN_SYNC_MODE
+        value: "full"
+      - key: VEIN_PROD
+        value: "true"
+      - key: VEIN_SIGNING_KEY
+        generateValue: true
+      - key: VEIN_EVENT_KEY
+        generateValue: true
+      - key: VEIN_ADMIN_TOKEN
+        generateValue: true
+      - key: VEIN_BACKUP_S3_URL
+        sync: false
