@@ -3,253 +3,814 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VEIN — Zero-GC Durable Execution, Written in Blood</title>
-<meta name="description" content="Drop-in replacement for Inngest written in Blood. Single 7 MB binary, embedded SQLite WAL, 2.77x fewer TypeScript instantiations, built-in Inspector UI, CLI, and 12-tool MCP server." />
+<title>VEIN — Drop-in Inngest Replacement. Written in Blood. Zero GC.</title>
+<meta name="description" content="Drop-in Inngest replacement written in Blood. Single 7.1–7.7 MB zero-GC binary, embedded SQLite WAL, -63.9% TypeScript instantiations, 198 runs/sec Linux ARM64 soak, built-in Inspector UI, CLI, and 14-tool MCP server." />
 <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+<link rel="icon" href="./img/favicon-64.png" type="image/png" sizes="64x64" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
 <style>
   :root {
     --bg: #070709;
-    --surface: #0e0e13;
-    --surface-2: #14141c;
-    --border: #20202b;
-    --border-bright: #323244;
-    --text: #ece8e0;
-    --muted: #8c8996;
-    --red: #ff3b30;
-    --red-dim: rgba(255, 59, 48, 0.14);
+    --bg-deep: #0b0b0f;
+    --glass: linear-gradient(155deg, rgba(22, 22, 30, 0.72) 0%, rgba(11, 11, 16, 0.62) 100%);
+    --glass-strong: linear-gradient(155deg, rgba(28, 25, 34, 0.84) 0%, rgba(12, 12, 18, 0.78) 100%);
+    --glass-crimson: linear-gradient(155deg, rgba(48, 15, 20, 0.56) 0%, rgba(14, 11, 15, 0.74) 100%);
+    --border: rgba(255, 255, 255, 0.085);
+    --border-bright: rgba(255, 255, 255, 0.16);
+    --border-crimson: rgba(239, 68, 68, 0.38);
+    --specular: inset 0 1px 0 rgba(255, 255, 255, 0.11);
+    --text: #f4f1ea;
+    --muted: #9b96a3;
+    --muted-2: #6f6a78;
+    --crimson: #dc2626;
+    --red: #ef4444;
+    --vermilion: #ff3b30;
+    --red-dim: rgba(220, 38, 38, 0.16);
     --green: #10b981;
     --green-dim: rgba(16, 185, 129, 0.14);
     --amber: #f59e0b;
     --amber-dim: rgba(245, 158, 11, 0.14);
-    --mono: 'JetBrains Mono', ui-monospace, monospace;
-    --sans: 'Space Grotesk', system-ui, sans-serif;
+    --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --sans: 'Space Grotesk', system-ui, -apple-system, sans-serif;
     --serif: 'Instrument Serif', Georgia, serif;
+    --radius: 16px;
+    --radius-sm: 10px;
   }
-  * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font-family: var(--sans); line-height: 1.55;
-    background-image:
-      linear-gradient(to right, rgba(255,255,255,0.025) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(255,255,255,0.025) 1px, transparent 1px);
-    background-size: 48px 48px;
-  }
-  a { color: inherit; text-decoration: none; }
-  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
 
-  /* Nav */
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; background: var(--bg); }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.58;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+    background-image:
+      radial-gradient(ellipse 75% 45% at 72% 8%, rgba(220, 38, 38, 0.15), transparent 65%),
+      radial-gradient(ellipse 55% 40% at 15% 42%, rgba(185, 28, 28, 0.08), transparent 70%),
+      radial-gradient(ellipse 65% 45% at 80% 78%, rgba(220, 38, 38, 0.09), transparent 70%),
+      linear-gradient(to right, rgba(255, 255, 255, 0.018) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 100% 100%, 56px 56px, 56px 56px;
+  }
+
+  a { color: inherit; text-decoration: none; }
+  code {
+    font-family: var(--mono);
+    font-size: 0.88em;
+    background: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: #f8f5ef;
+  }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 0 24px; position: relative; z-index: 2; }
+
+  /* Smoked Glass Surface Primitive */
+  .glass {
+    background: var(--glass);
+    backdrop-filter: blur(20px) saturate(135%);
+    -webkit-backdrop-filter: blur(20px) saturate(135%);
+    border: 1px solid var(--border);
+    box-shadow: var(--specular), 0 20px 50px rgba(0, 0, 0, 0.45);
+    border-radius: var(--radius);
+    position: relative;
+    transition: border-color .22s ease, transform .22s ease, box-shadow .22s ease;
+  }
+  .glass::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(125deg, rgba(255, 255, 255, 0.055) 0%, transparent 38%, rgba(220, 38, 38, 0.04) 100%);
+  }
+  .glass-hover:hover {
+    border-color: var(--border-crimson);
+    transform: translateY(-2px);
+    box-shadow: var(--specular), 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 32px rgba(220, 38, 38, 0.12);
+  }
+
+  /* Navigation */
   nav {
-    position: sticky; top: 0; z-index: 40;
-    backdrop-filter: blur(14px);
-    background: rgba(7, 7, 9, 0.82);
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    backdrop-filter: blur(22px) saturate(140%);
+    -webkit-backdrop-filter: blur(22px) saturate(140%);
+    background: rgba(7, 7, 9, 0.76);
     border-bottom: 1px solid var(--border);
   }
   .nav-inner {
-    display: flex; align-items: center; justify-content: space-between;
-    height: 62px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    height: 66px;
   }
-  .brand { display: flex; align-items: center; gap: 11px; font-weight: 700; letter-spacing: 0.1em; font-size: 15px; }
-  .brand img { width: 30px; height: 30px; }
-  .nav-links { display: flex; gap: 24px; font-size: 13px; color: var(--muted); font-family: var(--mono); }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 11px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    font-size: 15px;
+    color: var(--text);
+  }
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 59, 48, 0.3);
+    box-shadow: 0 0 18px rgba(220, 38, 38, 0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #070709;
+  }
+  .brand-mark img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .nav-links {
+    display: flex;
+    gap: 22px;
+    font-size: 12.5px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .nav-links a { transition: color .15s; }
   .nav-links a:hover { color: var(--text); }
+  .nav-cta { display: flex; gap: 10px; align-items: center; }
+  @media (max-width: 960px) { .nav-links { display: none; } }
+
+  /* Buttons */
   .btn {
-    display: inline-flex; align-items: center; gap: 8px;
-    padding: 9px 16px; border-radius: 7px; font-family: var(--mono);
-    font-size: 12px; font-weight: 600; cursor: pointer; border: 1px solid var(--border-bright);
-    background: var(--surface-2); color: var(--text); transition: all .15s;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 18px;
+    border-radius: 9px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid var(--border-bright);
+    background: rgba(20, 20, 28, 0.72);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: var(--text);
+    box-shadow: var(--specular);
+    transition: all .18s ease;
+    white-space: nowrap;
   }
-  .btn:hover { border-color: var(--text); transform: translateY(-1px); }
-  .btn.primary { background: var(--red); border-color: var(--red); color: #fff; box-shadow: 0 0 24px rgba(255,59,48,0.28); }
-  .btn.primary:hover { background: #ff4f45; }
+  .btn:hover {
+    border-color: rgba(244, 241, 234, 0.45);
+    background: rgba(30, 30, 40, 0.85);
+    transform: translateY(-1px);
+  }
+  .btn.primary {
+    background: linear-gradient(135deg, #ef4444 0%, #b91c1c 100%);
+    border-color: rgba(255, 110, 100, 0.55);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 28px rgba(220, 38, 38, 0.38);
+  }
+  .btn.primary:hover {
+    background: linear-gradient(135deg, #ff4f45 0%, #dc2626 100%);
+    border-color: rgba(255, 160, 150, 0.7);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 12px 36px rgba(239, 68, 68, 0.52);
+  }
+  .btn.sm { padding: 7px 12px; font-size: 11.5px; }
 
   /* Hero */
-  .hero { padding: 84px 0 64px; position: relative; }
+  .hero {
+    position: relative;
+    padding: 76px 0 64px;
+    overflow: hidden;
+  }
+  .hero-art {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    overflow: hidden;
+  }
+  .hero-art img {
+    position: absolute;
+    right: -4%;
+    top: -6%;
+    width: min(1220px, 92vw);
+    height: 112%;
+    object-fit: cover;
+    object-position: center;
+    opacity: 0.74;
+    filter: contrast(1.06) saturate(1.1);
+    -webkit-mask-image: radial-gradient(ellipse 76% 74% at 64% 46%, rgba(0, 0, 0, 1) 28%, rgba(0, 0, 0, 0.55) 62%, transparent 94%);
+    mask-image: radial-gradient(ellipse 76% 74% at 64% 46%, rgba(0, 0, 0, 1) 28%, rgba(0, 0, 0, 0.55) 62%, transparent 94%);
+  }
+  .hero-art::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(90deg, #070709 0%, rgba(7, 7, 9, 0.88) 34%, rgba(7, 7, 9, 0.34) 68%, rgba(7, 7, 9, 0.72) 100%),
+      linear-gradient(180deg, rgba(7, 7, 9, 0.35) 0%, transparent 25%, rgba(7, 7, 9, 0.65) 82%, #070709 100%);
+  }
+
+  .hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(240px, 0.55fr);
+    gap: 36px;
+    align-items: center;
+    margin-bottom: 44px;
+  }
+  @media (max-width: 920px) {
+    .hero-grid { grid-template-columns: 1fr; }
+    .hero-emblem { display: none; }
+    .hero-art img { opacity: 0.42; right: -16%; width: 130vw; }
+  }
+
   .pill-tag {
-    display: inline-flex; align-items: center; gap: 8px;
-    font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
-    padding: 5px 12px; border-radius: 999px; border: 1px solid rgba(255,59,48,0.35);
-    background: var(--red-dim); color: #ff8a84; margin-bottom: 22px;
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(239, 68, 68, 0.38);
+    background: rgba(220, 38, 38, 0.14);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    color: #fca5a5;
+    margin-bottom: 22px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
   }
-  .pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--red); animation: pulse 1.8s infinite; }
-  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(255,59,48,0.7); } 50% { box-shadow: 0 0 0 8px rgba(255,59,48,0); } }
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--vermilion);
+    box-shadow: 0 0 10px var(--vermilion);
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.7); }
+    55% { box-shadow: 0 0 0 8px rgba(255, 59, 48, 0); }
+  }
+
   h1 {
-    font-size: clamp(44px, 6.4vw, 76px); line-height: 1.02; letter-spacing: -0.03em;
-    margin: 0 0 20px; font-weight: 700;
+    font-size: clamp(42px, 5.8vw, 72px);
+    line-height: 1.02;
+    letter-spacing: -0.032em;
+    margin: 0 0 18px;
+    font-weight: 700;
+    color: var(--text);
   }
-  h1 em { font-family: var(--serif); font-style: italic; font-weight: 400; color: var(--red); }
-  .hero-sub { font-size: 19px; color: var(--muted); max-width: 680px; margin: 0 0 32px; }
-  .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 36px; }
-  .install-cmd {
-    display: inline-flex; align-items: center; gap: 12px;
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 8px; padding: 10px 14px; font-family: var(--mono); font-size: 13px;
+  h1 em {
+    font-family: var(--serif);
+    font-style: italic;
+    font-weight: 400;
+    color: #ff453a;
+    text-shadow: 0 0 38px rgba(239, 68, 68, 0.42);
   }
-  .install-cmd span { color: var(--red); }
+  .hero-kicker {
+    font-family: var(--mono);
+    font-size: 14px;
+    letter-spacing: 0.04em;
+    color: #f4f1ea;
+    margin: 0 0 14px;
+    opacity: 0.92;
+  }
+  .hero-kicker span { color: var(--red); }
+  .hero-sub {
+    font-size: 17.5px;
+    color: #c2bdc9;
+    max-width: 630px;
+    margin: 0 0 28px;
+  }
+  .hero-sub strong { color: var(--text); font-weight: 600; }
+
+  /* Interactive One-Line Install Bar */
+  .install-shell {
+    max-width: 610px;
+    margin-bottom: 22px;
+    border-radius: 12px;
+    background: rgba(10, 10, 14, 0.82);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: var(--specular), 0 16px 40px rgba(0, 0, 0, 0.5);
+    overflow: hidden;
+  }
+  .install-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.025);
+  }
+  .install-modes { display: flex; gap: 6px; }
+  .install-mode {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all .15s;
+  }
+  .install-mode.active {
+    background: var(--red-dim);
+    border-color: rgba(239, 68, 68, 0.36);
+    color: var(--text);
+  }
+  .install-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 13px;
+  }
+  .install-code { overflow-x: auto; white-space: nowrap; color: var(--text); }
+  .install-code .prompt { color: var(--vermilion); margin-right: 8px; user-select: none; }
+  .copy-btn {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all .15s;
+  }
+  .copy-btn:hover { border-color: var(--red); background: var(--red-dim); }
+  .copy-btn.copied { border-color: var(--green); color: var(--green); background: var(--green-dim); }
+
+  .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+
+  /* 3D Crimson Glass Logo Emblem */
+  .hero-emblem {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .emblem-frame {
+    width: 268px;
+    height: 268px;
+    border-radius: 28px;
+    background: radial-gradient(circle at 50% 42%, rgba(220, 38, 38, 0.22), rgba(10, 10, 14, 0.72) 66%);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      inset 0 -24px 48px rgba(220, 38, 38, 0.12),
+      0 28px 70px rgba(0, 0, 0, 0.65),
+      0 0 60px rgba(220, 38, 38, 0.18);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    position: relative;
+  }
+  .emblem-frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    mix-blend-mode: lighten;
+    filter: drop-shadow(0 0 22px rgba(239, 68, 68, 0.34));
+    -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 58%, transparent 98%);
+    mask-image: radial-gradient(circle at 50% 50%, #000 58%, transparent 98%);
+  }
+  .emblem-caption {
+    margin-top: 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    background: rgba(11, 11, 15, 0.75);
+    border: 1px solid var(--border);
+    padding: 4px 12px;
+    border-radius: 999px;
+  }
 
   /* Telemetry Strip */
   .strip {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px;
-    background: var(--border); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
   }
-  @media (max-width: 820px) { .strip { grid-template-columns: repeat(2, 1fr); } }
-  .strip-cell { background: var(--surface); padding: 18px 20px; }
-  .strip-label { font-family: var(--mono); font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
-  .strip-val { font-family: var(--mono); font-size: 26px; font-weight: 700; margin-top: 4px; }
-  .strip-note { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  @media (max-width: 860px) { .strip { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 520px) { .strip { grid-template-columns: 1fr; } }
+  .strip-cell { padding: 18px 20px; }
+  .strip-label {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+  .strip-val {
+    font-family: var(--mono);
+    font-size: 27px;
+    font-weight: 700;
+    margin-top: 5px;
+    letter-spacing: -0.02em;
+  }
+  .strip-note { font-size: 12px; color: var(--muted); margin-top: 3px; }
 
   /* Sections */
-  section { padding: 72px 0; border-top: 1px solid var(--border); }
-  .sec-kicker { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--red); margin-bottom: 10px; }
-  h2 { font-size: clamp(28px, 4vw, 44px); letter-spacing: -0.025em; margin: 0 0 14px; line-height: 1.1; }
-  .sec-lead { color: var(--muted); max-width: 660px; margin: 0 0 32px; font-size: 16px; }
-
-  /* Interactive Pipeline Visualizer */
-  .viz-box {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 24px;
+  section {
+    padding: 80px 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    position: relative;
   }
-  .viz-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; align-items: center; justify-content: space-between; }
-  .viz-nodes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 18px; }
-  @media (max-width: 820px) { .viz-nodes { grid-template-columns: 1fr; } }
-  .vnode {
-    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 14px;
-    transition: all .25s;
+  .sec-kicker {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
+    color: var(--red);
+    margin-bottom: 10px;
   }
-  .vnode.active { border-color: var(--red); box-shadow: 0 0 18px rgba(255,59,48,0.22); }
-  .vnode.done { border-color: var(--green); background: rgba(16,185,129,0.06); }
-  .vnode.cached { border-color: var(--amber); background: rgba(245,158,11,0.06); }
-  .vnode.crashed { border-color: var(--red); background: rgba(255,59,48,0.12); }
-  .vnode-title { font-family: var(--mono); font-size: 12px; font-weight: 700; }
-  .vnode-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 4px; }
-  .vnode-status { font-family: var(--mono); font-size: 10px; margin-top: 8px; text-transform: uppercase; letter-spacing: 0.08em; }
-  .viz-log {
-    background: #060608; border: 1px solid var(--border); border-radius: 8px; padding: 14px;
-    font-family: var(--mono); font-size: 12px; min-height: 112px; max-height: 160px; overflow-y: auto;
-    color: #c7c4d0;
+  h2 {
+    font-size: clamp(28px, 3.8vw, 44px);
+    letter-spacing: -0.026em;
+    margin: 0 0 14px;
+    line-height: 1.09;
+    color: var(--text);
+  }
+  .sec-lead {
+    color: var(--muted);
+    max-width: 700px;
+    margin: 0 0 34px;
+    font-size: 16px;
   }
 
-  /* Cards & Grids */
-  .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
-  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
-  @media (max-width: 900px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
-  .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 22px;
-  }
-  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  /* Grids & Cards */
+  .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  @media (max-width: 960px) { .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; } }
+  .card { padding: 24px; }
+  .card h3 { margin: 0 0 8px; font-size: 19px; letter-spacing: -0.015em; }
   .card p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
 
-  /* Bar chart */
-  .bar-row { margin-bottom: 16px; }
-  .bar-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; margin-bottom: 6px; }
-  .bar-track { height: 10px; background: #191922; border-radius: 999px; overflow: hidden; }
-  .bar-fill { height: 100%; border-radius: 999px; }
-  .bar-inngest { background: #4b4958; }
-  .bar-vein { background: linear-gradient(90deg, #ff3b30, #ff6b57); }
+  /* Interactive Pipeline Visualizer */
+  .viz-box { padding: 26px; }
+  .viz-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 20px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .viz-nodes {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  @media (max-width: 860px) { .viz-nodes { grid-template-columns: 1fr; } }
+  .vnode {
+    background: rgba(14, 14, 20, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 14px;
+    transition: all .24s ease;
+  }
+  .vnode.active {
+    border-color: var(--vermilion);
+    background: rgba(220, 38, 38, 0.12);
+    box-shadow: 0 0 22px rgba(239, 68, 68, 0.24);
+  }
+  .vnode.done { border-color: var(--green); background: rgba(16, 185, 129, 0.08); }
+  .vnode.cached { border-color: var(--amber); background: rgba(245, 158, 11, 0.09); }
+  .vnode.crashed { border-color: var(--vermilion); background: rgba(255, 59, 48, 0.18); }
+  .vnode-title { font-family: var(--mono); font-size: 12px; font-weight: 700; }
+  .vnode-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .vnode-status {
+    font-family: var(--mono);
+    font-size: 10px;
+    margin-top: 9px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  .vnode.done .vnode-status { color: var(--green); }
+  .vnode.cached .vnode-status { color: var(--amber); }
+  .vnode.active .vnode-status, .vnode.crashed .vnode-status { color: #fca5a5; }
+  .viz-log {
+    background: rgba(5, 5, 8, 0.88);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    font-family: var(--mono);
+    font-size: 12px;
+    min-height: 112px;
+    max-height: 168px;
+    overflow-y: auto;
+    color: #cec9d6;
+    white-space: pre-wrap;
+  }
 
-  /* Comparison Table */
-  table { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-  th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; }
-  th { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); background: var(--surface-2); }
+  /* Bar Chart */
+  .bar-row { margin-bottom: 16px; }
+  .bar-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-bottom: 6px;
+  }
+  .bar-track {
+    height: 9px;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 999px; }
+  .bar-inngest { background: rgba(140, 137, 150, 0.45); }
+  .bar-vein { background: linear-gradient(90deg, #dc2626 0%, #ff5a4f 100%); box-shadow: 0 0 14px rgba(239, 68, 68, 0.45); }
+  .bar-legend {
+    display: flex;
+    gap: 16px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 16px;
+  }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+
+  /* Linux Soak Metrics */
+  .soak-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+    margin: 16px 0;
+  }
+  .soak-stat {
+    background: rgba(8, 8, 12, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 10px;
+    padding: 13px 14px;
+  }
+  .soak-stat .k { font-family: var(--mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .soak-stat .v { font-family: var(--mono); font-size: 20px; font-weight: 700; margin-top: 3px; color: var(--text); }
+  .soak-stat .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+  /* Diff Box */
+  .diff-box {
+    background: rgba(6, 6, 9, 0.88);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    overflow-x: auto;
+  }
+  .diff-del { display: block; background: rgba(239, 68, 68, 0.14); color: #fca5a5; padding: 0 8px; margin: 0 -8px; border-left: 2px solid var(--red); }
+  .diff-add { display: block; background: rgba(16, 185, 129, 0.14); color: #6ee7b7; padding: 0 8px; margin: 0 -8px; border-left: 2px solid var(--green); }
+  .diff-dim { color: var(--muted); }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; border-radius: var(--radius); }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    padding: 13px 15px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    text-align: left;
+  }
+  tr:last-child td { border-bottom: none; }
+  th {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    background: rgba(255, 255, 255, 0.03);
+  }
   .ok { color: var(--green); font-family: var(--mono); font-weight: 600; }
-  .bad { color: #ef4444; font-family: var(--mono); }
+  .bad { color: #f87171; font-family: var(--mono); }
   .warn { color: var(--amber); font-family: var(--mono); }
 
-  /* Code & Tabs */
+  /* Tabs & Code */
   .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
   .tab {
-    padding: 7px 13px; border-radius: 6px; border: 1px solid var(--border);
-    background: var(--surface); color: var(--muted); font-family: var(--mono); font-size: 12px; cursor: pointer;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(16, 16, 22, 0.72);
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all .16s;
   }
-  .tab.active { background: var(--red-dim); border-color: var(--red); color: var(--text); }
+  .tab:hover { color: var(--text); border-color: var(--border-bright); }
+  .tab.active {
+    background: var(--red-dim);
+    border-color: rgba(239, 68, 68, 0.55);
+    color: var(--text);
+    box-shadow: 0 0 18px rgba(220, 38, 38, 0.2);
+  }
   pre {
-    margin: 0; background: #060608; border: 1px solid var(--border); border-radius: 8px;
-    padding: 16px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.6; color: #ddd9d0;
+    margin: 0;
+    background: rgba(5, 5, 8, 0.88);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 18px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: #e4dfd5;
   }
+
+  /* MCP Tool Pills */
+  .tool-pills { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 16px; }
+  .tool-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: #d6d1dd;
+  }
+
+  /* Lists */
+  .ul { list-style: none; padding: 0; margin: 0 0 20px; display: grid; gap: 9px; font-size: 13.5px; color: #c0bac8; }
+  .ul li::before { content: "→ "; color: var(--red); font-family: var(--mono); font-weight: 700; }
 
   /* Pricing */
-  .price-card { position: relative; display: flex; flex-direction: column; justify-content: space-between; }
-  .price-card.featured { border-color: var(--red); box-shadow: 0 0 30px rgba(255,59,48,0.12); }
-  .price { font-family: var(--mono); font-size: 38px; font-weight: 700; margin: 12px 0; }
-  .price span { font-size: 14px; color: var(--muted); font-weight: 400; }
-  .ul { list-style: none; padding: 0; margin: 0 0 20px; display: grid; gap: 8px; font-size: 13.5px; color: var(--muted); }
-  .ul li::before { content: "→ "; color: var(--red); font-family: var(--mono); }
+  .price-card { display: flex; flex-direction: column; justify-content: space-between; }
+  .price-card.featured {
+    background: var(--glass-crimson);
+    border-color: rgba(239, 68, 68, 0.48);
+    box-shadow: var(--specular), 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 42px rgba(220, 38, 38, 0.18);
+  }
+  .price { font-family: var(--mono); font-size: 36px; font-weight: 700; margin: 12px 0; color: var(--text); }
+  .price span { font-size: 13.5px; color: var(--muted); font-weight: 400; }
 
-  /* Slider Calculator */
-  .calc { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 24px; }
-  input[type="range"] { width: 100%; accent-color: var(--red); }
+  .calc { padding: 22px 24px; margin-bottom: 24px; }
+  input[type="range"] { width: 100%; accent-color: var(--vermilion); cursor: pointer; }
 
   /* Modal */
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.75); backdrop-filter: blur(6px);
-    display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px;
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 3, 5, 0.78);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    padding: 20px;
   }
   .modal-bg.open { display: flex; }
-  .modal { background: var(--surface); border: 1px solid var(--border-bright); border-radius: 12px; padding: 24px; max-width: 460px; width: 100%; }
-  .modal input {
-    width: 100%; padding: 10px 12px; border-radius: 7px; border: 1px solid var(--border-bright);
-    background: #08080b; color: var(--text); font-family: var(--mono); font-size: 13px; margin-bottom: 12px;
+  .modal {
+    max-width: 470px;
+    width: 100%;
+    padding: 26px;
+    background: var(--glass-strong);
   }
-  footer { padding: 48px 0; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; font-family: var(--mono); }
+  .modal input {
+    width: 100%;
+    padding: 11px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border-bright);
+    background: rgba(7, 7, 10, 0.85);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    margin-bottom: 12px;
+  }
+  .modal input:focus { outline: none; border-color: var(--red); }
+
+  footer {
+    padding: 46px 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    color: var(--muted);
+    font-size: 13px;
+    font-family: var(--mono);
+  }
 </style>
 </head>
 <body>
 
 <nav>
   <div class="wrap nav-inner">
-    <a class="brand" href="#"><img src="./logo.svg" alt="Vein" />VEIN</a>
+    <a class="brand" href="#">
+      <span class="brand-mark"><img src="./img/logo-2d-mark.webp" alt="Vein vascular mark" width="32" height="32" /></span>
+      VEIN
+    </a>
     <div class="nav-links">
       <a href="#visualizer">Live Replay</a>
       <a href="#benchmarks">Benchmarks</a>
-      <a href="#complaints">vs Ecosystem</a>
-      <a href="#cloud">Vein Cloud</a>
-      <a href="#cli-mcp">CLI & MCP</a>
+      <a href="#dx">Drop-in DX</a>
+      <a href="#cli-mcp">CLI &amp; MCP</a>
       <a href="#examples">Examples</a>
+      <a href="#cloud">Self-Host vs Cloud</a>
       <a href="#docs">Docs</a>
     </div>
-    <div style="display:flex;gap:10px">
-      <a class="btn" href="https://github.com/TheLiberal/vein" target="_blank">GitHub</a>
-      <button class="btn primary" onclick="openCloudModal('Starter ($12/mo)')">Deploy on Vein Cloud</button>
+    <div class="nav-cta">
+      <a class="btn sm" href="https://github.com/TheLiberal/vein" target="_blank" rel="noopener">GitHub</a>
+      <button class="btn primary sm" onclick="openCloudModal('Starter Node ($12/mo)')">Vein Cloud</button>
     </div>
   </div>
 </nav>
 
 <header class="hero">
+  <div class="hero-art" aria-hidden="true">
+    <img src="./img/hero-crimson-glass.webp" alt="" width="1920" height="1080" fetchpriority="high" />
+  </div>
   <div class="wrap">
-    <div class="pill-tag"><span class="pulse-dot"></span>Written in Blood · Drop-in Inngest Replacement · MIT Open Source</div>
-    <h1>Durable execution at <em>arterial</em> speed.</h1>
-    <p class="hero-sub">
-      A single <strong>7.1 MB zero-GC Blood binary</strong> with embedded SQLite WAL that replaces Inngest in 60 seconds.
-      2.77x fewer TypeScript type instantiations, 12-tool AI MCP server, and $4/mo self-hosting with zero per-step tax.
-    </p>
-    <div class="hero-actions">
-      <div class="install-cmd"><span>$</span> bun add vein-sdk && vein dev --port 8288</div>
-      <button class="btn primary" onclick="openCloudModal('Free Tier ($0/mo)')">Start on Vein Cloud</button>
-      <a class="btn" href="#benchmarks">See 620-Function Benchmark</a>
+    <div class="hero-grid">
+      <div>
+        <div class="pill-tag"><span class="pulse-dot"></span>Crimson Glass · MIT Open Source · v0.3 Verified</div>
+        <p class="hero-kicker">Drop-in Inngest Replacement. <span>Written in Blood.</span> Zero GC.</p>
+        <h1>Durable execution at <em>arterial</em> speed.</h1>
+        <p class="hero-sub">
+          A single <strong>7.1–7.7 MB zero-GC Blood binary</strong> with embedded SQLite WAL (<code>synchronous=FULL</code>).
+          Swap <code>inngest</code> for <code>vein-sdk</code> in one line: <strong>-63.9% TypeScript instantiations</strong>,
+          <strong>198 runs/sec</strong> sustained on Linux ARM64, built-in Inspector UI, and a <strong>14-tool MCP server</strong>.
+        </p>
+
+        <div class="install-shell">
+          <div class="install-top">
+            <div class="install-modes">
+              <button class="install-mode active" onclick="setInstallMode('dev', this)">Local Dev</button>
+              <button class="install-mode" onclick="setInstallMode('sdk', this)">1-Line SDK Swap</button>
+              <button class="install-mode" onclick="setInstallMode('mcp', this)">AI Agent MCP</button>
+            </div>
+            <span style="font-family:var(--mono);font-size:10.5px;color:var(--muted)">10-second start</span>
+          </div>
+          <div class="install-row">
+            <div class="install-code"><span class="prompt">$</span><span id="install-cmd-text">bun add vein-sdk &amp;&amp; vein dev --port 8288</span></div>
+            <button class="copy-btn" id="copy-install-btn" onclick="copyInstall()">Copy</button>
+          </div>
+        </div>
+
+        <div class="hero-actions">
+          <a class="btn primary" href="#cli-mcp">Self-Host in 10s</a>
+          <button class="btn" onclick="openCloudModal('Starter Node ($12/mo)')">Vein Cloud →</button>
+          <a class="btn" href="#benchmarks">Verified Benchmarks</a>
+        </div>
+      </div>
+
+      <div class="hero-emblem">
+        <div class="emblem-frame">
+          <img src="./img/logo-3d-crimson-glass.webp" alt="Vein Smoked Obsidian Crimson Glass 3D Logo" width="512" height="512" />
+        </div>
+        <div class="emblem-caption">Blood Engine · Embedded WAL</div>
+      </div>
     </div>
 
     <div class="strip">
-      <div class="strip-cell">
-        <div class="strip-label">Type Instantiations</div>
+      <div class="glass glass-hover strip-cell">
+        <div class="strip-label">TS Instantiations (620 fns)</div>
         <div class="strip-val" style="color:var(--green)">-63.9%</div>
-        <div class="strip-note">294k vs 815k on 620 fns</div>
+        <div class="strip-note">294,506 vs 814,900 · 1.88× faster tsc</div>
       </div>
-      <div class="strip-cell">
-        <div class="strip-label">Engine Binary</div>
-        <div class="strip-val">7.1 MB</div>
-        <div class="strip-note">Zero GC · Pure Blood + WAL</div>
+      <div class="glass glass-hover strip-cell">
+        <div class="strip-label">Linux ARM64 Soak</div>
+        <div class="strip-val" style="color:#ff5a4f">198/sec</div>
+        <div class="strip-note">11,900/11,900 · p99 249 ms · 39.1 MB RSS</div>
       </div>
-      <div class="strip-cell">
-        <div class="strip-label">Sync 619 Functions</div>
-        <div class="strip-val" style="color:var(--red)">36.4 ms</div>
-        <div class="strip-note">58 µs/fn to local NVMe</div>
+      <div class="glass glass-hover strip-cell">
+        <div class="strip-label">Single Static Binary</div>
+        <div class="strip-val">7.1–7.7 MB</div>
+        <div class="strip-note">11.4 MB idle RSS · Zero GC pauses</div>
       </div>
-      <div class="strip-cell">
-        <div class="strip-label">Self-Host Cost</div>
-        <div class="strip-val">$4.20/mo</div>
-        <div class="strip-note">Hetzner CAX11 · Unlimited steps</div>
+      <div class="glass glass-hover strip-cell">
+        <div class="strip-label">kill -9 Chaos Recovery</div>
+        <div class="strip-val" style="color:var(--green)">15 / 15</div>
+        <div class="strip-note">600/600 recovered · 0 lost · sync=FULL</div>
       </div>
     </div>
   </div>
@@ -259,16 +820,16 @@
   <div class="wrap">
     <div class="sec-kicker">Interactive Telemetry</div>
     <h2>Watch durable step replay survive a worker crash.</h2>
-    <p class="sec-lead">Every <code>step.run</code> commits atomically to embedded SQLite WAL. Simulate a crash mid-workflow and watch Vein replay memoized steps in &lt;1ms without re-executing paid LLM or Stripe calls.</p>
+    <p class="sec-lead">Every <code>step.run</code> commits atomically to embedded SQLite WAL with <code>synchronous=FULL</code>. Trigger a crash mid-workflow and watch Vein replay memoized steps in &lt;1ms without re-executing paid Stripe or LLM calls.</p>
 
-    <div class="viz-box">
+    <div class="glass viz-box">
       <div class="viz-controls">
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn primary" onclick="runSim(false)">▶ Emit Event</button>
-          <button class="btn" onclick="runSim(true)">⚡ Simulate Crash at Step 2</button>
-          <button class="btn" onclick="resetSim()">↺ Reset</button>
+          <button class="btn primary sm" onclick="runSim(false)">▶ Emit Event</button>
+          <button class="btn sm" onclick="runSim(true)">⚡ Simulate Crash at Step 4</button>
+          <button class="btn sm" onclick="resetSim()">↺ Reset</button>
         </div>
-        <div style="font-family:var(--mono);font-size:12px;color:var(--muted)" id="sim-badge">IDLE · WAL READY</div>
+        <div style="font-family:var(--mono);font-size:12px;color:var(--muted)" id="sim-badge">IDLE · WAL SYNC=FULL READY</div>
       </div>
 
       <div class="viz-nodes">
@@ -278,67 +839,203 @@
         <div class="vnode" id="n3"><div class="vnode-title">4. step.run</div><div class="vnode-sub">llm-report</div><div class="vnode-status" id="s3">waiting</div></div>
         <div class="vnode" id="n4"><div class="vnode-title">5. COMPLETED</div><div class="vnode-sub">200 OK · WAL</div><div class="vnode-status" id="s4">waiting</div></div>
       </div>
-      <div class="viz-log" id="sim-log">[vein] Blood engine ready on :8288 · bsqlite WAL mode · click "Emit Event" or "Simulate Crash at Step 2"</div>
+      <div class="viz-log" id="sim-log">[vein] Blood engine ready on :8288 · bsqlite WAL (synchronous=FULL) · click "Emit Event" or "Simulate Crash at Step 4"</div>
     </div>
   </div>
 </section>
 
 <section id="benchmarks">
   <div class="wrap">
-    <div class="sec-kicker">Verified Production Benchmark</div>
-    <h2>Tested on Acquisity's 620-function monorepo.</h2>
-    <p class="sec-lead">Measured locally with <code>tsc --extendedDiagnostics</code> across 620 durable functions and a 4-middleware stack (matching Acquisity's exact production footprint). Zero errors, 6/6 manifest tests passing.</p>
+    <div class="sec-kicker">Verified Measured Benchmarks</div>
+    <h2>Proven on a 620-function monorepo &amp; Linux ARM64 soak.</h2>
+    <p class="sec-lead">Every metric below is directly measured and reproducible from <code>docs/BENCHMARKS.md</code>—comparing <code>inngest@3.54.0</code> against <code>vein-sdk</code> + native Blood <code>vein</code> on Apple Silicon and Ubuntu 24.04 ARM64 (<code>epoll</code> + ext4 <code>synchronous=FULL</code>).</p>
 
-    <div class="grid-2">
-      <div class="card">
-        <h3>TypeScript Compiler Load (620 Functions)</h3>
+    <div class="grid-2" style="margin-bottom:20px">
+      <div class="glass card">
+        <div class="sec-kicker">Acquisity 620-Function Monorepo</div>
+        <h3>TypeScript Compiler Diagnostics</h3>
+        <p>Measured via <code>tsc --extendedDiagnostics</code> across 620 served functions + 4-middleware stack. <strong>0 errors</strong>, 6/6 manifest tests passing, and <strong>22% faster</strong> Turbo <code>backend-packages:build</code> (2.92s → 2.27s).</p>
+        <div class="bar-legend">
+          <span><i class="dot" style="background:rgba(140,137,150,0.55)"></i>inngest@3.54.0</span>
+          <span><i class="dot" style="background:#ef4444"></i>vein-sdk (Blood)</span>
+        </div>
         <div class="bar-row">
-          <div class="bar-head"><span>Type Instantiations</span><span><strong>294,506</strong> vs 814,900 (-63.9%)</span></div>
+          <div class="bar-head"><span>Type Instantiations</span><span><strong>294,506</strong> vs 814,900 (<span class="ok">-63.9%</span>)</span></div>
           <div class="bar-track"><div class="bar-fill bar-inngest" style="width:100%"></div></div>
           <div class="bar-track" style="margin-top:4px"><div class="bar-fill bar-vein" style="width:36.1%"></div></div>
         </div>
         <div class="bar-row">
-          <div class="bar-head"><span>Total Types Created</span><span><strong>56,277</strong> vs 101,615 (-44.6%)</span></div>
+          <div class="bar-head"><span>Total Types Created</span><span><strong>56,277</strong> vs 101,615 (<span class="ok">-44.6%</span>)</span></div>
           <div class="bar-track"><div class="bar-fill bar-inngest" style="width:100%"></div></div>
           <div class="bar-track" style="margin-top:4px"><div class="bar-fill bar-vein" style="width:55.4%"></div></div>
         </div>
         <div class="bar-row">
-          <div class="bar-head"><span>Compiler Memory (RAM)</span><span><strong>58.3 MB</strong> vs 92.5 MB (-37.0%)</span></div>
+          <div class="bar-head"><span>Compiler RAM</span><span><strong>58.3 MB</strong> vs 92.5 MB (<span class="ok">-37.0%</span>)</span></div>
           <div class="bar-track"><div class="bar-fill bar-inngest" style="width:100%"></div></div>
           <div class="bar-track" style="margin-top:4px"><div class="bar-fill bar-vein" style="width:63%"></div></div>
         </div>
         <div class="bar-row" style="margin-bottom:0">
-          <div class="bar-head"><span>Total `tsc` Time</span><span><strong>0.133s</strong> vs 0.250s (1.88x faster)</span></div>
+          <div class="bar-head"><span>Total <code>tsc</code> Time</span><span><strong>0.133s</strong> vs 0.250s (<span class="ok">1.88× faster</span>)</span></div>
           <div class="bar-track"><div class="bar-fill bar-inngest" style="width:100%"></div></div>
           <div class="bar-track" style="margin-top:4px"><div class="bar-fill bar-vein" style="width:53.2%"></div></div>
         </div>
       </div>
 
-      <div class="card">
-        <h3>Why Vein's SDK Compiles Faster</h3>
-        <p>Official <code>inngest@3.x</code> walks middleware tuples recursively with deep <code>Combine</code>, <code>Simplify</code>, and <code>JsonifyObject</code> conditional types on every single <code>createFunction</code> call.</p>
-        <ul class="ul">
-          <li><strong>Cached Middleware Context:</strong> Resolved once on <code>Inngest</code> and reused in O(1) across all 620 functions.</li>
-          <li><strong>Zero-Dep 28 KB Bundle:</strong> No heavy transitive runtime dependencies.</li>
-          <li><strong>100% Drop-In Parity:</strong> Passes Acquisity's 4 strict portability contracts (<code>GetFunctionInput</code>, <code>GetFunctionOutput</code>, <code>FailureEventPayload</code>, <code>@inngest/realtime</code>, <code>@inngest/middleware-sentry</code>).</li>
-          <li><strong>22% Faster Turbo Backend Build:</strong> Acquisity's 39-task <code>backend-packages:build</code> dropped from 2.92s to 2.27s.</li>
+      <div class="glass card">
+        <div class="sec-kicker">Linux ARM64 · epoll + ext4 sync=FULL</div>
+        <h3>60s Sustained Soak &amp; <code>kill -9</code> Chaos</h3>
+        <p>Ubuntu 24.04 <code>aarch64</code> VM running the native <strong>7.7 MB ELF</strong> Blood binary with full fsync durability and zero garbage collection.</p>
+        <div class="soak-grid">
+          <div class="soak-stat">
+            <div class="k">Sustained Multi-Step</div>
+            <div class="v" style="color:#ff5a4f">11,900 / 11,900</div>
+            <div class="s">198.0 runs/sec · 23,800 steps · 0 failed</div>
+          </div>
+          <div class="soak-stat">
+            <div class="k">Tail Latency (2-Step)</div>
+            <div class="v">p50 98ms · p99 249ms</div>
+            <div class="s">p95 208 ms · max 265 ms · 0 GC spikes</div>
+          </div>
+          <div class="soak-stat">
+            <div class="k">Flat Memory &amp; WAL</div>
+            <div class="v" style="color:var(--green)">39.1 MB VmRSS</div>
+            <div class="s">37.4→39.1 MB · 222 FDs · 696 KB WAL</div>
+          </div>
+          <div class="soak-stat">
+            <div class="k">kill -9 Chaos Passes</div>
+            <div class="v" style="color:var(--green)">15 / 15 Pass</div>
+            <div class="s">600/600 recovered · 0 lost · 0 dupes</div>
+          </div>
+        </div>
+        <p style="margin-bottom:0;font-size:12.5px;font-family:var(--mono);color:var(--muted)">SDK E2E + v0.3 Parity Suite on Linux ARM64: <strong style="color:var(--green)">16/16 pass in 3.39s</strong></p>
+      </div>
+    </div>
+
+    <div class="grid-4">
+      <div class="glass glass-hover card">
+        <div class="strip-label">Single Static Binary</div>
+        <div class="strip-val">7.1–7.7 MB</div>
+        <div class="strip-note">Zero external deps · <strong>11.4 MB</strong> idle RSS</div>
+      </div>
+      <div class="glass glass-hover card">
+        <div class="strip-label">600 Concurrent Slow Runs</div>
+        <div class="strip-val" style="color:#ff5a4f">1.4–1.9s</div>
+        <div class="strip-note">180s sequential → 128× speedup (24–26 MB RSS)</div>
+      </div>
+      <div class="glass glass-hover card">
+        <div class="strip-label">5,000 Sleeping Functions</div>
+        <div class="strip-val" style="color:var(--green)">41.7 MB</div>
+        <div class="strip-note">772 ms ingest · 0 threads or sockets held</div>
+      </div>
+      <div class="glass glass-hover card">
+        <div class="strip-label">619-Function Sync</div>
+        <div class="strip-val">36.4 ms</div>
+        <div class="strip-note">58 µs/fn to NVMe · 1.10 ms MCP round-trip</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="dx">
+  <div class="wrap">
+    <div class="sec-kicker">Zero-Migration Developer Experience</div>
+    <h2>Swap <code>inngest</code> for <code>vein-sdk</code> in one line.</h2>
+    <p class="sec-lead">No workflow rewrites. Keep every existing import, middleware stack, Next.js/Hono/Express handler, and strict TypeScript portability contract unchanged.</p>
+
+    <div class="grid-2">
+      <div class="glass card">
+        <div class="sec-kicker">package.json · 1-Line Drop-In Diff</div>
+        <h3>Zero Code Changes Across 620 Functions</h3>
+        <div class="diff-box">
+<span class="diff-dim">{</span>
+<span class="diff-dim">  "dependencies": {</span>
+<span class="diff-del">-   "inngest": "^3.54.0"</span>
+<span class="diff-add">+   "inngest": "npm:vein-sdk@^0.1.0"</span>
+<span class="diff-dim">  }</span>
+<span class="diff-dim">}</span>
+
+<span class="diff-dim">// All existing imports keep working with 2.77× fewer TS instantiations:</span>
+<span class="diff-dim">import { Inngest, NonRetriableError, InngestMiddleware } from "inngest";</span>
+<span class="diff-dim">import { serve } from "inngest/next";</span>
+<span class="diff-dim">import { getAsyncCtx } from "inngest/experimental";</span>
+        </div>
+      </div>
+
+      <div class="glass card">
+        <div class="sec-kicker">Why Vein Compiles 1.88× Faster</div>
+        <h3>Flat O(1) Middleware Types + Full Parity</h3>
+        <p>Official <code>inngest@3.x</code> recursively walks middleware tuples with deep <code>Combine</code>, <code>Simplify</code>, and <code>JsonifyObject</code> conditional types on every <code>createFunction</code> call.</p>
+        <ul class="ul" style="margin-bottom:0">
+          <li><strong>Cached Middleware Context:</strong> Resolved once on <code>Inngest</code> and reused in O(1) across 620+ functions.</li>
+          <li><strong>Zero-Dep 28 KB Bundle:</strong> Instant installs, zero transitive bloat.</li>
+          <li><strong>Strict Portability Parity:</strong> Passes <code>GetFunctionInput</code>, <code>GetFunctionOutput</code>, <code>FailureEventPayload</code>, <code>@inngest/realtime</code>, and <code>@inngest/middleware-sentry</code>.</li>
+          <li><strong>Built-In Inspector UI:</strong> Served directly from the Blood binary at <code>:8288</code>.</li>
         </ul>
       </div>
     </div>
   </div>
 </section>
 
-<section id="complaints">
+<section id="cli-mcp">
   <div class="wrap">
-    <div class="sec-kicker">Built From Real Developer Frustrations</div>
-    <h2>Every major ecosystem complaint, fixed at the root.</h2>
-    <p class="sec-lead">We audited Reddit, Hacker News, and production postmortems across Inngest, Trigger.dev, BullMQ, and Temporal—and eliminated every structural pain point.</p>
+    <div class="sec-kicker">AI-Native Operations</div>
+    <h2>Full <code>vein</code> CLI &amp; 14-tool <code>vein mcp</code> server.</h2>
+    <p class="sec-lead">Operate durable workflows from your terminal or connect <code>vein mcp</code> directly to Claude Code, Cursor, Codex, or Antigravity so your coding agent can search runs, inspect memoized traces, emit test events, and bulk-replay the DLQ.</p>
 
-    <div style="overflow-x:auto">
+    <div class="glass card">
+      <div class="tabs">
+        <button class="tab active" onclick="showTab('cli', this)">vein CLI</button>
+        <button class="tab" onclick="showTab('mcp', this)">vein mcp (14 Tools)</button>
+        <button class="tab" onclick="showTab('host', this)">Self-Host in 10s</button>
+        <button class="tab" onclick="showTab('docker', this)">Docker / Fly.io</button>
+      </div>
+
+      <pre id="code-box"># Start local Blood engine + built-in Inspector UI at http://127.0.0.1:8288
+vein dev --port 8288 --app http://localhost:3000/api/inngest
+
+# Search runs by status, function, or event payload
+vein runs --status FAILED --fn sync-dnc-with-instantly
+
+# Inspect a run's step-by-step memoized WAL trace
+vein inspect 019b4c8e-7a12-7c00-9f1a-8821c0a4e102
+
+# Bulk-replay every FAILED run in the Dead-Letter Queue
+vein replay --failed --fn sync-dnc-with-instantly
+
+# Bulk-cancel runaway jobs for a single function
+vein cancel --fn scrape-leads</pre>
+
+      <div class="tool-pills" aria-label="14 built-in vein mcp tools">
+        <span class="tool-pill">vein_status</span>
+        <span class="tool-pill">vein_list_apps</span>
+        <span class="tool-pill">vein_list_functions</span>
+        <span class="tool-pill">vein_sync_app</span>
+        <span class="tool-pill">vein_send_event</span>
+        <span class="tool-pill">vein_list_events</span>
+        <span class="tool-pill">vein_list_runs</span>
+        <span class="tool-pill">vein_inspect_run</span>
+        <span class="tool-pill">vein_replay_run</span>
+        <span class="tool-pill">vein_replay_failed</span>
+        <span class="tool-pill">vein_cancel_run</span>
+        <span class="tool-pill">vein_realtime_publish</span>
+        <span class="tool-pill">vein_search_runs</span>
+        <span class="tool-pill">vein_delete_env</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="ecosystem">
+  <div class="wrap">
+    <div class="sec-kicker">Ecosystem Comparison</div>
+    <h2>Built from real production frustrations.</h2>
+    <p class="sec-lead">No per-step billing cliffs, no multi-container Postgres+Redis sprawl, no Redis LRU eviction traps, and no TypeScript compiler meltdowns.</p>
+
+    <div class="glass table-wrap">
       <table>
         <thead>
           <tr>
-            <th>Pain Point</th>
+            <th>Capability / Pain Point</th>
             <th>Inngest</th>
             <th>Trigger.dev</th>
             <th>BullMQ</th>
@@ -361,30 +1058,30 @@
             <td class="bad">Multi-container stack</td>
             <td class="warn">Redis + workers + UI</td>
             <td class="bad">4+ services + shards</td>
-            <td class="ok">1 single 7.1 MB binary + NVMe</td>
+            <td class="ok">1 single 7.1–7.7 MB binary + NVMe</td>
           </tr>
           <tr>
-            <td><strong>TypeScript compile speed</strong></td>
-            <td class="bad">815k instantiations</td>
+            <td><strong>TypeScript compile load</strong></td>
+            <td class="bad">814.9k instantiations</td>
             <td class="warn">Moderate</td>
             <td class="ok">Fast (no steps)</td>
             <td class="warn">Strict replay types</td>
-            <td class="ok">294k instantiations (-63.9%)</td>
+            <td class="ok">294.5k instantiations (-63.9%)</td>
           </tr>
           <tr>
-            <td><strong>Silent job eviction / loss</strong></td>
+            <td><strong>Crash durability</strong></td>
             <td class="ok">Durable</td>
             <td class="ok">Durable</td>
             <td class="bad">Redis LRU trap</td>
             <td class="ok">Durable</td>
-            <td class="ok">Embedded SQLite WAL (fsync)</td>
+            <td class="ok">SQLite WAL sync=FULL (15/15 kill -9)</td>
           </tr>
           <tr>
-            <td><strong>Hung runs &amp; DLQ bulk replay</strong></td>
+            <td><strong>Hung runs &amp; DLQ replay</strong></td>
             <td class="warn">Manual / Cloud UI</td>
             <td class="warn">Dashboard only</td>
             <td class="bad">DIY tooling</td>
-            <td class="warn">CLI/Reset ops</td>
+            <td class="warn">CLI / Reset ops</td>
             <td class="ok">Auto lease recovery + 1-cmd DLQ replay</td>
           </tr>
           <tr>
@@ -393,7 +1090,7 @@
             <td class="warn">Limited</td>
             <td class="bad">None</td>
             <td class="bad">None</td>
-            <td class="ok">Built-in 12-tool `vein mcp`</td>
+            <td class="ok">Built-in 14-tool <code>vein mcp</code></td>
           </tr>
         </tbody>
       </table>
@@ -401,26 +1098,71 @@
   </div>
 </section>
 
+<section id="examples">
+  <div class="wrap">
+    <div class="sec-kicker">Open-Source Showcase Apps</div>
+    <h2>Three real apps in <code>examples/</code>, ready to run.</h2>
+    <p class="sec-lead">Clone and run these reference architectures to see Vein's durable steps, zero-RAM sleeps, CEL event matching, and per-tenant flow controls in action.</p>
+
+    <div class="grid-3">
+      <div class="glass glass-hover card">
+        <div class="sec-kicker">examples/ai-research-pipeline</div>
+        <h3>Multi-Agent Deep Research</h3>
+        <p>Fans out parallel research sub-agents via <code>step.invoke</code> and memoizes every LLM call in SQLite WAL so crashes never double-bill OpenAI or Anthropic tokens.</p>
+        <pre style="font-size:11px;padding:12px">bun examples/ai-research-pipeline/src/server.ts</pre>
+      </div>
+      <div class="glass glass-hover card">
+        <div class="sec-kicker">examples/human-in-the-loop-approvals</div>
+        <h3>7-Day Deploy Approval Saga</h3>
+        <p>Suspends on <code>step.waitForEvent</code> with CEL filtering and 0 bytes of RAM for up to 7 days, plus instant mid-flight abort via <code>cancelOn</code>.</p>
+        <pre style="font-size:11px;padding:12px">bun examples/human-in-the-loop-approvals/src/server.ts</pre>
+      </div>
+      <div class="glass glass-hover card">
+        <div class="sec-kicker">examples/webhook-fanout-engine</div>
+        <h3>Debounced Stripe Webhook Engine</h3>
+        <p>Combines <code>idempotency</code>, <code>debounce</code>, and per-tenant <code>concurrency</code> to absorb 10,000+ webhook bursts on a $4 VPS without starving tenants.</p>
+        <pre style="font-size:11px;padding:12px">bun examples/webhook-fanout-engine/src/server.ts</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section id="cloud">
   <div class="wrap">
-    <div class="sec-kicker">Hosted or Self-Hosted</div>
-    <h2>Vein Cloud — or host it yourself for €3.79/mo.</h2>
-    <p class="sec-lead">Zero per-step tax. Pick a dedicated NVMe Blood node on <strong>Vein Cloud</strong> with continuous R2 backups, or download the MIT binary and run on Hetzner/Fly.io.</p>
+    <div class="sec-kicker">Self-Hosted MIT vs Vein Cloud</div>
+    <h2>Self-host for €3.79/mo — or scale with Vein Cloud HA.</h2>
+    <p class="sec-lead">Same zero-GC Blood binary everywhere. Run the MIT-licensed binary on your own NVMe box with zero per-step tax, or let <strong>Vein Cloud</strong> manage dedicated NVMe nodes, active-passive HA, continuous R2 WAL backups, and global Edge Routing.</p>
 
-    <div class="calc">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:10px">
-        <div style="font-family:var(--mono);font-size:13px">Monthly Volume: <strong id="vol-label" style="color:var(--red)">10,000,000 steps / mo</strong></div>
+    <div class="glass calc">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:12px">
+        <div style="font-family:var(--mono);font-size:13px">Monthly Volume: <strong id="vol-label" style="color:#ff5a4f">10,000,000 steps / mo</strong></div>
         <div style="font-family:var(--mono);font-size:13px">
           Inngest Cloud: <span id="cost-inngest" class="bad">$350/mo</span> &nbsp;·&nbsp;
           Vein Cloud: <span id="cost-vein" class="ok">$12/mo</span> &nbsp;·&nbsp;
-          Hetzner Self-Host: <span class="ok">$4.20/mo</span>
+          Self-Host (Hetzner CAX11): <span class="ok">$4.20/mo</span>
         </div>
       </div>
-      <input type="range" min="1" max="50" value="10" oninput="updateCalc(this.value)" />
+      <input type="range" min="1" max="50" value="10" aria-label="Monthly step volume in millions" oninput="updateCalc(this.value)" />
     </div>
 
-    <div class="grid-3">
-      <div class="card price-card">
+    <div class="grid-4">
+      <div class="glass glass-hover card price-card">
+        <div>
+          <div class="sec-kicker">Self-Hosted · MIT</div>
+          <h3>Open Source</h3>
+          <div class="price">$0<span> / license</span></div>
+          <ul class="ul">
+            <li>Full 7.1–7.7 MB Blood binary</li>
+            <li>Unlimited steps, runs &amp; apps</li>
+            <li>Embedded SQLite WAL + Inspector UI</li>
+            <li>14-tool <code>vein mcp</code> &amp; CLI included</li>
+            <li>Runs on €3.79/mo Hetzner or Fly.io</li>
+          </ul>
+        </div>
+        <a class="btn" href="#cli-mcp">Self-Host in 10s</a>
+      </div>
+
+      <div class="glass glass-hover card price-card">
         <div>
           <div class="sec-kicker">Vein Cloud · Hobby</div>
           <h3>Free</h3>
@@ -428,98 +1170,43 @@
           <ul class="ul">
             <li>1,000,000 steps / month</li>
             <li>Shared NVMe Blood cluster</li>
-            <li>Built-in Inspector UI &amp; MCP endpoint</li>
-            <li>7-day trace retention</li>
+            <li>Managed Inspector UI &amp; MCP URL</li>
+            <li>7-day step trace retention</li>
           </ul>
         </div>
-        <button class="btn" onclick="openCloudModal('Free ($0/mo)')">Launch Free Workspace</button>
+        <button class="btn" onclick="openCloudModal('Free ($0/mo)')">Launch Free</button>
       </div>
 
-      <div class="card price-card featured">
+      <div class="glass glass-hover card price-card featured">
         <div>
           <div class="sec-kicker">Vein Cloud · Most Popular</div>
           <h3>Starter Node</h3>
           <div class="price">$12<span> / mo</span></div>
           <ul class="ul">
-            <li><strong>Unlimited steps</strong> (no per-step billing)</li>
-            <li>Dedicated 2 vCPU / 4 GB NVMe Blood node</li>
+            <li><strong>Unlimited steps</strong> (0 per-step tax)</li>
+            <li>Dedicated 2 vCPU / 4 GB NVMe node</li>
             <li>Continuous Cloudflare R2 WAL backups</li>
-            <li>30-day step traces + DLQ bulk replay</li>
-            <li>1-click region choice (US-East / EU-Central)</li>
+            <li>30-day traces + 1-click DLQ replay</li>
+            <li>US-East / EU-Central region choice</li>
           </ul>
         </div>
-        <button class="btn primary" onclick="openCloudModal('Starter Node ($12/mo)')">Provision Dedicated Node</button>
+        <button class="btn primary" onclick="openCloudModal('Starter Node ($12/mo)')">Provision Node</button>
       </div>
 
-      <div class="card price-card">
+      <div class="glass glass-hover card price-card">
         <div>
           <div class="sec-kicker">Vein Cloud · Production</div>
-          <h3>Scale HA</h3>
+          <h3>Scale HA + Edge</h3>
           <div class="price">$49<span> / mo</span></div>
           <ul class="ul">
-            <li><strong>Unlimited steps</strong> · 50,000+ steps/sec</li>
-            <li>Active-passive HA failover + PITR</li>
+            <li><strong>Unlimited steps</strong> · Dedicated NVMe HA</li>
+            <li>Active-passive failover + PITR</li>
+            <li>Managed Global Edge Router</li>
             <li>Private VPC peering &amp; custom domains</li>
-            <li>90-day traces + Slack/PagerDuty DLQ alerts</li>
+            <li>90-day traces + Slack/PagerDuty alerts</li>
           </ul>
         </div>
-        <button class="btn" onclick="openCloudModal('Scale HA ($49/mo)')">Provision Scale HA</button>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section id="cli-mcp">
-  <div class="wrap">
-    <div class="sec-kicker">AI-Native Developer Experience</div>
-    <h2>Full-featured CLI &amp; 12-tool MCP server.</h2>
-    <p class="sec-lead">Operate Vein from your terminal or wire <code>vein mcp</code> directly into Claude Code, Cursor, Codex, or Antigravity so your coding agent can inspect failed traces, emit test events, and replay the DLQ.</p>
-
-    <div class="tabs">
-      <button class="tab active" onclick="showTab('cli', this)">vein CLI</button>
-      <button class="tab" onclick="showTab('mcp', this)">vein mcp (12 Tools)</button>
-      <button class="tab" onclick="showTab('migrate', this)">60s Inngest Migration</button>
-      <button class="tab" onclick="showTab('host', this)">$4/mo Hetzner Deploy</button>
-    </div>
-
-    <pre id="code-box"># Start local Blood engine + Inspector UI at http://127.0.0.1:8288
-vein dev --port 8288 --app http://localhost:3000/api/inngest
-
-# Inspect a run's step-by-step memoized trace
-vein inspect 019b4c8e-7a12-7c00-9f1a-8821c0a4e102
-
-# Bulk-replay every FAILED run in the Dead-Letter Queue
-vein replay --failed --fn ai-clients-sync-dnc-with-instantly
-
-# Bulk-cancel runaway jobs for a single function
-vein cancel --fn ai-clients-scrape-leads</pre>
-  </div>
-</section>
-
-<section id="examples">
-  <div class="wrap">
-    <div class="sec-kicker">Open-Source Showcase Apps</div>
-    <h2>Three real apps built on Vein, ready to host.</h2>
-    <p class="sec-lead">Clone, deploy, and run these open-source reference architectures from <code>examples/</code> to see Vein's durable steps, zero-RAM sleeps, and multi-tenant flow controls in action.</p>
-
-    <div class="grid-3">
-      <div class="card">
-        <div class="sec-kicker">examples/ai-research-pipeline</div>
-        <h3>Multi-Agent Deep Research</h3>
-        <p>Fans out research sub-angles via <code>step.invoke</code> and memoizes every LLM call in SQLite WAL so retries never re-bill OpenAI/Anthropic tokens.</p>
-        <pre style="font-size:11px">bun examples/ai-research-pipeline/src/server.ts</pre>
-      </div>
-      <div class="card">
-        <div class="sec-kicker">examples/human-in-the-loop-approvals</div>
-        <h3>7-Day Deploy Approval Saga</h3>
-        <p>Suspends on <code>step.waitForEvent</code> with CEL filtering and 0 bytes of RAM for up to 7 days, plus instant mid-flight abort via <code>cancelOn</code>.</p>
-        <pre style="font-size:11px">bun examples/human-in-the-loop-approvals/src/server.ts</pre>
-      </div>
-      <div class="card">
-        <div class="sec-kicker">examples/webhook-fanout-engine</div>
-        <h3>Debounced Stripe Webhook Engine</h3>
-        <p>Combines <code>idempotency</code>, <code>debounce</code>, and per-tenant <code>concurrency</code> to absorb 10,000+ webhook bursts on a $4 VPS without starving tenants.</p>
-        <pre style="font-size:11px">bun examples/webhook-fanout-engine/src/server.ts</pre>
+        <button class="btn" onclick="openCloudModal('Scale HA + Edge ($49/mo)')">Provision Scale HA</button>
       </div>
     </div>
   </div>
@@ -530,57 +1217,97 @@ vein cancel --fn ai-clients-scrape-leads</pre>
     <div class="sec-kicker">Documentation</div>
     <h2>Everything you need to ship today.</h2>
     <div class="grid-3">
-      <a class="card" href="https://github.com/TheLiberal/vein/blob/main/docs/MIGRATION.md" target="_blank">
+      <a class="glass glass-hover card" href="https://github.com/TheLiberal/vein/blob/main/docs/MIGRATION.md" target="_blank" rel="noopener">
+        <div class="sec-kicker">docs/MIGRATION.md</div>
         <h3>60-Second Migration Guide →</h3>
-        <p>Swap <code>inngest</code> for <code>vein-sdk</code> in <code>package.json</code> with zero code changes across Next.js, Express, Hono, and Edge.</p>
+        <p style="margin-bottom:0">Swap <code>inngest</code> for <code>vein-sdk</code> in <code>package.json</code> with zero code changes across Next.js, Express, Hono, and Edge runtimes.</p>
       </a>
-      <a class="card" href="https://github.com/TheLiberal/vein/blob/main/docs/HOSTING.md" target="_blank">
+      <a class="glass glass-hover card" href="https://github.com/TheLiberal/vein/blob/main/docs/HOSTING.md" target="_blank" rel="noopener">
+        <div class="sec-kicker">docs/HOSTING.md</div>
         <h3>Hosting &amp; Resource Guide →</h3>
-        <p>Why local NVMe + WAL SQLite beats Postgres+Redis, plus ready-to-deploy Hetzner, Fly.io, Docker, and systemd configs.</p>
+        <p style="margin-bottom:0">Why local NVMe + SQLite WAL outperforms Postgres+Redis, plus ready-to-deploy Hetzner, Fly.io, Docker, and systemd configs.</p>
       </a>
-      <a class="card" href="https://github.com/TheLiberal/vein/blob/main/docs/BENCHMARKS.md" target="_blank">
-        <h3>Acquisity Benchmark Report →</h3>
-        <p>Full reproducible TypeScript compiler diagnostics and Blood engine throughput measurements.</p>
+      <a class="glass glass-hover card" href="https://github.com/TheLiberal/vein/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">
+        <div class="sec-kicker">docs/BENCHMARKS.md</div>
+        <h3>Verified Benchmark Report →</h3>
+        <p style="margin-bottom:0">Full reproducible TypeScript compiler diagnostics, 620-function monorepo timings, and Linux ARM64 soak &amp; <code>kill -9</code> chaos logs.</p>
       </a>
     </div>
   </div>
 </section>
 
 <footer>
-  <div class="wrap" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px">
-    <div>VEIN · Written in <a href="https://blood-lang.org" target="_blank" style="color:var(--red)">Blood</a> · MIT Open Source</div>
-    <div><a href="https://github.com/TheLiberal/vein" target="_blank">github.com/TheLiberal/vein</a></div>
+  <div class="wrap" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px">
+    <div style="display:flex;align-items:center;gap:10px">
+      <span class="brand-mark" style="width:24px;height:24px;border-radius:6px"><img src="./img/logo-2d-mark.webp" alt="Vein" width="24" height="24" /></span>
+      <span>VEIN · Written in <a href="https://blood-lang.org" target="_blank" rel="noopener" style="color:var(--red)">Blood</a> · MIT Open Source</span>
+    </div>
+    <div><a href="https://github.com/TheLiberal/vein" target="_blank" rel="noopener">github.com/TheLiberal/vein</a></div>
   </div>
 </footer>
 
 <div class="modal-bg" id="cloud-modal" onclick="if(event.target===this)closeCloudModal()">
-  <div class="modal">
+  <div class="glass modal">
     <div class="sec-kicker">Vein Cloud Provisioner</div>
-    <h3 style="margin:0 0 8px" id="modal-plan">Starter Node ($12/mo)</h3>
-    <p style="color:var(--muted);font-size:13px;margin:0 0 16px">Spin up a dedicated NVMe Blood durable execution node with automatic TLS, R2 WAL backups, and an MCP endpoint.</p>
-    <input id="cloud-email" type="email" placeholder="you@company.com" />
-    <input id="cloud-region" type="text" value="us-east-1 (iad) · NVMe ARM64" />
+    <h3 style="margin:0 0 8px" id="modal-plan">Vein Cloud — Starter Node ($12/mo)</h3>
+    <p style="color:var(--muted);font-size:13px;margin:0 0 16px">Spin up a dedicated NVMe Blood durable execution node with automatic TLS, continuous R2 WAL backups, Edge Router, and an authenticated MCP endpoint.</p>
+    <input id="cloud-email" type="email" placeholder="you@company.com" aria-label="Work email" />
+    <input id="cloud-region" type="text" value="us-east-1 (iad) · NVMe ARM64" aria-label="Deployment region" />
     <div style="display:flex;gap:10px;justify-content:flex-end">
-      <button class="btn" onclick="closeCloudModal()">Cancel</button>
-      <button class="btn primary" onclick="provisionCloud()">Provision Node</button>
+      <button class="btn sm" onclick="closeCloudModal()">Cancel</button>
+      <button class="btn primary sm" onclick="provisionCloud()">Provision Node</button>
     </div>
-    <div id="cloud-result" style="font-family:var(--mono);font-size:12px;color:var(--green);margin-top:12px"></div>
+    <div id="cloud-result" style="font-family:var(--mono);font-size:12px;color:var(--green);margin-top:14px;white-space:pre-wrap"></div>
   </div>
 </div>
 
 <script>
+const INSTALL_MODES = {
+  dev: 'bun add vein-sdk && vein dev --port 8288',
+  sdk: 'npm pkg set dependencies.inngest="npm:vein-sdk@^0.1.0" && bun install',
+  mcp: 'vein mcp --url http://127.0.0.1:8288'
+};
+
+let currentInstallCmd = INSTALL_MODES.dev;
+
+function setInstallMode(mode, btn) {
+  document.querySelectorAll('.install-mode').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  currentInstallCmd = INSTALL_MODES[mode];
+  document.getElementById('install-cmd-text').textContent = currentInstallCmd;
+  const copyBtn = document.getElementById('copy-install-btn');
+  copyBtn.textContent = 'Copy';
+  copyBtn.classList.remove('copied');
+}
+
+async function copyInstall() {
+  const btn = document.getElementById('copy-install-btn');
+  try {
+    await navigator.clipboard.writeText(currentInstallCmd);
+    btn.textContent = 'Copied ✓';
+    btn.classList.add('copied');
+    setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('copied'); }, 1800);
+  } catch {
+    btn.textContent = 'Select & Copy';
+  }
+}
+
 const CODE_TABS = {
-  cli: `# Start local Blood engine + Inspector UI at http://127.0.0.1:8288
+  cli: `# Start local Blood engine + built-in Inspector UI at http://127.0.0.1:8288
 vein dev --port 8288 --app http://localhost:3000/api/inngest
 
-# Inspect a run's step-by-step memoized trace
+# Search runs by status, function, or event payload
+vein runs --status FAILED --fn sync-dnc-with-instantly
+
+# Inspect a run's step-by-step memoized WAL trace
 vein inspect 019b4c8e-7a12-7c00-9f1a-8821c0a4e102
 
 # Bulk-replay every FAILED run in the Dead-Letter Queue
-vein replay --failed --fn ai-clients-sync-dnc-with-instantly
+vein replay --failed --fn sync-dnc-with-instantly
 
 # Bulk-cancel runaway jobs for a single function
-vein cancel --fn ai-clients-scrape-leads`,
+vein cancel --fn scrape-leads`,
+
   mcp: `// Add to Claude Code, Cursor, Codex, or Antigravity MCP config:
 {
   "mcpServers": {
@@ -591,25 +1318,23 @@ vein cancel --fn ai-clients-scrape-leads`,
   }
 }
 
-// Exposes 12 live tools + 3 resources:
+// Exposes 14 live tools (1.10 ms round-trip):
 // vein_status · vein_list_apps · vein_list_functions · vein_sync_app
 // vein_send_event · vein_list_events · vein_list_runs · vein_inspect_run
-// vein_replay_run · vein_replay_failed · vein_cancel_run · vein_realtime_publish`,
-  migrate: `// package.json — 1-line drop-in replacement for Inngest v3.x
-{
-  "dependencies": {
-    "inngest": "npm:vein-sdk@^0.1.0"
-  }
-}
+// vein_replay_run · vein_replay_failed · vein_cancel_run
+// vein_realtime_publish · vein_search_runs · vein_delete_env`,
 
-// All existing imports work unchanged:
-// import { Inngest, NonRetriableError, InngestMiddleware } from "inngest";
-// import { serve } from "inngest/next";
-// import { getAsyncCtx } from "inngest/experimental";`,
   host: `# €3.79/mo Hetzner CAX11 (2 vCPU ARM64, 4 GB RAM, 40 GB NVMe)
+# Native 7.7 MB Linux ARM64 ELF · 11.4 MB idle RSS · 198 runs/sec sustained
 scp bin/vein root@your-vps:/usr/local/bin/vein
 scp deploy/systemd/vein.service root@your-vps:/etc/systemd/system/
-ssh root@your-vps "systemctl enable --now vein"
+ssh root@your-vps "systemctl enable --now vein"`,
+
+  docker: `# Run with embedded SQLite WAL mounted on NVMe volume
+docker run -d --name vein \\
+  -p 8288:8288 \\
+  -v vein-data:/data \\
+  ghcr.io/theliberal/vein:latest start --db /data/vein.db
 
 # Or 1-command Fly.io deploy (~$5.50/mo):
 fly deploy -c deploy/fly.toml`
@@ -637,12 +1362,12 @@ function logSim(msg) {
 }
 function setNode(i, cls, text) {
   const n = document.getElementById('n' + i);
-  n.className = 'vnode ' + cls;
+  n.className = cls ? ('vnode ' + cls) : 'vnode';
   document.getElementById('s' + i).textContent = text;
 }
 function resetSim() {
   for (let i = 0; i < 5; i++) setNode(i, '', 'waiting');
-  document.getElementById('sim-badge').textContent = 'IDLE · WAL READY';
+  document.getElementById('sim-badge').textContent = 'IDLE · WAL SYNC=FULL READY';
   document.getElementById('sim-log').textContent = '[vein] Reset complete. Ready for next durable run.';
 }
 async function runSim(crash) {
@@ -650,37 +1375,37 @@ async function runSim(crash) {
   const wait = ms => new Promise(r => setTimeout(r, ms));
   document.getElementById('sim-badge').textContent = 'EXECUTING · BLOOD WORKER';
   setNode(0, 'done', 'ingested (0.2ms)');
-  logSim('[0.2ms] POST /e/prod -> order/created persisted to bsqlite WAL');
-  await wait(350);
+  logSim('[0.2ms] POST /e/prod -> order/created persisted to bsqlite WAL (sync=FULL)');
+  await wait(340);
   setNode(1, 'active', 'running...');
-  await wait(450);
+  await wait(420);
   setNode(1, 'done', 'memoized (1.4ms)');
   logSim('[1.6ms] 206 StepRun "charge-stripe" -> { chargeId: "ch_9f2a" } committed to WAL');
-  await wait(350);
+  await wait(320);
   setNode(2, 'active', 'sleeping (0B RAM)');
   logSim('[1.9ms] 206 Sleep "24h" -> worker released (0 bytes RAM held)');
-  await wait(450);
+  await wait(420);
   setNode(2, 'done', 'woke on timer');
   setNode(3, 'active', 'running...');
-  await wait(450);
+  await wait(420);
   if (crash) {
     setNode(3, 'crashed', '500 CRASHED!');
     document.getElementById('sim-badge').textContent = 'RETRYING · REPLAYING WAL';
     logSim('[2.4ms] 500 Worker OOM on "llm-report" -> scheduling retry (attempt 1)');
-    await wait(700);
+    await wait(650);
     setNode(1, 'cached', 'REPLAY HIT (0.04ms)');
     setNode(2, 'cached', 'REPLAY HIT (0.01ms)');
     logSim('[3.1ms] Replay: "charge-stripe" served from WAL cache (Stripe NOT double-charged!)');
-    await wait(500);
+    await wait(460);
     setNode(3, 'active', 'retrying...');
-    await wait(450);
+    await wait(420);
   }
   setNode(3, 'done', 'memoized (2.1ms)');
   logSim('[3.8ms] 206 StepRun "llm-report" -> { ok: true } committed to WAL');
-  await wait(300);
+  await wait(280);
   setNode(4, 'done', '200 OK');
   document.getElementById('sim-badge').textContent = 'COMPLETED · 0 ERRORS';
-  logSim('[4.1ms] Run COMPLETED durably. Total engine RSS: 24.1 MB.');
+  logSim('[4.1ms] Run COMPLETED durably. Engine RSS flat at 24.3 MB (0 GC pauses).');
 }
 
 function openCloudModal(plan) {
