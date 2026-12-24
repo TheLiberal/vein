@@ -230,8 +230,9 @@ pub fn execute_batch(
     let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
     let finish_ms = now_ms()
 
-    // Commit all results back to SQLite WAL in one lock acquisition
+    // Commit all results back to SQLite WAL in ONE Group-Commit transaction!
     std.sync.Shared.with_mutex(store_lock, { mut st =>
+        let _ = try st.begin_tx()
         for i in 0..results.len() {
             if i >= valid_runs.len() { break }
             let run = valid_runs[i].clone()
@@ -242,6 +243,7 @@ pub fn execute_batch(
                 }
             }
         }
+        let _ = try st.commit_tx()
     })
 }
 

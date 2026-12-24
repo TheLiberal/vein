@@ -41,6 +41,14 @@ priv struct Cli {
     poll_ms: u64,
     @cli.Command(last_wins: true, default: "1024", value_name: "N", help: "Max concurrent in-flight HTTP runs per reactor batch (default 1024)")
     max_concurrency: u64,
+    @cli.Command(last_wins: true, default: "normal", value_name: "MODE", help: "SQLite WAL durability mode: 'full' (fsync every group commit) or 'normal'")
+    sync_mode: str,
+    @cli.Command(last_wins: true, default: "30", value_name: "DAYS", help: "Prune completed/cancelled runs older than N days (default 30)")
+    retention_days: u64,
+    @cli.Command(last_wins: true, default: "900000", value_name: "MS", help: "Reclaim stale RUNNING leases older than MS (default 900000 = 15m)")
+    stale_lease_ms: i64,
+    @cli.Command(help: "Production mode: enforce SSRF protection (block RFC1918 private IPs) and full fsync")
+    prod: bool,
     @cli.Command(last_wins: true, value_name: "URL", help: "Optional app URL to sync on boot (e.g. http://localhost:3000/api/inngest)")
     app_url: Option<str>,
 }
@@ -117,10 +125,13 @@ priv layer VeinApp(
                     let out: Vec<str> = []
                     match parsed {
                         .List { items } => {
+                            // Group-commit batch event ingestion in a single WAL transaction!
+                            let _ = try st.begin_tx()
                             for i in 0..items.len() {
                                 let id = try { st.ingest_single_event_in_env(items[i].clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
                                 if !id.is_empty() { out.push(id) }
                             }
+                            let _ = try st.commit_tx()
                         }
                         .Object { .. } => {
                             let id = try { st.ingest_single_event_in_env(parsed.clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
@@ -349,15 +360,23 @@ priv fn worker_loop(
     signing_key: str,
     poll_ms: u64,
     batch_limit: u64,
+    stale_lease_ms: i64,
+    retention_ms: i64,
+    do_maintenance: bool,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let sleep_dur = std.time.Duration { ns: (poll_ms * 1_000_000).to_i64() }
     let claim_cap = std.num.max(batch_limit, 1u64).to_i64()
+    let last_maint_ms: i64 = 0
     while !std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
         let ts = now_ms()
         let due: Vec<RunRecord> = std.sync.Shared.with_mutex(store_lock, { mut st =>
             let _ = try st.tick_timers(ts)
-            let _ = try st.reclaim_stale_runs(ts, 900_000)
+            let _ = try st.reclaim_stale_runs(ts, stale_lease_ms)
+            if do_maintenance && (ts - last_maint_ms > 60_000) {
+                let _ = try st.maintain_wal_and_prune(ts, retention_ms)
+                last_maint_ms = ts
+            }
             try { st.claim_due_runs(ts, claim_cap)? } catch { _ => [] }
         })
         if due.len() == 0 {
@@ -382,7 +401,8 @@ pub fn main() -> u8 {
             }
         }
 
-        let store = try { Store.open(args.db.clone())? } catch {
+        let full_sync = args.prod || args.sync_mode == "full"
+        let store = try { Store.open_with_sync(args.db.clone(), full_sync)? } catch {
             e => {
                 std.sys.Stdio.eprintln("vein: failed to open database '${args.db}': $e")
                 return 1u8
@@ -397,25 +417,29 @@ pub fn main() -> u8 {
         }
 
         let per_dispatcher = std.num.max(args.max_concurrency / 4u64, 16u64)
-        std.sys.Stdio.eprintln("vein 0.2.0 (blood · async reactor) listening on http://0.0.0.0:${args.port} · db=${args.db} · max_concurrency=${args.max_concurrency}")
+        let retention_ms = (args.retention_days * 86_400_000u64).to_i64()
+        let stale_ms = args.stale_lease_ms
+        let sync_label = if full_sync { "FULL" } else { "NORMAL" }
+        std.sys.Stdio.eprintln("vein 0.4.0 (blood · async reactor · sync=$sync_label) listening on http://0.0.0.0:${args.port} · db=${args.db} · max_concurrency=${args.max_concurrency}")
 
         let key_worker = args.signing_key.clone()
         let poll_worker = args.poll_ms
+        let allow_priv = !args.prod
         let reactor_cfg = http.ClientReactorConfig {
-            allow_http: true,
-            allow_private_ips: true,
+            allow_http: !args.prod,
+            allow_private_ips: allow_priv,
             max_conns_per_host: 0u64,
             max_idle_per_host: 256u64,
             max_idle_total: 1024u64,
         }
 
         scope {
-            // 4 concurrent kqueue/epoll reactor dispatchers (each owns its own non-blocking reactor)
+            // 4 concurrent kqueue/epoll reactor dispatchers (w1 also runs periodic WAL checkpoint & pruning)
             let w1 = fork {
                 provide { http.Client.Reactor(reactor_cfg) } {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, true, stw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                 }
@@ -424,7 +448,7 @@ pub fn main() -> u8 {
                 provide { http.Client.Reactor(reactor_cfg) } {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                 }
@@ -433,7 +457,7 @@ pub fn main() -> u8 {
                 provide { http.Client.Reactor(reactor_cfg) } {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                 }
@@ -442,7 +466,7 @@ pub fn main() -> u8 {
                 provide { http.Client.Reactor(reactor_cfg) } {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                 }

@@ -8,3 +8,9 @@ node_modules/
 sdk/dist/
 cli/dist/
 bin/
+site/assets/3d-veins/*.blend
+site/assets/3d-veins/*.glb
+site/assets/3d-veins/src/
+site/assets/logos-3d/*.blend
+site/assets/logos-3d/*.glb
+

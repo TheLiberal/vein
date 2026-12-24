@@ -152,11 +152,19 @@ pub fn merge_step_json(steps_json: str, step_id: str, val_json: str) -> str {
 }
 
 pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    Store.open_with_sync(path, false)?
+}
+
+pub fn Store.open_with_sync(path: str, full_sync: bool) -> Store needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     if path != ":memory:" {
-        let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
+        if full_sync {
+            let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?
+        } else {
+            let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
+        }
     }
     let schema = r#"
 CREATE TABLE IF NOT EXISTS apps (
@@ -271,6 +279,46 @@ CREATE INDEX IF NOT EXISTS idx_rt_channel ON realtime_messages(channel, id);
 "#
     let _ = db.exec(schema)?
     Store { db }
+}
+
+pub fn Store.begin_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("BEGIN")?
+}
+
+pub fn Store.commit_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("COMMIT")?
+}
+
+/// Emit an `inngest/function.cancelled` internal event (avoiding recursive storms).
+priv fn Store.emit_cancelled_event(mut s: Store, env_name: str, fn_id: str, run_id: str, orig_ev_json: str, ts_now: i64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    let cancel_ev_str = "{\"name\":\"inngest/function.cancelled\",\"data\":{\"function_id\":${json_quote(fn_id)},\"run_id\":${json_quote(run_id)},\"event\":$orig_ev_json},\"ts\":$ts_now}"
+    let cval = try { std.json.decode<std.json.Value>(cancel_ev_str)? } catch { _ => std.json.Value.Null }
+    match cval {
+        .Object { .. } => {
+            let _ = s.ingest_single_event_in_env(cval, env_name, ts_now)?
+        }
+        _ => {}
+    }
+}
+
+/// Checkpoint WAL and prune terminal runs/events older than `retention_ms`.
+pub fn Store.maintain_wal_and_prune(mut s: Store, ts_now: i64, retention_ms: i64) -> i64
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let cutoff = ts_now - retention_ms
+    let p1: Vec<bsqlite.OwnedVal> = [num(cutoff)]
+    let pruned = s.db.exec_params(
+        "DELETE FROM runs WHERE status IN ('COMPLETED', 'CANCELLED') AND ended_at_ms > 0 AND ended_at_ms < ?",
+        p1.view_of(),
+    )?
+    let p2: Vec<bsqlite.OwnedVal> = [num(cutoff)]
+    let _ = s.db.exec_params("DELETE FROM events WHERE received_at_ms < ?", p2.view_of())?
+    let _ = try s.db.exec("PRAGMA wal_checkpoint(PASSIVE);")
+    pruned
 }
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
@@ -618,8 +666,11 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
                                 if should_cancel {
                                     let cp: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(act_run_id.clone())]
                                     let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', ended_at_ms = ? WHERE id = ?", cp.view_of())?
-                                    let dw: Vec<bsqlite.OwnedVal> = [txt(act_run_id)]
+                                    let dw: Vec<bsqlite.OwnedVal> = [txt(act_run_id.clone())]
                                     let _ = s.db.exec_params("DELETE FROM event_waiters WHERE run_id = ?", dw.view_of())?
+                                    if ev_name != "inngest/function.cancelled" {
+                                        let _ = try s.emit_cancelled_event(env_name.clone(), fn_id.clone(), act_run_id, act_ev_json, ts_now)
+                                    }
                                 }
                             }
                         }
@@ -892,6 +943,7 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
 
         let run_id = new_id()
         let is_fail: i64 = if ev_name == "inngest/function.failed" { 1 } else { 0 }
+        let eff_max_attempts: i64 = if is_fail != 0 { 2 } else { retries + 1 }
         let rp: Vec<bsqlite.OwnedVal> = [
             txt(run_id),
             txt(env_name.clone()),
@@ -902,7 +954,7 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
             txt("[$canonical]"),
             txt(status),
             num(0),
-            num(retries + 1),
+            num(eff_max_attempts),
             num(run_after),
             num(prio),
             txt(conc_key),
@@ -1355,15 +1407,20 @@ pub fn Store.retry_or_fail_run(mut s: Store, run: RunRecord, error_msg: str, no_
     }
 }
 
-/// Cancel a run by ID.
+/// Cancel a run by ID and emit `inngest/function.cancelled`.
 pub fn Store.cancel_run(mut s: Store, run_id: str, ts_now: i64) -> bool
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { bsqlite.Error }
 {
+    let q: Vec<bsqlite.OwnedVal> = [txt(run_id.clone())]
+    let rs = s.db.query_params("SELECT env, fn_id, event_json FROM runs WHERE id = ?", q.view_of())?
     let p: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(run_id.clone())]
     let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', ended_at_ms = ? WHERE id = ?", p.view_of())?
-    let dw: Vec<bsqlite.OwnedVal> = [txt(run_id)]
+    let dw: Vec<bsqlite.OwnedVal> = [txt(run_id.clone())]
     let _ = s.db.exec_params("DELETE FROM event_waiters WHERE run_id = ?", dw.view_of())?
+    if rs.rows.len() > 0 {
+        let _ = try s.emit_cancelled_event(cell_str(rs, 0, 0), cell_str(rs, 0, 1), run_id, cell_str(rs, 0, 2), ts_now)
+    }
     true
 }
 

@@ -283,117 +283,180 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       if (hooks.beforeExecution) await hooks.beforeExecution();
     }
 
-    let resultData: any = undefined;
-    let resultError: any = undefined;
-    let interrupt: StepInterrupt | undefined = undefined;
+    const execTurn = async (): Promise<{
+      status: number;
+      headers: Record<string, string>;
+      body: string;
+    }> => {
+      let resultData: any = undefined;
+      let resultError: any = undefined;
+      let interrupt: StepInterrupt | undefined = undefined;
 
-    try {
-      const targetHandler = isOwnFailure ? fn.opts.onFailure! : fn.fn;
-      const outcome = await Promise.race([
-        Promise.resolve()
-          .then(() => targetHandler(runCtx))
-          .then((data) => ({ kind: "done" as const, data })),
-        stepTurn.turnInterrupt.then((intr) => ({ kind: "interrupt" as const, intr })),
-      ]);
-      if (outcome.kind === "interrupt") {
-        interrupt = outcome.intr;
-      } else {
-        resultData = outcome.data;
+      try {
+        const targetHandler = isOwnFailure ? fn.opts.onFailure! : fn.fn;
+        const outcome = await Promise.race([
+          Promise.resolve()
+            .then(() => targetHandler(runCtx))
+            .then((data) => ({ kind: "done" as const, data })),
+          stepTurn.turnInterrupt.then((intr) => ({ kind: "interrupt" as const, intr })),
+        ]);
+        if (outcome.kind === "interrupt") {
+          interrupt = outcome.intr;
+        } else {
+          resultData = outcome.data;
+        }
+      } catch (err) {
+        if (err instanceof StepInterrupt) {
+          interrupt = err;
+        } else {
+          resultError = err;
+        }
+      } finally {
+        stepTurn.dispose();
       }
-    } catch (err) {
-      if (err instanceof StepInterrupt) {
-        interrupt = err;
-      } else {
-        resultError = err;
-      }
-    } finally {
-      stepTurn.dispose();
-    }
 
-    for (const hooks of runHooksList) {
-      if (hooks.afterExecution) await hooks.afterExecution();
-    }
-
-    // If a durable step interrupted execution, return 206 with opcodes immediately
-    if (interrupt) {
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        "X-Inngest-SDK": "vein:v0.1.0",
-      };
-      if (interrupt.noRetry) {
-        headers["X-Inngest-No-Retry"] = "true";
-      }
       for (const hooks of runHooksList) {
-        if (hooks.beforeResponse) await hooks.beforeResponse();
+        if (hooks.afterExecution) await hooks.afterExecution();
       }
-      return new Response(JSON.stringify(interrupt.opcodes), {
-        status: 206,
-        headers,
-      });
-    }
 
-    // Run transformOutput hooks (e.g. error classification, Sentry, logging)
-    let resultBox: { data?: any; error?: any } = {
-      data: resultData,
-      error: resultError,
-    };
-    for (const hooks of runHooksList) {
-      if (hooks.transformOutput) {
-        const transformed = await hooks.transformOutput({ result: resultBox });
-        if (transformed?.result) {
-          resultBox = { ...resultBox, ...transformed.result };
+      if (interrupt) {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "X-Inngest-SDK": "vein:v0.4.0",
+        };
+        if (interrupt.noRetry) {
+          headers["X-Inngest-No-Retry"] = "true";
+        }
+        for (const hooks of runHooksList) {
+          if (hooks.beforeResponse) await hooks.beforeResponse();
+        }
+        return { status: 206, headers, body: JSON.stringify(interrupt.opcodes) };
+      }
+
+      let resultBox: { data?: any; error?: any } = {
+        data: resultData,
+        error: resultError,
+      };
+      for (const hooks of runHooksList) {
+        if (hooks.transformOutput) {
+          const transformed = await hooks.transformOutput({ result: resultBox });
+          if (transformed?.result) {
+            resultBox = { ...resultBox, ...transformed.result };
+          }
         }
       }
-    }
 
-    for (const hooks of runHooksList) {
-      if (hooks.finished) {
-        await hooks.finished({ result: resultBox });
-      }
-    }
-
-    for (const hooks of runHooksList) {
-      if (hooks.beforeResponse) {
-        await hooks.beforeResponse();
-      }
-    }
-
-    if (resultBox.error !== undefined) {
-      const err = resultBox.error;
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        "X-Inngest-SDK": "vein:v0.1.0",
-      };
-      let status = 500;
-      if (
-        err instanceof NonRetriableError ||
-        (err instanceof Error && (err as any).noRetry === true)
-      ) {
-        status = 400;
-        headers["X-Inngest-No-Retry"] = "true";
-      } else if (err instanceof RetryAfterError || (err instanceof Error && err.name === "RetryAfterError")) {
-        status = 500;
-        headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? 60);
+      for (const hooks of runHooksList) {
+        if (hooks.finished) {
+          await hooks.finished({ result: resultBox });
+        }
       }
 
-      const payload =
-        err instanceof Error
-          ? { name: err.name, message: err.message, stack: err.stack }
-          : { name: "Error", message: String(err) };
+      for (const hooks of runHooksList) {
+        if (hooks.beforeResponse) {
+          await hooks.beforeResponse();
+        }
+      }
 
-      return new Response(JSON.stringify(payload), { status, headers });
-    }
+      if (resultBox.error !== undefined) {
+        const err = resultBox.error;
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "X-Inngest-SDK": "vein:v0.4.0",
+        };
+        let status = 500;
+        if (
+          err instanceof NonRetriableError ||
+          (err instanceof Error && (err as any).noRetry === true)
+        ) {
+          status = 400;
+          headers["X-Inngest-No-Retry"] = "true";
+        } else if (
+          err instanceof RetryAfterError ||
+          (err instanceof Error && err.name === "RetryAfterError")
+        ) {
+          status = 500;
+          headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? 60);
+        }
 
-    return new Response(
-      JSON.stringify(resultBox.data === undefined ? null : resultBox.data),
-      {
+        const payload =
+          err instanceof Error
+            ? { name: err.name, message: err.message, stack: err.stack }
+            : { name: "Error", message: String(err) };
+
+        return { status, headers, body: JSON.stringify(payload) };
+      }
+
+      return {
         status: 200,
         headers: {
           "Content-Type": "application/json",
-          "X-Inngest-SDK": "vein:v0.1.0",
+          "X-Inngest-SDK": "vein:v0.4.0",
         },
+        body: JSON.stringify(resultBox.data === undefined ? null : resultBox.data),
+      };
+    };
+
+    // Streaming keepalive mode (`streaming: 'force'`) prevents Vercel/proxy idle timeouts
+    // on long-running steps by emitting periodic whitespace bytes while executing.
+    if (opts.streaming === "force") {
+      const encoder = new TextEncoder();
+      const resultPromise = execTurn();
+      let settled = false;
+      resultPromise.finally(() => {
+        settled = true;
+      });
+
+      // Wait briefly (25ms) so fast turns return exact HTTP status (200/206/400/500)
+      // without streaming overhead; long turns stream keepalive spaces cleanly.
+      const fastOutcome = await Promise.race([
+        resultPromise.then((r) => ({ fast: true as const, r })),
+        new Promise<{ fast: false }>((res) => setTimeout(() => res({ fast: false }), 25)),
+      ]);
+
+      if (fastOutcome.fast) {
+        return new Response(fastOutcome.r.body, {
+          status: fastOutcome.r.status,
+          headers: fastOutcome.r.headers,
+        });
       }
-    );
+
+      const stream = new ReadableStream({
+        async start(controller) {
+          const timer = setInterval(() => {
+            if (!settled) {
+              try {
+                controller.enqueue(encoder.encode(" "));
+              } catch {}
+            }
+          }, 5000);
+          try {
+            const finalRes = await resultPromise;
+            clearInterval(timer);
+            controller.enqueue(encoder.encode(finalRes.body));
+            controller.close();
+          } catch (e) {
+            clearInterval(timer);
+            controller.error(e);
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Inngest-SDK": "vein:v0.4.0",
+          "X-Vein-Streaming": "keepalive",
+        },
+      });
+    }
+
+    const finalRes = await execTurn();
+    return new Response(finalRes.body, {
+      status: finalRes.status,
+      headers: finalRes.headers,
+    });
   }
 
   return {

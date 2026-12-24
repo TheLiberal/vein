@@ -1,0 +1,53 @@
+name: Vein CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  sdk-and-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Build Vein TypeScript SDK
+        run: cd sdk && bunx tsc -p tsconfig.json
+      - name: Typecheck Vein CLI & MCP Server
+        run: cd cli && bunx tsc -p tsconfig.json --noEmit
+
+  blood-engine-linux:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, test, and build native Blood binary
+        run: |
+          cd engine
+          blood check
+          blood test
+          mkdir -p ../bin
+          blood build vein.main -o ../bin/vein --release
+          ls -lh ../bin/vein
+      - name: Run full SDK E2E, MCP, and kill -9 Chaos suites
+        run: |
+          cd sdk && bun test
+          cd ../cli && bun test
+          cd .. && bun test bench/chaos-kill9.test.ts
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vein-linux-${{ matrix.arch }}
+          path: bin/vein
