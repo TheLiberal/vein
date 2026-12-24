@@ -1,0 +1,112 @@
+---
+title: CLI & 14-Tool MCP Server
+description: Complete reference for @vein-dev/cli commands, SHA-256 auto-binary downloads, AI agent MCP setup (Claude Code, Cursor, Codex, Antigravity), and all 14 MCP tools & 3 live resources.
+---
+
+`@vein-dev/cli` provides both a fast developer CLI (`vein`) and a native **Model Context Protocol (MCP) JSON-RPC 2.0 stdio server** (`vein mcp`) so AI coding agents can inspect step traces, emit test events, sync apps, search runs, and replay failed Dead-Letter Queue jobs directly.
+
+## Installing & Auto-Binary Verification
+
+Run directly via `npx` / `bunx` or install globally:
+
+```bash
+# Zero-install execution
+npx @vein-dev/cli dev
+
+# Or install globally
+bun add -g @vein-dev/cli
+```
+
+When you run `vein dev` or `vein start`, `ensureEngineBinary()` searches in order:
+1. `VEIN_BIN` environment variable
+2. Local repo/package `bin/vein`
+3. `~/.cache/vein/v0.4.1/vein`
+4. `~/.local/bin/vein` and `/usr/local/bin/vein`
+
+If no binary is found, the CLI downloads `vein-{linux|darwin}-{x86_64|arm64}.tar.gz` and `checksums.txt` from `https://github.com/TheLiberal/vein/releases/download/v0.4.1`, verifies the **SHA-256 digest** via Node `crypto.createHash("sha256")`, extracts it, and caches it with `0o755` permissions.
+
+---
+
+## CLI Command Reference
+
+All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1:8288` (override with `--url <URL>`), and automatically send `Authorization: Bearer $VEIN_ADMIN_TOKEN` when `VEIN_ADMIN_TOKEN` is set.
+
+| Command | Description |
+|---|---|
+| `vein dev [--port 8288] [--db .vein-dev.db] [--app URL]` | Start local dev Blood engine (`--sync-mode normal`) and Inspector UI |
+| `vein start [--port 8288] [--db vein.db] [--signing-key KEY]` | Start production Blood engine with `--sync-mode full` |
+| `vein mcp [--url http://127.0.0.1:8288]` | Start the 14-tool MCP JSON-RPC 2.0 stdio server |
+| `vein status [--url URL]` | Print live `/health` JSON counters (`apps`, `functions`, `events`, `runs`) |
+| `vein sync <appUrl> [--url URL]` | Pull-sync an app's `/api/inngest` endpoint (`POST /api/v1/apps/sync`) |
+| `vein send <eventName> [jsonData] [--id ID]` | Emit an event to `POST /e/{eventKey}` |
+| `vein functions [--url URL]` | List all registered functions, retry counts, and triggers |
+| `vein runs [--status STATUS] [--fn ID] [--limit 25]` | List recent runs with optional status/function filters |
+| `vein inspect <runId>` | Print full JSON step-by-step memoized trace, input event, output, and error |
+| `vein replay <runId \| --failed [--fn ID]>` | Replay a single run or bulk-replay all `FAILED` runs in the DLQ |
+| `vein cancel <runId \| --fn ID>` | Cancel a single run or bulk-cancel all active runs of a function |
+| `vein events [--limit 25]` | List recently ingested events |
+| `vein init [file]` | Scaffold a starter `vein.functions.ts` durable function |
+| `vein doctor` | Verify engine binary availability and server `/health` connectivity |
+
+---
+
+## Connecting AI Agents (`vein mcp`)
+
+`vein mcp` speaks standard MCP (`protocolVersion: "2024-11-05"`) over `stdin`/`stdout` with **~1.10 ms** measured tool round-trip latency.
+
+### Claude Code (`~/.claude.json` or `.mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "vein": {
+      "command": "npx",
+      "args": ["-y", "@vein-dev/cli", "mcp", "--url", "http://127.0.0.1:8288"]
+    }
+  }
+}
+```
+
+### Cursor (`.cursor/mcp.json`) & Antigravity / Codex
+
+```json
+{
+  "mcpServers": {
+    "vein": {
+      "command": "vein",
+      "args": ["mcp", "--url", "http://127.0.0.1:8288"]
+    }
+  }
+}
+```
+
+---
+
+## All 14 MCP Tools
+
+| # | Tool Name | Parameters | Description |
+|---|---|---|---|
+| 1 | `vein_status` | *(none)* | Live Vein Blood engine health, registered app/function counts, and run queue metrics (`GET /health`). |
+| 2 | `vein_list_apps` | *(none)* | List all synced apps with URLs, versions, and SDK metadata (`GET /v1/apps`). |
+| 3 | `vein_list_functions` | `search?: string` | List all registered durable functions, triggers, retries, concurrency limits, and debounce settings. |
+| 4 | `vein_sync_app` | `url: string` *(required)* | Pull-sync an app endpoint (e.g., `http://localhost:3000/api/inngest`) to register its functions. |
+| 5 | `vein_send_event` | `name: string` *(required)*, `data?: object`, `id?: string`, `user?: object` | Emit a durable event to trigger matching functions or wake `step.waitForEvent` runs. |
+| 6 | `vein_list_events` | `name?: string`, `limit?: number` | List recently ingested events (default `limit: 25`) with optional name substring filter. |
+| 7 | `vein_list_runs` | `status?: enum`, `functionId?: string`, `limit?: number` | List runs filtered by status (`QUEUED`, `RUNNING`, `SLEEPING`, `WAITING`, `DEBOUNCING`, `COMPLETED`, `FAILED`, `CANCELLED`) or `functionId`. |
+| 8 | `vein_inspect_run` | `runId: string` *(required)* | Inspect a run's full step-by-step memoized trace, input event, final output, and error stack. |
+| 9 | `vein_replay_run` | `runId: string` *(required)* | Replay a single run from attempt 0 with fresh step state (`POST /v1/runs/{id}/replay`). |
+| 10 | `vein_replay_failed` | `functionId?: string` | Bulk-replay all `FAILED` runs in the Dead-Letter Queue, optionally scoped to one `functionId`. |
+| 11 | `vein_cancel_run` | `runId?: string`, `functionId?: string` | Cancel a single run by `runId`, OR bulk-cancel all active runs for a `functionId`. |
+| 12 | `vein_realtime_publish` | `channel: string`, `topic: string`, `data: any` *(all required)* | Publish a JSON message to a Vein realtime channel and topic (`POST /v1/realtime/publish`). |
+| 13 | `vein_search_runs` | `query: string` *(required)* | Full-text search across runs by function ID, event payload, output, or error text. |
+| 14 | `vein_delete_env` | `env: string` *(required)* | Tear down a PR preview / branch environment and cancel its active runs (`DELETE /v1/envs/{env}`). |
+
+## All 3 Live MCP Resources
+
+AI agents can also subscribe to or read these live JSON resources directly via `resources/read`:
+
+| Resource URI | MIME Type | Description |
+|---|---|---|
+| `vein://status` | `application/json` | Live Vein Blood engine health and run queue counters (`/health`). |
+| `vein://functions` | `application/json` | Complete manifest of all durable functions synced with Vein (`/v1/functions`). |
+| `vein://runs/failed` | `application/json` | All currently `FAILED` runs in the Dead-Letter Queue ready for inspection or bulk replay. |

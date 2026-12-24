@@ -1,0 +1,115 @@
+---
+title: One-Click Deployment Guides
+description: Deploy Vein to production in 60 seconds on Render, Fly.io, Coolify/Dokploy, Docker Compose, DigitalOcean App Platform, Kubernetes StatefulSet, or an Ubuntu/Debian VPS with Caddy.
+---
+
+Vein publishes multi-arch (`linux/arm64` and `linux/amd64`) hardened Docker images at **`ghcr.io/theliberal/vein:latest`** (non-root UID `10001`, built-in Litestream `0.3.13`, `/healthz` healthcheck) alongside prebuilt native binaries on GitHub Releases.
+
+---
+
+## 1. Ubuntu / Debian VPS (1-Line Auto-HTTPS + systemd)
+
+Best value overall: runs on a **€3.79/mo Hetzner CAX11** (2 vCPU ARM64, 4 GB RAM, 40 GB NVMe).
+
+Point an `A`/`AAAA` DNS record for `vein.yourdomain.com` at your VPS and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/deploy/vps-setup.sh \
+  | sudo sh -s -- vein.yourdomain.com
+```
+
+What `deploy/vps-setup.sh` automates:
+- Downloads the SHA-256 verified native binary to `/usr/local/bin/vein`.
+- Creates a locked-down `vein` system user and `/var/lib/vein` data directory.
+- Generates cryptographic `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` in `/etc/vein.env` (`chmod 600`).
+- Installs and enables `/etc/systemd/system/vein.service` with `LimitNOFILE=65536`, `NoNewPrivileges=true`, and `ProtectSystem=strict`.
+- Installs **Caddy** with automatic Let's Encrypt HTTPS reverse-proxying `127.0.0.1:8288`.
+- Prints the exact `INNGEST_BASE_URL`, `INNGEST_SIGNING_KEY`, `INNGEST_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` values to paste into Vercel or your app.
+
+---
+
+## 2. Render (1-Click Blueprint)
+
+Vein includes a root `render.yaml` Blueprint that provisions `ghcr.io/theliberal/vein:latest` with a 10 GB persistent disk at `/data`, `/healthz` health checks, `VEIN_PROD=true`, and auto-generated secrets:
+
+1. Click: `https://render.com/deploy?repo=https://github.com/TheLiberal/vein`
+2. Render automatically generates `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN`.
+3. Optionally set `VEIN_BACKUP_S3_URL` (+ `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) for continuous S3/R2 WAL replication.
+
+---
+
+## 3. Fly.io (Global Edge + NVMe Volume)
+
+Using `deploy/fly.toml` (`shared-cpu-2x`, 1024 MB RAM, `auto_stop_machines = "off"`, `min_machines_running = 1`, `/healthz` checks):
+
+```bash
+# 1. Initialize app from deploy/fly.toml
+fly launch --config deploy/fly.toml --no-deploy
+
+# 2. Provision a local NVMe volume in the same region as your app
+fly volumes create vein_data --region iad --size 20
+
+# 3. Set production secrets
+fly secrets set \
+  VEIN_SIGNING_KEY="signkey-prod-$(openssl rand -hex 32)" \
+  VEIN_EVENT_KEY="evkey-prod-$(openssl rand -hex 24)" \
+  VEIN_ADMIN_TOKEN="vein-adm-$(openssl rand -hex 24)"
+
+# 4. Deploy
+fly deploy --config deploy/fly.toml
+```
+
+---
+
+## 4. Coolify & Dokploy
+
+Paste `deploy/coolify-compose.yaml` directly into Coolify or Dokploy as a Docker Compose service:
+
+- Coolify automatically provisions HTTPS via `SERVICE_FQDN_VEIN_8288`.
+- Coolify automatically generates 64-char secrets for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` via `SERVICE_PASSWORD_64_*`.
+- Mounts persistent `vein-data:/data` and optionally streams backups when `VEIN_BACKUP_S3_URL` is provided.
+
+---
+
+## 5. Docker Compose
+
+```bash
+export VEIN_SIGNING_KEY="signkey-prod-$(openssl rand -hex 32)"
+export VEIN_EVENT_KEY="evkey-prod-$(openssl rand -hex 24)"
+export VEIN_ADMIN_TOKEN="vein-adm-$(openssl rand -hex 24)"
+
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+The compose stack mounts a named volume `vein_data:/data`, runs with `VEIN_SYNC_MODE=full` and `VEIN_PROD=true`, and checks `http://127.0.0.1:8288/healthz` every 10s.
+
+---
+
+## 6. DigitalOcean App Platform
+
+Use `deploy/digitalocean-app.yaml` (`apps-s-1vcpu-1gb`, GHCR image `theliberal/vein:latest`, `/healthz` probe):
+
+```bash
+doctl apps create --spec deploy/digitalocean-app.yaml
+```
+
+<Callout type="warn">
+  DigitalOcean App Platform container disks are ephemeral. Always set `VEIN_BACKUP_S3_URL` (pointing to DigitalOcean Spaces, AWS S3, or Cloudflare R2) so `deploy/entrypoint.sh` automatically restores `vein.db` on boot and streams WAL changes every 1s.
+</Callout>
+
+---
+
+## 7. Kubernetes (`StatefulSet` + PVC + Prometheus)
+
+`deploy/k8s.yaml` deploys a single-replica `StatefulSet` (`replicas: 1`) with a `20Gi` `ReadWriteOnce` PVC, non-root `securityContext` (`runAsUser: 10001`), `/healthz` liveness probe, `/readyz` readiness probe, and Prometheus scrape annotations (`prometheus.io/scrape: "true"`, `prometheus.io/path: "/metrics"`):
+
+```bash
+# 1. Create the secrets object
+kubectl create secret generic vein-secrets \
+  --from-literal=VEIN_SIGNING_KEY="signkey-prod-$(openssl rand -hex 32)" \
+  --from-literal=VEIN_EVENT_KEY="evkey-prod-$(openssl rand -hex 24)" \
+  --from-literal=VEIN_ADMIN_TOKEN="vein-adm-$(openssl rand -hex 24)"
+
+# 2. Apply the Service + StatefulSet
+kubectl apply -f deploy/k8s.yaml
+```

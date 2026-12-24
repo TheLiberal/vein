@@ -1,0 +1,83 @@
+---
+title: Self-Hosting Overview & Env Vars
+description: Complete reference for every VEIN_* environment variable, Blood engine CLI flag, VEIN_EVENT_KEY / VEIN_ADMIN_TOKEN authentication, Inspector UI login gate, and --prod SSRF protection.
+---
+
+Because Vein compiles to a single **~7 MB zero-GC Blood binary** with embedded SQLite 3 WAL (`bsqlite`), self-hosting requires **no PostgreSQL, no Redis, no ClickHouse, and no Kubernetes**. A single **€3.79/mo ($4.20) Hetzner CAX11 ARM64 VPS** (2 vCPU, 4 GB RAM, 40 GB local NVMe) or a **$5.50/mo Fly.io machine** runs **10,000+ durable steps/sec** with ~24–39 MB RSS.
+
+## Infrastructure Cost Comparison (10M steps/mo)
+
+| Platform | Required Infrastructure | Baseline RAM | Typical Monthly Cost |
+|---|---|---|---|
+| **Inngest Cloud** | Managed (step-based billing) | N/A | **$150–$600+/mo** |
+| **Inngest Self-Hosted** | Go server + Postgres + Redis | 4–8 GB | **$80–$180/mo** |
+| **Trigger.dev Self-Hosted** | Control plane + Postgres + Redis + ClickHouse | 8–16 GB | **$120–$300/mo** |
+| **Temporal Self-Hosted** | Frontend + History + Matching + Postgres/Cassandra | 8–32 GB | **$200–$800/mo** |
+| **Vein (Blood + WAL SQLite)** | **1 single 7 MB binary + local NVMe** | **~24 MB** | **$4–$6/mo** (unlimited steps) |
+
+### Recommended Hardware Profile
+
+1. **Disk (Most Important):** Local **NVMe SSD** (avoid network-attached NFS/EFS) so SQLite WAL `fsync` commits finish in `< 0.1 ms`.
+2. **CPU:** 2–4 vCPU (`arm64` Ampere/Graviton or `x86_64`).
+3. **RAM:** 1–4 GB. Vein uses **11–39 MB RSS**; remaining RAM serves as the Linux OS page cache for hot SQLite WAL pages.
+
+---
+
+## Complete CLI Flags & `VEIN_*` Environment Variables
+
+Every option in `engine/main.blood` can be configured via CLI flag or environment variable (CLI flags take precedence when explicitly overridden):
+
+| CLI Flag | Environment Variable(s) | Default | Description |
+|---|---|---|---|
+| `--port <PORT>` | `VEIN_PORT` | `8288` | HTTP port to listen on (`0.0.0.0:<PORT>`). |
+| `--db <PATH>` | `VEIN_DB` | `vein.db` | SQLite WAL database file path (e.g., `/data/vein.db`). |
+| `--signing-key <KEY>` | `VEIN_SIGNING_KEY`, `INNGEST_SIGNING_KEY` | `signkey-test-vein` | HMAC signing key for authenticating outbound execution requests to your app. |
+| `--event-key <KEY>` | `VEIN_EVENT_KEY`, `INNGEST_EVENT_KEY` | `""` *(open)* | Required event key for `POST /e/{eventKey}`. When set, mismatched keys return `401 Unauthorized`. |
+| `--admin-token <TOKEN>` | `VEIN_ADMIN_TOKEN` | `""` *(open)* | Bearer token protecting `/metrics`, `/api/v1/apps/sync`, and all `/v1/*` admin endpoints. |
+| `--poll-ms <MS>` | `VEIN_POLL_MS` | `25` | Scheduler poll interval in milliseconds. |
+| `--max-concurrency <N>` | `VEIN_MAX_CONCURRENCY` | `1024` | Max concurrent in-flight HTTP runs across the 4× reactor dispatchers (`max(N/4, 16)` per reactor). |
+| `--sync-mode <MODE>` | `VEIN_SYNC_MODE` | `normal` | SQLite WAL durability: `full` (`PRAGMA synchronous = FULL`, fsync every group commit) or `normal`. |
+| `--retention-days <DAYS>` | `VEIN_RETENTION_DAYS` | `30` | Automatically prune `COMPLETED` and `CANCELLED` runs older than `N` days. |
+| `--stale-lease-ms <MS>` | `VEIN_STALE_LEASE_MS` | `900000` *(15m)* | Reclaim stale `RUNNING` leases older than `MS` milliseconds back to `QUEUED`. |
+| `--prod` | `VEIN_PROD` (`1\|true\|yes`) | `false` | Production mode: enforces `synchronous = FULL`, enables SSRF guard, and warns on missing secrets. |
+| `--app-url <URL>` | `VEIN_APP_URL` | *(none)* | Optional app `/api/inngest` URL to pull-sync automatically on boot. |
+| *(container only)* | `VEIN_BACKUP_S3_URL` | *(none)* | Enables built-in Litestream restore-on-boot + 1s S3/R2 WAL replication (e.g., `s3://bucket/vein.db`). |
+
+---
+
+## Security & Authentication Model
+
+### 1. Event Ingest Key (`VEIN_EVENT_KEY`)
+
+When `VEIN_EVENT_KEY` (or `INNGEST_EVENT_KEY`) is configured, every `POST /e/{eventKey}` request must supply the exact key in the URL path. Requests with any other key are rejected immediately with `401 Unauthorized` (`{"error":"Invalid event key","status":401}`).
+
+### 2. Admin API & `/metrics` Token (`VEIN_ADMIN_TOKEN`)
+
+When `VEIN_ADMIN_TOKEN` is set, Vein protects all administrative routes (`/metrics`, `/api/v1/apps/sync`, `/v1/apps`, `/v1/functions`, `/v1/events`, `/v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}/cancel`, `/v1/runs/{id}/replay`, `/v1/runs/replay-failed`, `/v1/runs/cancel-fn`, `/v1/envs/{env}`, `/v1/runs/search/{query}`).
+
+Authenticate requests using either header:
+- `Authorization: Bearer <VEIN_ADMIN_TOKEN>`
+- `X-Vein-Admin-Token: <VEIN_ADMIN_TOKEN>`
+
+```bash
+curl -H "Authorization: Bearer $VEIN_ADMIN_TOKEN" https://vein.yourdomain.com/metrics
+```
+
+### 3. Built-In Inspector UI Login Gate
+
+The Inspector UI served at `GET /` detects `401 Unauthorized` responses from `/v1/*` and automatically displays a **Crimson Glass login gate**. When you enter your `VEIN_ADMIN_TOKEN`, the UI stores it strictly in browser `sessionStorage` (`vein_admin_token`) and attaches it to all subsequent API requests for that tab session.
+
+### 4. Production Mode (`--prod` / `VEIN_PROD=true`) & SSRF Guard
+
+Enabling `--prod` (or `VEIN_PROD=true`):
+1. Forces **`PRAGMA synchronous = FULL`** regardless of `--sync-mode` so committed WAL transactions survive hard power loss or `kill -9`.
+2. Enables **outbound SSRF protection**, blocking the engine from dispatching or syncing app URLs that resolve to RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`), or cloud metadata IPs (`169.254.169.254`).
+3. Emits startup warnings to `stderr` if `VEIN_SIGNING_KEY` is still the default test key, or if `VEIN_EVENT_KEY` or `VEIN_ADMIN_TOKEN` are unset.
+
+### Generating Production Secrets
+
+```bash
+echo "VEIN_SIGNING_KEY=signkey-prod-$(openssl rand -hex 32)"
+echo "VEIN_EVENT_KEY=evkey-prod-$(openssl rand -hex 24)"
+echo "VEIN_ADMIN_TOKEN=vein-adm-$(openssl rand -hex 24)"
+```

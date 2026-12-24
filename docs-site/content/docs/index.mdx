@@ -1,0 +1,73 @@
+---
+title: Introduction & Why Vein
+description: Zero-GC durable execution written in Blood — a 100% drop-in replacement for Inngest with an O(1)-type TypeScript SDK, single 7 MB native binary, and 14-tool MCP server.
+---
+
+**Vein** is an open-source, MIT-licensed durable execution engine written in [Blood](https://blood-lang.org) and paired with a zero-dependency TypeScript SDK (`@vein-dev/sdk`) and CLI (`@vein-dev/cli`). It is a **100% drop-in replacement for Inngest v3.x** that compiles to a single **~7 MB native binary** with **zero garbage collector**, embedded pure-Blood SQLite 3 WAL (`bsqlite`), and **no Postgres, Redis, or Kubernetes required**.
+
+<Cards>
+  <Card title="Quickstart (Zero Blood Install)" href="/docs/quickstart" description="Run your first multi-step durable workflow locally in under 60 seconds using @vein-dev/sdk and @vein-dev/cli." />
+  <Card title="60-Second Migration from Inngest" href="/docs/migration-from-inngest" description="Swap one line in package.json and keep every createFunction, step.*, middleware, and serve() handler untouched." />
+  <Card title="Self-Hosting & One-Click Deploys" href="/docs/self-hosting/deploy" description="Deploy on Render, Fly.io, Coolify, Docker Compose, Kubernetes, or a $4/mo Hetzner VPS with auto-HTTPS and R2 WAL backups." />
+  <Card title="CLI & 14-Tool MCP Server" href="/docs/cli-and-mcp" description="Give Claude Code, Cursor, Codex, and Antigravity live control over step traces, event emission, and DLQ replays." />
+</Cards>
+
+## Why Teams Switch to Vein
+
+Traditional durable execution platforms force an uncomfortable trade-off: either pay steep per-step cloud billing cliffs, or operate a sprawling cluster of Go/Java services, PostgreSQL, Redis, and ClickHouse. Vein eliminates both.
+
+| Dimension | Inngest Cloud / Self-Hosted | Vein (`v0.4.1`) |
+|---|---|---|
+| **Runtime Architecture** | Go server + Postgres + Redis (self-hosted) | Single **7.1–7.7 MB** zero-GC Blood binary + embedded SQLite WAL (`bsqlite`) |
+| **Baseline Memory** | 4–8 GB RAM (self-hosted cluster) | **11.4 MB idle RSS**, **24–39 MB under sustained load** |
+| **Monthly Infra Cost (10M steps/mo)** | $150–$600+/mo cloud or $80–$180/mo self-hosted | **$4–$6/mo** on a single Hetzner CAX11 or Fly.io machine |
+| **TypeScript `tsc` Overhead (620 fns)** | 814,900 type instantiations (92.5 MB RAM) | **294,506 instantiations (-63.9%)**, **1.88x faster** |
+| **Crash Durability** | External DB WAL | Embedded SQLite WAL + Group Commit + `synchronous=FULL` (**15/15 `kill -9` chaos pass**) |
+| **Dead-Letter Queue & Operations** | Manual retries / paid add-ons | Built-in dark Inspector UI, `vein replay --failed`, `vein cancel --fn`, stale-lease recovery |
+| **AI Agent Control** | External scripts | Native **14-tool MCP server** (`vein mcp`) + 3 live JSON resources |
+
+## Complete Drop-In Inngest Parity
+
+Vein implements the Inngest v3 HTTP protocol and SDK surface natively:
+
+- **Core SDK:** `Inngest`, `EventSchemas`, `createFunction`, `InngestMiddleware`, `NonRetriableError`, `RetryAfterError`, `StepError`, `internalEvents`.
+- **Step Primitives:** `step.run` (sequential and parallel `Promise.all` microtask batching), `step.sleep`, `step.sleepUntil`, `step.waitForEvent` (with CEL `if` / `match` expressions), `step.sendEvent`, `step.invoke`, `step.fetch`, `step.ai.infer`, `step.ai.wrap`.
+- **Framework Adapters:** `inngest/next`, `inngest/express`, `inngest/hono`, `inngest/edge`, plus persistent outbound workers via `@vein-dev/sdk/connect` and client-side AES-256-GCM encryption via `@vein-dev/sdk/encryption`.
+- **Flow Control:** Multi-rule `concurrency`, `throttle`, `debounce`, `rateLimit`, `batchEvents`, `singleton`, `cancelOn`, `idempotency`, `priority`, `timeouts`, `cron`, and `onFailure`.
+
+## High-Level Architecture
+
+```
+Your App (Next.js / Express / Hono / Bun / Connect Worker)
+    │
+    ├── POST /e/{eventKey}          (Event ingest -> Group-committed WAL tx)
+    ├── PUT  /fn/register           (Push/pull function manifest sync)
+    ├── POST /v1/connect/poll|ack   (Optional outbound workers, no public URL)
+    │
+    ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                   Vein Native Binary (~7 MB, Zero-GC)                │
+│                                                                      │
+│  HTTP Router & Auth  ──►  4× kqueue/epoll http.Client.Reactor Loops  │
+│  (VEIN_EVENT_KEY /         (non-blocking concurrent HTTP dispatch,   │
+│   VEIN_ADMIN_TOKEN)         HMAC signing, --prod SSRF IP guard)      │
+│          │                                  │                        │
+│          ▼                                  ▼                        │
+│  Embedded SQLite 3 WAL (bsqlite · PRAGMA synchronous = FULL)         │
+│  • Group-committed events, runs, memoized steps, leases, crons       │
+│  • Auto PASSIVE WAL checkpoint + retention pruning                   │
+│  • Optional 1-env-var Litestream S3/R2 continuous WAL replication    │
+│                                                                      │
+│  Built-in Inspector UI (/)  ·  Prometheus (/metrics)  ·  /healthz    │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+## Monorepo Layout
+
+| Package / Directory | Purpose |
+|---|---|
+| `engine/` | Pure-Blood durable execution engine (`main.blood`, `store.blood`, `executor.blood`, `expr.blood`, `duration.blood`, `ui.blood`) |
+| `sdk/` | `@vein-dev/sdk` — zero-dependency TypeScript SDK with O(1) flat middleware types |
+| `cli/` | `@vein-dev/cli` — `vein` CLI with SHA-256 auto-binary download and 14-tool `vein mcp` stdio server |
+| `deploy/` | Production manifests for Fly.io, Docker Compose, Coolify/Dokploy, DigitalOcean, Kubernetes, Litestream, and Ubuntu/Debian VPS |
+| `examples/` | 3 runnable showcase apps (`ai-research-pipeline`, `human-in-the-loop-approvals`, `webhook-fanout-engine`) |

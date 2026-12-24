@@ -1,0 +1,246 @@
+---
+title: Flow Control & Reliability
+description: Master multi-rule concurrency, throttle, debounce, rateLimit, batchEvents, singleton, cancelOn, idempotency, priority, timeouts, cron, onFailure, stale-lease recovery, and DLQ bulk replay.
+---
+
+Vein enforces all flow control primitives atomically inside its embedded SQLite WAL engine — no Redis locks, no race conditions, and no external scheduler daemons.
+
+## Flow Control Primitives Reference
+
+### Multi-Rule `concurrency`
+
+Limit how many runs execute simultaneously — globally per function, per tenant, or across multiple nested dimensions at once:
+
+```ts
+export const syncAccount = vein.createFunction(
+  {
+    id: "sync-account",
+    concurrency: [
+      { limit: 50, scope: "env" },                         // Max 50 across the environment
+      { limit: 2, key: "event.data.tenantId" },            // Max 2 per tenant
+    ],
+  },
+  { event: "crm/account.sync" },
+  async ({ event, step }) => { /* ... */ }
+);
+```
+
+- Accepts a shorthand `number` (e.g., `concurrency: 10`), a single `ConcurrencyOption`, or an array of `ConcurrencyOption[]`.
+- `scope`: `"fn"` (default) | `"env"` | `"account"`.
+
+### `throttle`
+
+Smooth out bursts by limiting the rate at which runs **start** (excess runs remain queued and execute when capacity opens):
+
+```ts
+{
+  id: "call-openai",
+  throttle: {
+    limit: 60,
+    period: "1m",
+    burst: 10,
+    key: "event.data.apiKeyId",
+  },
+}
+```
+
+### `debounce`
+
+Coalesce rapid bursts of events for the same entity into a single execution using the **latest** event payload:
+
+```ts
+{
+  id: "sync-tenant-billing",
+  debounce: {
+    key: "event.data.tenantId",
+    period: "5s",   // Wait 5s of quiet before running
+    timeout: "30s", // Force execution after 30s even under continuous events
+  },
+}
+```
+
+### `rateLimit`
+
+Hard-drop (skip) excess events beyond a quota within a rolling window (unlike `throttle`, excess events are **discarded**, not queued):
+
+```ts
+{
+  id: "send-password-reset",
+  rateLimit: {
+    limit: 3,
+    period: "1h",
+    key: "event.data.email",
+  },
+}
+```
+
+### `batchEvents`
+
+Collect multiple incoming events into a single function invocation (`events: EventPayload[]`) to bulk-insert into Postgres/ClickHouse or batch LLM embeddings:
+
+```ts
+export const indexDocuments = vein.createFunction(
+  {
+    id: "index-documents",
+    batchEvents: {
+      maxSize: 100,
+      timeout: "5s",
+      key: "event.data.workspaceId",
+      if: "event.data.priority != 'urgent'",
+    },
+  },
+  { event: "docs/updated" },
+  async ({ events, step }) => {
+    await step.run("bulk-upsert", () => vectorDb.upsertMany(events.map((e) => e.data)));
+  }
+);
+```
+
+### `singleton`
+
+Ensure at most one active run exists per key, either **skipping** new triggers or **cancelling** the in-flight run and replacing it:
+
+```ts
+{
+  id: "rebuild-search-index",
+  singleton: {
+    key: "event.data.projectId",
+    mode: "cancel", // "skip" | "cancel"
+  },
+}
+```
+
+### `cancelOn`
+
+Abort an active or sleeping run automatically when a matching cancellation event arrives:
+
+```ts
+{
+  id: "deploy-approval",
+  cancelOn: [
+    {
+      event: "deploy/aborted",
+      match: "data.deployId", // or explicit CEL: if: "event.data.deployId == async.data.deployId"
+      timeout: "7d",
+    },
+  ],
+}
+```
+
+### `idempotency`
+
+Deduplicate function triggers using a CEL key expression so retried webhooks never spawn duplicate runs:
+
+```ts
+{
+  id: "process-invoice-paid",
+  idempotency: "event.data.invoiceId",
+}
+```
+
+### `priority`
+
+Dynamically prioritize queued runs using a CEL expression (higher numeric score executes first):
+
+```ts
+{
+  id: "generate-report",
+  priority: {
+    run: "event.data.tier == 'enterprise' ? 100 : 0",
+  },
+}
+```
+
+### `timeouts`
+
+Guard against stuck queues or runaway handlers:
+
+```ts
+{
+  id: "import-csv",
+  timeouts: {
+    start: "10m",  // Cancel if not started within 10m of queueing
+    finish: "30m", // Fail if execution does not finish within 30m
+  },
+}
+```
+
+### `cron` Schedules
+
+Trigger functions on a standard 5-field cron schedule (or combine `cron` and `event` triggers in an array):
+
+```ts
+export const nightlyCleanup = vein.createFunction(
+  { id: "nightly-cleanup", retries: 2 },
+  { cron: "0 3 * * *" }, // Every day at 03:00 UTC
+  async ({ step }) => {
+    await step.run("prune-temp-files", () => cleanupStorage());
+  }
+);
+```
+
+### `onFailure` Handler
+
+Run compensating cleanup, Slack alerts, or PagerDuty notifications whenever a function exhausts all retries (or throws `NonRetriableError`):
+
+```ts
+export const chargeOrder = vein.createFunction(
+  {
+    id: "charge-order",
+    retries: 3,
+    onFailure: async ({ event, error, step }) => {
+      await step.run("notify-ops", async () => {
+        await sendSlackAlert(`Order ${event.data.event.data.orderId} failed: ${error.message}`);
+      });
+    },
+  },
+  { event: "order/created" },
+  async ({ event, step }) => { /* ... */ }
+);
+```
+
+---
+
+## Built-In Reliability & Operations
+
+### Automatic Stale-Lease Recovery
+
+A common failure mode in background job engines is a worker container getting OOM-killed or `kill -9`'d mid-step, leaving runs permanently stuck in `RUNNING`.
+
+Vein's dispatcher loop automatically runs `reclaim_stale_runs(ts, stale_lease_ms)` on every scheduler tick:
+- Any `RUNNING` run whose lease timestamp exceeds `--stale-lease-ms` (default **`900000` ms = 15 minutes**, env `VEIN_STALE_LEASE_MS`) is automatically returned to `QUEUED` and safely re-dispatched from its last memoized step.
+
+### Dead-Letter Queue (DLQ) & One-Command Bulk Replay
+
+Failed runs remain queryable in SQLite WAL with their full step trace, input event, and error stack until pruned (`VEIN_RETENTION_DAYS`, default `30` days).
+
+```bash
+# Inspect all failed runs
+vein runs --status FAILED
+
+# Inspect exact step trace and error for a failed run
+vein inspect <runId>
+
+# Replay a single run from attempt 0
+vein replay <runId>
+
+# Bulk-replay EVERY failed run in the DLQ (or scoped to one function)
+vein replay --failed
+vein replay --failed --fn sync-tenant-billing
+```
+
+### Bulk Function Cancellation
+
+Stop a runaway deploy or bad backfill immediately:
+
+```bash
+# Cancel one run
+vein cancel <runId>
+
+# Cancel every active (QUEUED / RUNNING / SLEEPING / WAITING / DEBOUNCING) run of a function
+vein cancel --fn sync-tenant-billing
+```
+
+### Automatic Retention Pruning
+
+Worker 1 periodically executes `PRAGMA wal_checkpoint(PASSIVE)` and prunes terminal (`COMPLETED` / `CANCELLED`) runs older than `VEIN_RETENTION_DAYS` (default `30` days), keeping your SQLite WAL compact and hot in the Linux OS page cache.

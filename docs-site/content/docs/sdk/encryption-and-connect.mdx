@@ -1,0 +1,117 @@
+---
+title: E2E Encryption & Persistent Workers
+description: Keep SQLite WAL and R2 backups ciphertext-only with @vein-dev/sdk/encryption (AES-256-GCM), and run private VPC workers without public HTTP endpoints using connect().
+---
+
+Vein ships two enterprise-grade SDK modules out of the box with zero external dependencies:
+
+1. **`@vein-dev/sdk/encryption`** — Client-side **AES-256-GCM** end-to-end encryption middleware.
+2. **`@vein-dev/sdk/connect`** — Persistent outbound worker connections (`connect()`) for Docker, Fly.io, ECS, and private VPCs with **no inbound HTTP endpoint**.
+
+---
+
+## End-to-End Encryption (`@vein-dev/sdk/encryption`)
+
+For HIPAA, SOC 2, PCI, or privacy-sensitive workloads, `encryptionMiddleware` encrypts every `event.data` payload on your application servers using WebCrypto **AES-256-GCM** with a fresh random 96-bit IV per event **before** it leaves your app.
+
+The Vein Blood engine, its SQLite WAL file, Inspector UI, and Litestream S3/R2 backups **only ever see opaque ciphertext envelopes**:
+
+```json
+{
+  "__vein_enc_v1": true,
+  "iv": "3k9f...==",
+  "ct": "9xP1...=="
+}
+```
+
+### Usage
+
+Generate a 32-byte (64-hex-character) AES-256 key and keep it strictly on your app servers:
+
+```bash
+openssl rand -hex 32
+```
+
+Attach `encryptionMiddleware` to your `Inngest` client:
+
+```ts
+import { Inngest } from "@vein-dev/sdk";
+import { encryptionMiddleware } from "@vein-dev/sdk/encryption";
+
+export const vein = new Inngest({
+  id: "hipaa-app",
+  middleware: [
+    encryptionMiddleware({
+      // Accepts a 64-char hex string, Uint8Array (32 bytes), or passphrase string
+      key: process.env.VEIN_ENCRYPTION_KEY!,
+    }),
+  ],
+});
+```
+
+### How It Works (`sdk/src/encryption.ts`)
+
+- **`onSendEvent.transformInput`:** Intercepts every `vein.send(...)` and `step.sendEvent(...)` payload, encrypts `payload.data` with AES-256-GCM, and replaces it with `{ __vein_enc_v1: true, iv, ct }`.
+- **`onFunctionRun.transformInput`:** Automatically detects `{ __vein_enc_v1: true }` on `ctx.event.data` and every item in `ctx.events`, decrypts them in memory inside your worker, and passes the plaintext `event` to your function handler.
+- **Zero-Trust Storage:** Even if someone obtains a full copy of `vein.db` or your R2 WAL archive, event payloads remain cryptographically unreadable without `VEIN_ENCRYPTION_KEY`.
+
+<Callout type="warn">
+  Because `event.data` is encrypted before reaching the Blood engine, engine-side CEL expressions referencing `event.data.*` (such as `concurrency.key` or `waitForEvent.if`) cannot inspect encrypted fields. Route unencrypted correlation IDs via top-level `event.id` or `event.user` when combining E2E encryption with CEL expressions.
+</Callout>
+
+---
+
+## Persistent Outbound Workers (`@vein-dev/sdk/connect`)
+
+Traditional serverless `serve()` requires the Vein engine to make inbound HTTP `POST` requests to your app's public URL. In private VPCs, Kubernetes clusters behind NAT, local dev behind corporate firewalls, or long-running GPU/AI workers, exposing a public HTTP endpoint is often undesirable or impossible.
+
+`connect()` flips the connection direction: your worker opens **outbound HTTP calls** to Vein, pulls ready runs, executes them locally with full durable step + middleware support, and acknowledges the results back to Vein.
+
+### Usage
+
+```ts
+import { Inngest } from "@vein-dev/sdk";
+import { connect } from "@vein-dev/sdk/connect";
+import { deepResearch, summarizeAngle } from "./functions";
+
+export const vein = new Inngest({
+  id: "private-vpc-worker",
+  baseUrl: process.env.VEIN_BASE_URL ?? "https://vein.yourdomain.com",
+});
+
+const connection = await connect({
+  apps: [
+    {
+      client: vein,
+      functions: [deepResearch, summarizeAngle],
+    },
+  ],
+  maxWorkerConcurrency: 32, // Max concurrent runs pulled per poll (default: 16)
+  pollIntervalMs: 50,       // Idle poll interval in ms (default: 50)
+});
+
+console.log("Worker state:", connection.state); // "ACTIVE"
+
+// Graceful shutdown on SIGTERM / SIGINT
+process.on("SIGTERM", async () => {
+  await connection.close(); // Drains active poll loop, transitions state -> "CLOSED"
+  process.exit(0);
+});
+```
+
+### Protocol Lifecycle (`sdk/src/connect.ts` & `engine/main.blood`)
+
+1. **Registration:** On startup, `connect()` sends `PUT /fn/register` with `url: "connect://"`, `deployType: "connect"`, and your full function manifest.
+2. **Pull Loop:** The worker polls `POST /v1/connect/poll` with `{ appId, limit: maxWorkerConcurrency }`. Vein atomically leases ready runs for `"connect://"` apps and returns their execution payloads.
+3. **Local Execution:** Each run is dispatched through `createServeHandler().POST(req)` locally — running all `InngestMiddleware` hooks, `encryptionMiddleware`, `step.run`, parallel `Promise.all` batching, and error serialization identically to HTTP `serve()`.
+4. **Acknowledgement:** The worker submits the result (`status`, `body`, `noRetry`, `attempt`, `maxAttempts`) to `POST /v1/connect/ack`. Vein commits the `206` step opcodes, schedules retries, or marks the run `COMPLETED` / `FAILED`.
+5. **Backpressure:** If `poll` returns runs, the worker immediately polls again after completing the batch without sleeping; when idle, it sleeps `pollIntervalMs`.
+
+### `ConnectOptions` Reference
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `apps` | `ConnectAppConfig[]` | **Required** | Array of `{ client, functions }` pairs to register and execute |
+| `baseUrl` | `string` | `apps[0].client.getBaseUrl()` | Base URL of the Vein Blood engine |
+| `maxWorkerConcurrency` | `number` | `16` | Maximum runs claimed per poll batch |
+| `pollIntervalMs` | `number` | `50` | Sleep interval in milliseconds when no runs are queued |

@@ -1,0 +1,66 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+
+/* Crimson Glass — Light Mode */
+:root {
+  --color-fd-background: #faf9f7;
+  --color-fd-foreground: #141214;
+  --color-fd-muted: #f2efea;
+  --color-fd-muted-foreground: #5c575c;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #141214;
+  --color-fd-card: #ffffff;
+  --color-fd-card-foreground: #141214;
+  --color-fd-border: rgba(20, 18, 20, 0.1);
+  --color-fd-primary: #dc2626;
+  --color-fd-primary-foreground: #faf9f7;
+  --color-fd-secondary: #f2efea;
+  --color-fd-secondary-foreground: #141214;
+  --color-fd-accent: rgba(220, 38, 38, 0.08);
+  --color-fd-accent-foreground: #b91c1c;
+  --color-fd-ring: #dc2626;
+}
+
+/* Crimson Glass — Dark Mode (Default) */
+.dark {
+  --color-fd-background: #070709;
+  --color-fd-foreground: #f4f1ea;
+  --color-fd-muted: #111116;
+  --color-fd-muted-foreground: #a39e96;
+  --color-fd-popover: #0c0c10;
+  --color-fd-popover-foreground: #f4f1ea;
+  --color-fd-card: rgba(18, 17, 22, 0.72);
+  --color-fd-card-foreground: #f4f1ea;
+  --color-fd-border: rgba(244, 241, 234, 0.09);
+  --color-fd-primary: #ef4444;
+  --color-fd-primary-foreground: #070709;
+  --color-fd-secondary: #15141a;
+  --color-fd-secondary-foreground: #f4f1ea;
+  --color-fd-accent: rgba(220, 38, 38, 0.14);
+  --color-fd-accent-foreground: #fca5a5;
+  --color-fd-ring: #ef4444;
+}
+
+.dark body {
+  background-color: #070709;
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(220, 38, 38, 0.14), transparent 70%),
+    radial-gradient(ellipse 40% 30% at 88% 12%, rgba(239, 68, 68, 0.06), transparent 65%);
+  background-attachment: fixed;
+}
+
+.dark [data-sidebar],
+.dark header {
+  backdrop-filter: blur(14px);
+}
+
+.dark code:not(pre code) {
+  background-color: rgba(220, 38, 38, 0.11);
+  border: 1px solid rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+}
+
+.dark table th {
+  background-color: rgba(255, 255, 255, 0.03);
+}

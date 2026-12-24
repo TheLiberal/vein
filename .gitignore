@@ -9,4 +9,8 @@ sdk/dist/
 cli/dist/
 bin/
 site/assets/
+docs-site/node_modules/
+docs-site/.next/
+docs-site/.source/
+
 

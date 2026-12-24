@@ -1,0 +1,133 @@
+---
+title: Backups, DR & Monitoring
+description: Configure 1-env-var continuous SQLite WAL replication to S3 or Cloudflare R2 via Litestream, run automated restore drills, and monitor Vein with Prometheus /metrics and Grafana alerts.
+---
+
+Vein is built for **zero-data-loss production operations** with continuous point-in-time recovery (PITR) and native Prometheus telemetry.
+
+## 1-Env-Var Built-In Litestream Replication (`VEIN_BACKUP_S3_URL`)
+
+The official container image (`ghcr.io/theliberal/vein:latest`) bundles **Litestream `v0.3.13`** inside `deploy/Dockerfile` and wires it automatically in `deploy/entrypoint.sh`.
+
+Set a single environment variable (`VEIN_BACKUP_S3_URL`) plus your S3/R2 credentials:
+
+```bash
+VEIN_BACKUP_S3_URL=s3://my-vein-backups/prod/vein.db
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+# Optional for Cloudflare R2 or DigitalOcean Spaces:
+LITESTREAM_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+```
+
+### What `deploy/entrypoint.sh` Does Automatically
+1. If `VEIN_BACKUP_S3_URL` is **unset**, Vein executes `/usr/local/bin/vein` directly with zero sidecar overhead.
+2. If `VEIN_BACKUP_S3_URL` is **set**, the entrypoint generates `/tmp/litestream.yml` with `sync-interval: 1s`, runs:
+   ```sh
+   litestream restore -if-db-not-exists -if-replica-exists -config "$CFG" "$DB_PATH"
+   ```
+   so a brand-new container or replacement host automatically restores the latest state from object storage before accepting traffic, and then launches Vein under `litestream replicate -exec "/usr/local/bin/vein $*"`.
+
+### Bare-Metal / VPS Litestream Config (`deploy/litestream.yml`)
+
+For systemd VPS deployments replicating to **Cloudflare R2** ($0 egress, 30-day retention, 6-hour full snapshots):
+
+```yaml
+dbs:
+  - path: /var/lib/vein/vein.db
+    replicas:
+      - type: s3
+        bucket: ${R2_BUCKET}
+        path: vein/prod/vein.db
+        endpoint: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+        region: auto
+        access-key-id: ${R2_ACCESS_KEY_ID}
+        secret-access-key: ${R2_SECRET_ACCESS_KEY}
+        sync-interval: 1s
+        retention: 720h
+        snapshot-interval: 6h
+```
+
+## Automated Disaster Recovery Drill (`deploy/restore-drill.sh`)
+
+Never trust an untested backup. Run `deploy/restore-drill.sh` in CI or a weekly cron job to prove end-to-end recoverability:
+
+```bash
+./deploy/restore-drill.sh /tmp/vein-restore-drill deploy/litestream.yml
+```
+
+The script:
+1. Restores the latest WAL snapshot from R2/S3 to a temporary directory.
+2. Boots a temporary Vein Blood engine on port `18899` with `--sync-mode full`.
+3. Queries `GET /health` to verify database integrity and live run/function counts.
+4. Shuts down the drill instance and cleans up `/tmp/vein-restore-drill`.
+
+---
+
+## Health & Readiness Endpoints
+
+| Endpoint | Auth Required? | Purpose |
+|---|---|---|
+| `GET /health` | No | Live JSON stats (`apps`, `functions`, `events`, `runs.{queued,running,sleeping,completed,failed,cancelled}`). |
+| `GET /healthz` | No | Kubernetes / Fly.io / Render liveness probe (`200 OK`). |
+| `GET /readyz` | No | Kubernetes readiness probe (`200 OK` when SQLite WAL store is responsive). |
+
+---
+
+## Prometheus `/metrics` Reference
+
+Vein natively exposes Prometheus text exposition format (`text/plain; version=0.0.4`) at `GET /metrics` (protected by `VEIN_ADMIN_TOKEN` when configured):
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `vein_up` | `gauge` | — | `1` when the Vein engine and SQLite WAL store are healthy, `0` otherwise. |
+| `vein_apps_total` | `gauge` | — | Total registered apps synced with Vein. |
+| `vein_functions_total` | `gauge` | — | Total registered durable functions. |
+| `vein_events_total` | `counter` | — | Total ingested events stored in SQLite WAL. |
+| `vein_steps_total` | `counter` | — | Total memoized durable steps stored. |
+| `vein_runs_total` | `gauge` | `status` | Current run count partitioned by `status="queued\|sleeping\|running\|completed\|failed\|cancelled"`. |
+
+### Prometheus Scrape Config
+
+```yaml
+scrape_configs:
+  - job_name: vein
+    scrape_interval: 15s
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/vein_admin_token
+    static_configs:
+      - targets: ["vein.yourdomain.com:443"]
+    scheme: https
+```
+
+### Recommended Grafana / Alertmanager Rules
+
+```yaml
+groups:
+  - name: vein-alerts
+    rules:
+      - alert: VeinEngineDown
+        expr: vein_up == 0 or up{job="vein"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Vein durable execution engine is down"
+
+      - alert: VeinDeadLetterQueueGrowing
+        expr: increase(vein_runs_total{status="failed"}[15m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Vein DLQ gained {{ $value }} failed runs in 15m"
+
+      - alert: VeinQueueBacklogHigh
+        expr: vein_runs_total{status="queued"} > 5000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Vein queued run backlog exceeded 5,000"
+```

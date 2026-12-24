@@ -1,0 +1,155 @@
+---
+title: Durable Steps & Replay
+description: Deep dive into step.run, parallel Promise.all microtask batching, zero-RAM step.sleep, CEL-filtered step.waitForEvent, step.sendEvent, step.invoke, and retry error semantics.
+---
+
+Every Vein function executes as a **deterministic replay loop**. Each time your handler reaches an unmemoized `step.*` call, the SDK commits the resulting opcode(s) to the Blood engine via HTTP `206 Partial Content`. Vein persists the result in SQLite WAL (`synchronous=FULL` in production) and re-invokes your handler with all previously completed step outputs pre-populated in `memoizedSteps` (`0 ms` replay).
+
+## `step.run`
+
+Wraps any async or sync side effect (database write, Stripe charge, LLM completion) so it executes **at most once per durable step**:
+
+```ts
+const receipt = await step.run("charge-card", async () => {
+  return stripe.charges.create({
+    amount: event.data.amountCents,
+    currency: "usd",
+    customer: event.data.customerId,
+  });
+});
+```
+
+- **Automatic Duplicate ID Disambiguation:** Calling `step.run("fetch", ...)` inside a loop automatically assigns deterministic IDs `"fetch"`, `"fetch:1"`, `"fetch:2"`, etc., via `seenCounts` in `sdk/src/step.ts`.
+- **JSON Serialization:** Return values are serialized via `JSON.parse(JSON.stringify(result))` (`undefined` becomes `null`) before committing to SQLite WAL.
+- **Step Options Object:** Pass `{ id: "charge-card", name: "Charge Customer Card" }` for human-readable labels in the Inspector UI.
+
+## Parallel Execution (`Promise.all` Microtask Batcher)
+
+Vein supports true parallel step fan-out with **zero extra HTTP round-trips**:
+
+```ts
+const [enrichment, riskScore, billingPlan] = await Promise.all([
+  step.run("enrich-company", () => clearbit.lookup(event.data.domain)),
+  step.run("score-risk", () => fraudApi.evaluate(event.data.ip)),
+  step.run("load-plan", () => db.plans.findUnique({ where: { id: event.data.planId } })),
+]);
+```
+
+### How the Microtask Batcher Works (`sdk/src/step.ts`)
+
+1. When `Promise.all([...])` starts, all three `step.run()` calls execute synchronously in the same tick and push their async tasks into `pendingTasks`.
+2. `scheduleFlush()` queues a single `queueMicrotask(...)` callback.
+3. The microtask awaits `Promise.allSettled(pendingTasks)` so all parallel branches run concurrently inside your worker.
+4. Once all parallel steps settle, `turnInterrupt` resolves with a **single `StepInterrupt` containing the combined `StepOpcode[]` array**.
+5. The Blood engine commits all three step results in **one atomic SQLite WAL transaction** and resumes the function on the next turn.
+
+## `step.sleep` & `step.sleepUntil`
+
+Suspend execution for seconds, hours, days, or months while consuming **0 threads, 0 open sockets, and ~0 bytes of RAM** — sleeping runs are simply indexed timestamp rows in SQLite WAL.
+
+```ts
+// Relative duration: TimeStr ("500ms", "30s", "15m", "24h", "7d", "2w") or milliseconds
+await step.sleep("trial-reminder-delay", "3d");
+
+// Absolute timestamp: Date, ISO-8601 string, or epoch milliseconds
+await step.sleepUntil("wait-for-launch", new Date("2026-06-01T14:00:00Z"));
+```
+
+## `step.waitForEvent` (with CEL Expressions)
+
+Pause a workflow until another matching event arrives, or until `timeout` expires (returning `null`):
+
+```ts
+const decision = await step.waitForEvent("wait-for-approval", {
+  event: "deploy/decided",
+  timeout: "7d",
+  // Native Blood CEL expression evaluated against original `event` and incoming `async` event
+  if: "event.data.deployId == async.data.deployId && async.data.env == 'prod'",
+});
+
+if (!decision) {
+  return { status: "timed_out" };
+}
+```
+
+### Shorthand `match`
+
+If you only need equality on a shared field path, use `match`:
+
+```ts
+const approval = await step.waitForEvent("wait-for-approval", {
+  event: "deploy/decided",
+  timeout: "48h",
+  match: "data.deployId", // compiled to: event.data.deployId == async.data.deployId
+});
+```
+
+## `step.sendEvent`
+
+Emit one or more downstream events durably (memoized so retries never emit duplicate fan-out events):
+
+```ts
+const { ids } = await step.sendEvent("fan-out-emails", [
+  { name: "email/send", data: { to: "alice@example.com", template: "welcome" } },
+  { name: "email/send", data: { to: "bob@example.com", template: "welcome" } },
+]);
+```
+
+## `step.invoke`
+
+Invoke another durable Vein function as a typed sub-workflow and await its final return value:
+
+```ts
+const summary = await step.invoke("summarize-architecture", {
+  function: summarizeAngle,
+  data: { topic: event.data.topic, angle: "Architecture & Latency" },
+  timeout: "10m",
+});
+```
+
+- The Blood engine creates a linked child run (`InvokeFunction` opcode), suspends the parent run with zero RAM, and wakes the parent with the child's serialized output (or error) as soon as the child completes.
+- TypeScript infers the return type of `step.invoke` directly from the target `InngestFunction`'s handler return type.
+
+## `step.fetch` & `step.ai`
+
+- `step.fetch(input, init)` — Drop-in Fetch API helper.
+- `step.ai.wrap(id, fn, ...args)` — Durable wrapper around any LLM SDK call (`openai.chat.completions.create`, Anthropic, Gemini) so expensive token generations are memoized and never re-billed on downstream step retries.
+- `step.ai.infer(id, opts)` — Compatible inference helper.
+
+---
+
+## Error Handling & Retry Control
+
+By default, any uncaught `Error` thrown inside `step.run` or the function body triggers exponential backoff retries up to `retries` (default `3`, configurable up to `20`).
+
+### `NonRetriableError`
+
+Immediately fails the step and run without consuming remaining retry attempts (sets HTTP header `X-Inngest-No-Retry: true`):
+
+```ts
+import { NonRetriableError } from "@vein-dev/sdk";
+
+if (!event.data.deployId) {
+  throw new NonRetriableError("deployId is required", { cause: event.data });
+}
+```
+
+### `RetryAfterError`
+
+Schedules the next retry at an explicit backoff delay (ideal for HTTP `429 Too Many Requests` / upstream rate-limit headers):
+
+```ts
+import { RetryAfterError } from "@vein-dev/sdk";
+
+const res = await fetch("https://api.stripe.com/v1/charges");
+if (res.status === 429) {
+  const retryAfter = res.headers.get("retry-after") ?? "60s";
+  throw new RetryAfterError("Stripe rate limited", retryAfter);
+}
+```
+
+`retryAfter` accepts a `TimeStr` (`"60s"`, `"5m"`), milliseconds (`number`), or a `Date`.
+
+### `StepError`
+
+When a `step.run` exhausts its retries (or throws `NonRetriableError`), replaying that step throws a `StepError` with `err.stepId` and `err.cause`. You can catch `StepError` in your handler to run fallback or compensating logic (saga rollback).

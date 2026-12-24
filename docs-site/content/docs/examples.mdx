@@ -1,0 +1,153 @@
+---
+title: Open-Source Showcase Apps
+description: Run Vein's 3 production-pattern showcase applications — AI multi-agent research pipeline, human-in-the-loop deploy approvals, and multi-tenant webhook fanout engine.
+---
+
+The Vein monorepo includes **3 complete, runnable showcase apps** in `examples/` demonstrating real-world durable execution patterns.
+
+## Prerequisites
+
+Start a local Vein engine in one terminal:
+
+```bash
+npx @vein-dev/cli dev --port 8288
+```
+
+---
+
+## 1. AI Research Pipeline (`examples/ai-research-pipeline`)
+
+**Port:** `4101` · **Features:** `step.invoke` sub-agent orchestration, `idempotency`, per-topic `concurrency`, memoized LLM steps.
+
+Decomposes a research query into multiple angles, invokes a child durable function (`summarizeAngle`) for each angle so expensive LLM token generations are **never re-billed on retries**, and compiles a final executive brief.
+
+```ts
+export const deepResearch = vein.createFunction(
+  {
+    id: "deep-research",
+    name: "Deep Multi-Agent Research",
+    retries: 2,
+    idempotency: "event.data.requestId",
+  },
+  { event: "research/requested" },
+  async ({ event, step }) => {
+    const angles = await step.run("plan-angles", async () => [
+      "Architecture & Latency",
+      "Cost & Self-Hosting Economics",
+      "Developer Experience & Type Safety",
+    ]);
+
+    const findings = [];
+    for (const angle of angles) {
+      const result = await step.invoke(
+        `angle-${angle.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+        {
+          function: summarizeAngle,
+          data: { topic: event.data.topic, angle },
+        }
+      );
+      findings.push(result);
+    }
+
+    return step.run("compile-report", async () => ({
+      requestId: event.data.requestId,
+      topic: event.data.topic,
+      sections: findings,
+      generatedAt: new Date().toISOString(),
+    }));
+  }
+);
+```
+
+### Run It
+
+```bash
+cd examples/ai-research-pipeline && bun run src/server.ts
+
+# In another terminal: sync & trigger
+npx @vein-dev/cli sync http://127.0.0.1:4101/api/inngest
+curl -X POST http://127.0.0.1:4101/start \
+  -H "Content-Type: application/json" \
+  -d '{"topic":"Zero-GC Durable Execution"}'
+```
+
+---
+
+## 2. Human-in-the-Loop Approvals (`examples/human-in-the-loop-approvals`)
+
+**Port:** `4102` · **Features:** `step.waitForEvent` with 7-day timeout & CEL correlation, `cancelOn`, `NonRetriableError`.
+
+Implements a production deployment approval saga that suspends for up to **7 days with 0 bytes of RAM**, supports mid-flight cancellation via `deploy/aborted`, and executes the rollout atomically once approved.
+
+```ts
+export const deployApprovalWorkflow = vein.createFunction(
+  {
+    id: "deploy-approval",
+    name: "Production Deploy Approval",
+    retries: 2,
+    cancelOn: [{ event: "deploy/aborted", match: "data.deployId" }],
+  },
+  { event: "deploy/requested" },
+  async ({ event, step }) => {
+    const { deployId, service, commitSha, requester } = event.data;
+    if (!deployId || !service) {
+      throw new NonRetriableError("deployId and service are required");
+    }
+
+    await step.run("notify-approvers", async () => ({
+      notified: true,
+      channel: "#prod-deploys",
+      message: `${requester} requested deploy of ${service}@${commitSha} (${deployId})`,
+    }));
+
+    const decision = await step.waitForEvent("wait-for-decision", {
+      event: "deploy/decided",
+      timeout: "7d",
+      if: "event.data.deployId == async.data.deployId",
+    });
+
+    if (!decision) return { deployId, status: "expired" };
+    if (!decision.data.approved) return { deployId, status: "rejected", reviewer: decision.data.reviewer };
+
+    return step.run("execute-rollout", async () => ({
+      status: "deployed",
+      deployId,
+      service,
+      commitSha,
+      approvedBy: decision.data.reviewer,
+    }));
+  }
+);
+```
+
+### Run It
+
+```bash
+cd examples/human-in-the-loop-approvals && bun run src/server.ts
+
+# Sync, request deploy, then approve (or abort)
+npx @vein-dev/cli sync http://127.0.0.1:4102/api/inngest
+npx @vein-dev/cli send deploy/requested '{"deployId":"dep_42","service":"api","commitSha":"a1b2c3","requester":"ada"}'
+npx @vein-dev/cli send deploy/decided '{"deployId":"dep_42","approved":true,"reviewer":"grace"}'
+```
+
+---
+
+## 3. Webhook Fanout Engine (`examples/webhook-fanout-engine`)
+
+**Port:** `4103` · **Features:** per-tenant `debounce` + `concurrency`, Stripe webhook `idempotency`.
+
+Demonstrates high-throughput multi-tenant Stripe webhook ingestion:
+- `syncTenantBilling`: coalesces bursty `stripe/subscription.updated` webhooks via `debounce: { key: "event.data.tenantId", period: "5s", timeout: "30s" }` while capping per-tenant concurrency to `2`.
+- `processIdempotentInvoice`: deduplicates retried `stripe/invoice.paid` deliveries via `idempotency: "event.data.invoiceId"`.
+
+### Run It
+
+```bash
+cd examples/webhook-fanout-engine && bun run src/server.ts
+
+# Sync and fire duplicate/bursty webhooks
+npx @vein-dev/cli sync http://127.0.0.1:4103/api/inngest
+npx @vein-dev/cli send stripe/subscription.updated '{"tenantId":"t_9","plan":"scale","seats":25}'
+npx @vein-dev/cli send stripe/invoice.paid '{"invoiceId":"inv_1001","amountCents":9900,"email":"billing@acme.io"}'
+```

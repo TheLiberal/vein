@@ -1,0 +1,17 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "index",
+    "quickstart",
+    "migration-from-inngest",
+    "---SDK & Execution---",
+    "sdk",
+    "flow-control",
+    "cli-and-mcp",
+    "---Production & Operations---",
+    "self-hosting",
+    "architecture",
+    "benchmarks",
+    "examples"
+  ]
+}

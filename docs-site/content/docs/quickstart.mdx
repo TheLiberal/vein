@@ -1,0 +1,143 @@
+---
+title: Quickstart (Zero Blood Install)
+description: Install @vein-dev/sdk, boot the prebuilt Blood engine with npx @vein-dev/cli dev, and run your first multi-step durable function in 60 seconds.
+---
+
+You do **not** need the Blood compiler installed to use Vein. `@vein-dev/cli` automatically downloads the prebuilt native binary for your platform (`darwin/arm64`, `darwin/x86_64`, `linux/arm64`, `linux/x86_64`) from GitHub Releases and verifies its **SHA-256 checksum** against `checksums.txt` before executing it.
+
+## 1. Install the SDK
+
+You can install `@vein-dev/sdk` directly, or alias it as `inngest` so all existing `inngest` imports work with zero code changes:
+
+```bash
+# Option A: Drop-in alias for existing Inngest projects (recommended)
+bun add inngest@npm:@vein-dev/sdk
+
+# Option B: Direct install for greenfield projects
+bun add @vein-dev/sdk
+```
+
+<Callout type="info">
+  `@vein-dev/sdk` has **zero runtime dependencies** and works identically under Bun, Node.js 20+, Deno, and Edge runtimes (Cloudflare Workers, Vercel Edge).
+</Callout>
+
+## 2. Start the Local Vein Engine
+
+Boot the local dev engine with `@vein-dev/cli`:
+
+```bash
+npx @vein-dev/cli dev --port 8288 --app http://localhost:3000/api/inngest
+```
+
+On first run, the CLI caches the verified native binary in `~/.cache/vein/v0.4.1/vein` and starts:
+
+- **Engine API & Event Ingest:** `http://127.0.0.1:8288`
+- **Built-in Dark Inspector UI:** `http://127.0.0.1:8288/`
+- **Local SQLite WAL DB:** `.vein-dev.db` (override with `--db`)
+
+If you prefer installing the standalone `vein` binary globally without Node/npm:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/install.sh | sh
+```
+
+## 3. Define Your First Durable Function
+
+Create `src/vein/functions.ts` (or run `npx @vein-dev/cli init` to scaffold one):
+
+```ts
+import { Inngest } from "inngest"; // resolved to @vein-dev/sdk via alias
+
+export const inngest = new Inngest({
+  id: "my-app",
+  // Defaults to VEIN_BASE_URL || INNGEST_BASE_URL || "http://127.0.0.1:8288"
+});
+
+export const onboardUser = inngest.createFunction(
+  {
+    id: "onboard-user",
+    name: "Onboard New User",
+    retries: 3,
+    concurrency: [{ limit: 10, key: "event.data.orgId" }],
+  },
+  { event: "app/user.created" },
+  async ({ event, step }) => {
+    // Step 1: Memoized in SQLite WAL. Never re-runs on later retries.
+    const profile = await step.run("hydrate-profile", async () => {
+      return {
+        userId: event.data.userId,
+        email: event.data.email,
+        createdAt: new Date().toISOString(),
+      };
+    });
+
+    // Step 2: Parallel execution committed in a single HTTP 206 round-trip.
+    const [welcomeEmail, crmSync] = await Promise.all([
+      step.run("send-welcome-email", async () => ({ sentTo: profile.email })),
+      step.run("sync-crm", async () => ({ synced: true, id: profile.userId })),
+    ]);
+
+    // Step 3: Zero-RAM durable sleep (holds 0 threads and 0 sockets).
+    await step.sleep("wait-for-activation", "24h");
+
+    // Step 4: Suspend up to 7 days waiting for a correlated event.
+    const activated = await step.waitForEvent("wait-activated", {
+      event: "app/user.activated",
+      timeout: "7d",
+      if: "event.data.userId == async.data.userId",
+    });
+
+    return {
+      profile,
+      welcomeEmail,
+      crmSync,
+      activated: Boolean(activated),
+    };
+  }
+);
+```
+
+## 4. Expose the Serve Endpoint
+
+Mount the handler using your framework adapter. For Next.js App Router (`app/api/inngest/route.ts`):
+
+```ts
+import { serve } from "inngest/next";
+import { inngest, onboardUser } from "@/vein/functions";
+
+export const { GET, POST, PUT } = serve({
+  client: inngest,
+  functions: [onboardUser],
+});
+```
+
+Set your local environment variables in `.env.local`:
+
+```bash
+INNGEST_DEV=1
+INNGEST_BASE_URL=http://127.0.0.1:8288
+```
+
+## 5. Sync, Emit an Event, and Inspect the Trace
+
+Pull-sync your app (if you didn't pass `--app` to `vein dev`) and fire a test event:
+
+```bash
+# Pull-sync function definitions from your running app
+npx @vein-dev/cli sync http://localhost:3000/api/inngest
+
+# Emit an event to trigger onboard-user
+npx @vein-dev/cli send app/user.created '{"userId":"u_123","orgId":"org_1","email":"ada@example.com"}'
+
+# Check runs and inspect the memoized step trace
+npx @vein-dev/cli runs
+npx @vein-dev/cli inspect <runId>
+```
+
+Open **`http://127.0.0.1:8288/`** to view the built-in dark Inspector UI — live event stream, per-step memoized JSON outputs, sleeping/waiting timers, one-click run replay, and Dead-Letter Queue controls.
+
+## Next Steps
+
+- Already using Inngest? Follow the [60-Second Migration Guide](/docs/migration-from-inngest).
+- Need private VPC workers with no inbound HTTP port? See [Persistent Workers (`connect()`)](/docs/sdk/encryption-and-connect).
+- Ready to deploy to production? Jump to [One-Click Deployment Guides](/docs/self-hosting/deploy).
