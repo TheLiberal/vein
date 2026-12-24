@@ -135,11 +135,11 @@ priv layer VeinApp(
         if http.unmatched_response(req) is .Some(answer) { return answer }
         let ts_now = now_ms()
         let is_admin_route = match req.route_id {
-            R_UI | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+            R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
         if is_admin_route && !check_admin_auth(req, admin_token.clone()) {
-            return json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN> or ?token=<VEIN_ADMIN_TOKEN>\",\"status\":401}")
+            return json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN>\",\"status\":401}")
         }
 
         match req.route_id {
@@ -149,12 +149,7 @@ priv layer VeinApp(
                     .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
                     .with_header("Access-Control-Allow-Headers", "*")
             }
-            R_UI => {
-                if !check_admin_auth(req, admin_token.clone()) {
-                    return json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN> or ?token=<VEIN_ADMIN_TOKEN>\",\"status\":401}")
-                }
-                html_response(200u16, inspector_html())
-            }
+            R_UI => html_response(200u16, inspector_html())
             R_HEALTH | R_HEALTHZ | R_READYZ => {
                 let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     try { st.stats_json()? } catch { _ => "{\"status\":\"error\"}" }

@@ -1,0 +1,95 @@
+# Kubernetes StatefulSet + Service for Vein (single-node SQLite WAL with PVC + Prometheus scraping)
+# Usage:
+#   kubectl create secret generic vein-secrets \
+#     --from-literal=VEIN_SIGNING_KEY=$(openssl rand -hex 32) \
+#     --from-literal=VEIN_EVENT_KEY=$(openssl rand -hex 32) \
+#     --from-literal=VEIN_ADMIN_TOKEN=$(openssl rand -hex 32)
+#   kubectl apply -f deploy/k8s.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: vein
+  labels:
+    app: vein
+spec:
+  selector:
+    app: vein
+  ports:
+    - name: http
+      port: 8288
+      targetPort: 8288
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vein
+  labels:
+    app: vein
+spec:
+  serviceName: vein
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vein
+  template:
+    metadata:
+      labels:
+        app: vein
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8288"
+    spec:
+      securityContext:
+        fsGroup: 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+      containers:
+        - name: vein
+          image: ghcr.io/theliberal/vein:latest
+          ports:
+            - containerPort: 8288
+              name: http
+          env:
+            - name: VEIN_PORT
+              value: "8288"
+            - name: VEIN_DB
+              value: "/data/vein.db"
+            - name: VEIN_SYNC_MODE
+              value: "full"
+            - name: VEIN_PROD
+              value: "true"
+          envFrom:
+            - secretRef:
+                name: vein-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8288
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8288
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi

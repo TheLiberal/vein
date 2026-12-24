@@ -90,13 +90,44 @@ pub fn inspector_html() -> str {
     </div>
   </div>
 </main>
+<div id="authModal" style="display:none;position:fixed;inset:0;background:rgba(7,7,10,.86);backdrop-filter:blur(12px);align-items:center;justify-content:center;z-index:50">
+  <div class="card" style="width:380px;max-width:92vw;border-color:rgba(220,38,38,.35)">
+    <h3 style="color:var(--text);margin-bottom:8px">Admin Token Required</h3>
+    <p style="font-size:12px;color:var(--muted);margin:0 0 12px">Enter <code style="color:var(--text)">VEIN_ADMIN_TOKEN</code> to unlock the Inspector UI.</p>
+    <input id="adminTokenInput" type="password" placeholder="vein-adm-..." style="width:100%;box-sizing:border-box;margin-bottom:10px" onkeydown="if(event.key==='Enter')saveToken()" />
+    <div id="authErr" style="display:none;color:#f87171;font-size:12px;margin-bottom:8px">Invalid admin token.</div>
+    <button class="primary" style="width:100%" onclick="saveToken()">Unlock Inspector</button>
+  </div>
+</div>
 <script>
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const t = sessionStorage.getItem('vein_admin_token');
+  if (t) h['Authorization'] = 'Bearer ' + t;
+  return h;
+}
+function showAuth(err) {
+  document.getElementById('authModal').style.display = 'flex';
+  document.getElementById('authErr').style.display = err ? 'block' : 'none';
+  document.getElementById('adminTokenInput').focus();
+}
+async function saveToken() {
+  const v = document.getElementById('adminTokenInput').value.trim();
+  if (!v) return;
+  sessionStorage.setItem('vein_admin_token', v);
+  const res = await fetch('/v1/runs', { headers: authHeaders() });
+  if (res.status === 401) { showAuth(true); return; }
+  document.getElementById('authModal').style.display = 'none';
+  refresh();
+}
 async function refresh() {
-  const [st, runs, fns] = await Promise.all([
-    fetch('/health').then(r => r.json()),
-    fetch('/v1/runs').then(r => r.json()),
-    fetch('/v1/functions').then(r => r.json()),
+  const [stRes, runsRes, fnsRes] = await Promise.all([
+    fetch('/health'),
+    fetch('/v1/runs', { headers: authHeaders() }),
+    fetch('/v1/functions', { headers: authHeaders() }),
   ]);
+  if (runsRes.status === 401 || fnsRes.status === 401) { showAuth(false); return; }
+  const [st, runs, fns] = await Promise.all([stRes.json(), runsRes.json(), fnsRes.json()]);
   document.getElementById('s-apps').textContent = st.apps;
   document.getElementById('s-fns').textContent = st.functions;
   document.getElementById('s-evs').textContent = st.events;
@@ -113,7 +144,7 @@ async function refresh() {
 async function syncApp() {
   const url = document.getElementById('syncUrl').value.trim();
   if (!url) return;
-  await fetch('/api/v1/apps/sync', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ url }) });
+  await fetch('/api/v1/apps/sync', { method: 'POST', headers: authHeaders({'content-type':'application/json'}), body: JSON.stringify({ url }) });
   refresh();
 }
 async function sendEvent() {

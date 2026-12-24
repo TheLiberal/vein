@@ -1,0 +1,28 @@
+# Coolify / Dokploy 1-click Docker Compose template for Vein
+# Coolify auto-generates SERVICE_PASSWORD_64_* secrets and provisions HTTPS via SERVICE_FQDN_VEIN_8288.
+services:
+  vein:
+    image: ghcr.io/theliberal/vein:latest
+    restart: unless-stopped
+    environment:
+      - SERVICE_FQDN_VEIN_8288
+      - VEIN_PORT=8288
+      - VEIN_DB=/data/vein.db
+      - VEIN_SYNC_MODE=full
+      - VEIN_PROD=true
+      - VEIN_SIGNING_KEY=${SERVICE_PASSWORD_64_SIGNING}
+      - VEIN_EVENT_KEY=${SERVICE_PASSWORD_64_EVENT}
+      - VEIN_ADMIN_TOKEN=${SERVICE_PASSWORD_64_ADMIN}
+      - VEIN_BACKUP_S3_URL=${VEIN_BACKUP_S3_URL:-}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-}
+    volumes:
+      - vein-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8288/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  vein-data:

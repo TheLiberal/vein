@@ -1,0 +1,40 @@
+# DigitalOcean App Platform spec for Vein
+# Note: App Platform containers are ephemeral, so set VEIN_BACKUP_S3_URL (DigitalOcean Spaces / S3 / R2)
+# for durable SQLite WAL persistence across restarts.
+name: vein-engine
+region: nyc
+services:
+  - name: vein
+    image:
+      registry_type: GHCR
+      registry: theliberal
+      repository: vein
+      tag: latest
+    http_port: 8288
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    health_check:
+      http_path: /healthz
+      initial_delay_seconds: 5
+      period_seconds: 10
+    envs:
+      - key: VEIN_PORT
+        value: "8288"
+      - key: VEIN_DB
+        value: "/data/vein.db"
+      - key: VEIN_SYNC_MODE
+        value: "full"
+      - key: VEIN_PROD
+        value: "true"
+      - key: VEIN_SIGNING_KEY
+        type: SECRET
+        value: "CHANGE_ME"
+      - key: VEIN_EVENT_KEY
+        type: SECRET
+        value: "CHANGE_ME"
+      - key: VEIN_ADMIN_TOKEN
+        type: SECRET
+        value: "CHANGE_ME"
+      - key: VEIN_BACKUP_S3_URL
+        type: SECRET
+        value: ""
