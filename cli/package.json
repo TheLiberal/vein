@@ -1,11 +1,11 @@
 {
-  "name": "vein-jobs",
+  "name": "@vein-dev/cli",
   "version": "0.4.0",
   "description": "CLI and 14-tool Model Context Protocol (MCP) server for the Vein durable execution engine.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TheLiberal/vein.git",
+    "url": "git+https://github.com/TheLiberal/vein.git",
     "directory": "cli"
   },
   "publishConfig": {

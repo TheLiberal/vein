@@ -75,8 +75,8 @@ jobs:
           (cd cli && bun install --frozen-lockfile || bun install)
           (cd cli && bun run build && npm pack --pack-destination "$out")
 
-          sdk_tgz="$out/vein-sdk-${VEIN_VERSION}.tgz"
-          cli_tgz="$out/vein-jobs-${VEIN_VERSION}.tgz"
+          sdk_tgz="$out/vein-dev-sdk-${VEIN_VERSION}.tgz"
+          cli_tgz="$out/vein-dev-cli-${VEIN_VERSION}.tgz"
           sdk_sha=$(sha256sum "$sdk_tgz" | awk '{print $1}')
           cli_sha=$(sha256sum "$cli_tgz" | awk '{print $1}')
           echo "sdk_sha256=$sdk_sha" >> "$GITHUB_OUTPUT"
@@ -130,8 +130,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/npm-tarballs"
-          echo "$EXPECTED_SDK_SHA  vein-sdk-${VEIN_VERSION}.tgz" | sha256sum -c -
-          echo "$EXPECTED_CLI_SHA  vein-jobs-${VEIN_VERSION}.tgz" | sha256sum -c -
+          echo "$EXPECTED_SDK_SHA  vein-dev-sdk-${VEIN_VERSION}.tgz" | sha256sum -c -
+          echo "$EXPECTED_CLI_SHA  vein-dev-cli-${VEIN_VERSION}.tgz" | sha256sum -c -
 
       - name: Attest build provenance
         if: ${{ !inputs.dry_run }}

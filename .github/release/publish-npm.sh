@@ -20,7 +20,7 @@ npm_dir=$1
 expected_version=${VEIN_VERSION:?VEIN_VERSION is required}
 npm_tag=${VEIN_NPM_TAG:-latest}
 repo=${GITHUB_REPOSITORY:-TheLiberal/vein}
-allowed_packages="vein-sdk vein-jobs"
+allowed_packages="@vein-dev/sdk @vein-dev/cli"
 
 shopt -s nullglob
 files=("$npm_dir"/*.tgz)

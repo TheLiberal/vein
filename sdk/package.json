@@ -1,11 +1,11 @@
 {
-  "name": "vein-sdk",
+  "name": "@vein-dev/sdk",
   "version": "0.4.0",
   "description": "Ultra-fast, drop-in Inngest-compatible TypeScript SDK for the Vein durable execution engine (written in Blood).",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TheLiberal/vein.git",
+    "url": "git+https://github.com/TheLiberal/vein.git",
     "directory": "sdk"
   },
   "homepage": "https://github.com/TheLiberal/vein#readme",
