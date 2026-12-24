@@ -6,6 +6,8 @@ namespace vein
 priv const R_UI: u32 = 1
 priv const R_HEALTH: u32 = 2
 priv const R_HEALTHZ: u32 = 16
+priv const R_READYZ: u32 = 26
+priv const R_METRICS: u32 = 27
 priv const R_EVENT_INGEST: u32 = 3
 priv const R_FN_REGISTER: u32 = 4
 priv const R_FN_REGISTER_POST: u32 = 17
@@ -35,8 +37,12 @@ priv struct Cli {
     port: u16,
     @cli.Command(last_wins: true, default: "vein.db", value_name: "PATH", help: "SQLite WAL database file path")
     db: str,
-    @cli.Command(last_wins: true, default: "signkey-test-vein", value_name: "KEY", help: "HMAC signing key for app requests")
+    @cli.Command(last_wins: true, default: "signkey-test-vein", value_name: "KEY", help: "HMAC signing key for app requests (env: VEIN_SIGNING_KEY / INNGEST_SIGNING_KEY)")
     signing_key: str,
+    @cli.Command(last_wins: true, default: "", value_name: "KEY", help: "Required event key for POST /e/{eventKey} (env: VEIN_EVENT_KEY / INNGEST_EVENT_KEY)")
+    event_key: str,
+    @cli.Command(last_wins: true, default: "", value_name: "TOKEN", help: "Admin bearer token protecting UI, /metrics, and /v1/* APIs (env: VEIN_ADMIN_TOKEN)")
+    admin_token: str,
     @cli.Command(last_wins: true, default: "25", value_name: "MS", help: "Scheduler poll interval in milliseconds")
     poll_ms: u64,
     @cli.Command(last_wins: true, default: "1024", value_name: "N", help: "Max concurrent in-flight HTTP runs per reactor batch (default 1024)")
@@ -65,14 +71,42 @@ priv fn html_response(status: u16, body: str) -> http.Response {
         .with_header("Content-Type", "text/html; charset=utf-8")
 }
 
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
+    match env_nonempty(name) {
+        .Some(v) => v == "1" || v == "true" || v == "TRUE" || v == "yes",
+        .None => false,
+    }
+}
+
+priv fn check_admin_auth(req: view http.Request, admin_token: str) -> bool {
+    if admin_token.is_empty() { return true }
+    let expected_bearer = "Bearer $admin_token"
+    if req.header("authorization") is .Some(h) && h == expected_bearer { return true }
+    if req.header("Authorization") is .Some(h) && h == expected_bearer { return true }
+    if req.header("x-vein-admin-token") is .Some(h) && h == admin_token { return true }
+    if req.header("X-Vein-Admin-Token") is .Some(h) && h == admin_token { return true }
+    false
+}
+
 priv layer VeinApp(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     signing_key: str,
+    event_key: str,
+    admin_token: str,
 ): http.App needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_UI)?
         b.add(.Get, "/health", R_HEALTH)?
         b.add(.Get, "/healthz", R_HEALTHZ)?
+        b.add(.Get, "/readyz", R_READYZ)?
+        b.add(.Get, "/metrics", R_METRICS)?
         b.add(.Post, "/e/{eventKey}", R_EVENT_INGEST)?
         b.add(.Put, "/fn/register", R_FN_REGISTER)?
         b.add(.Post, "/fn/register", R_FN_REGISTER_POST)?
@@ -100,6 +134,13 @@ priv layer VeinApp(
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         let ts_now = now_ms()
+        let is_admin_route = match req.route_id {
+            R_UI | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+            _ => false
+        }
+        if is_admin_route && !check_admin_auth(req, admin_token.clone()) {
+            return json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN> or ?token=<VEIN_ADMIN_TOKEN>\",\"status\":401}")
+        }
 
         match req.route_id {
             R_CORS_1 | R_CORS_2 | R_CORS_3 => {
@@ -108,14 +149,35 @@ priv layer VeinApp(
                     .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
                     .with_header("Access-Control-Allow-Headers", "*")
             }
-            R_UI => html_response(200u16, inspector_html())
-            R_HEALTH | R_HEALTHZ => {
+            R_UI => {
+                if !check_admin_auth(req, admin_token.clone()) {
+                    return json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN> or ?token=<VEIN_ADMIN_TOKEN>\",\"status\":401}")
+                }
+                html_response(200u16, inspector_html())
+            }
+            R_HEALTH | R_HEALTHZ | R_READYZ => {
                 let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     try { st.stats_json()? } catch { _ => "{\"status\":\"error\"}" }
                 })
                 json_response(200u16, body)
             }
+            R_METRICS => {
+                if !check_admin_auth(req, admin_token.clone()) {
+                    return json_response(401u16, "{\"error\":\"Unauthorized\",\"status\":401}")
+                }
+                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.metrics_text()? } catch { _ => "vein_up 0\n" }
+                })
+                http.Response.bytes(200u16, std.bytes.of_str(body))
+                    .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            }
             R_EVENT_INGEST => {
+                if !event_key.is_empty() {
+                    let provided = req.param(0) ?? ""
+                    if provided != event_key {
+                        return json_response(401u16, "{\"error\":\"Invalid event key\",\"status\":401}")
+                    }
+                }
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
                 let env_hdr = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
@@ -401,32 +463,116 @@ pub fn main() -> u8 {
             }
         }
 
-        let full_sync = args.prod || args.sync_mode == "full"
-        let store = try { Store.open_with_sync(args.db.clone(), full_sync)? } catch {
+        // 12-factor environment variable fallbacks (explicit CLI flags override env vars)
+        let port = if args.port != 8288u16 {
+            args.port
+        } else {
+            match env_nonempty("VEIN_PORT") {
+                .Some(v) => (std.num.parse_u64(v) ?? 8288u64).to_u16(),
+                .None => args.port,
+            }
+        }
+        let db_path = if args.db != "vein.db" {
+            args.db.clone()
+        } else {
+            env_nonempty("VEIN_DB") ?? args.db.clone()
+        }
+        let signing_key = if args.signing_key != "signkey-test-vein" {
+            args.signing_key.clone()
+        } else {
+            env_nonempty("VEIN_SIGNING_KEY") ?? (env_nonempty("INNGEST_SIGNING_KEY") ?? args.signing_key.clone())
+        }
+        let event_key = if !args.event_key.is_empty() {
+            args.event_key.clone()
+        } else {
+            env_nonempty("VEIN_EVENT_KEY") ?? (env_nonempty("INNGEST_EVENT_KEY") ?? "")
+        }
+        let admin_token = if !args.admin_token.is_empty() {
+            args.admin_token.clone()
+        } else {
+            env_nonempty("VEIN_ADMIN_TOKEN") ?? ""
+        }
+        let prod_mode = args.prod || env_bool("VEIN_PROD")
+        let sync_mode_val = if args.sync_mode != "normal" {
+            args.sync_mode.clone()
+        } else {
+            env_nonempty("VEIN_SYNC_MODE") ?? args.sync_mode.clone()
+        }
+        let max_conc = if args.max_concurrency != 1024u64 {
+            args.max_concurrency
+        } else {
+            match env_nonempty("VEIN_MAX_CONCURRENCY") {
+                .Some(v) => std.num.parse_u64(v) ?? args.max_concurrency,
+                .None => args.max_concurrency,
+            }
+        }
+        let poll_ms = if args.poll_ms != 25u64 {
+            args.poll_ms
+        } else {
+            match env_nonempty("VEIN_POLL_MS") {
+                .Some(v) => std.num.parse_u64(v) ?? args.poll_ms,
+                .None => args.poll_ms,
+            }
+        }
+        let retention_days = if args.retention_days != 30u64 {
+            args.retention_days
+        } else {
+            match env_nonempty("VEIN_RETENTION_DAYS") {
+                .Some(v) => std.num.parse_u64(v) ?? args.retention_days,
+                .None => args.retention_days,
+            }
+        }
+        let stale_ms = if args.stale_lease_ms != 900000i64 {
+            args.stale_lease_ms
+        } else {
+            match env_nonempty("VEIN_STALE_LEASE_MS") {
+                .Some(v) => (std.num.parse_u64(v) ?? 900000u64).to_i64(),
+                .None => args.stale_lease_ms,
+            }
+        }
+        let app_url_opt: Option<str> = match args.app_url {
+            .Some(u) => Option.Some(u),
+            .None => env_nonempty("VEIN_APP_URL"),
+        }
+
+        if prod_mode {
+            if signing_key == "signkey-test-vein" {
+                std.sys.Stdio.eprintln("vein: WARNING: running in --prod mode with default test signing key! Set VEIN_SIGNING_KEY.")
+            }
+            if event_key.is_empty() {
+                std.sys.Stdio.eprintln("vein: WARNING: VEIN_EVENT_KEY is unset; POST /e/{key} accepts any key.")
+            }
+            if admin_token.is_empty() {
+                std.sys.Stdio.eprintln("vein: WARNING: VEIN_ADMIN_TOKEN is unset; Inspector UI and /metrics are unauthenticated.")
+            }
+        }
+
+        let full_sync = prod_mode || sync_mode_val == "full"
+        let store = try { Store.open_with_sync(db_path.clone(), full_sync)? } catch {
             e => {
-                std.sys.Stdio.eprintln("vein: failed to open database '${args.db}': $e")
+                std.sys.Stdio.eprintln("vein: failed to open database '${db_path}': $e")
                 return 1u8
             }
         }
         let store_shared = std.sync.Shared.new_mutex<Store>(move store)
         let stop_shared = std.sync.Shared.new_atomic<bool>(false)
 
-        if args.app_url is .Some(url) {
-            let n = sync_app_url(store_shared, url.clone(), args.signing_key.clone())
+        if app_url_opt is .Some(url) {
+            let n = sync_app_url(store_shared, url.clone(), signing_key.clone())
             std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
         }
 
-        let per_dispatcher = std.num.max(args.max_concurrency / 4u64, 16u64)
-        let retention_ms = (args.retention_days * 86_400_000u64).to_i64()
-        let stale_ms = args.stale_lease_ms
+        let per_dispatcher = std.num.max(max_conc / 4u64, 16u64)
+        let retention_ms = (retention_days * 86_400_000u64).to_i64()
         let sync_label = if full_sync { "FULL" } else { "NORMAL" }
-        std.sys.Stdio.eprintln("vein 0.4.0 (blood · async reactor · sync=$sync_label) listening on http://0.0.0.0:${args.port} · db=${args.db} · max_concurrency=${args.max_concurrency}")
+        let auth_label = if !admin_token.is_empty() { "auth=ON" } else { "auth=OFF" }
+        std.sys.Stdio.eprintln("vein 0.4.1 (blood · async reactor · sync=$sync_label · $auth_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
-        let key_worker = args.signing_key.clone()
-        let poll_worker = args.poll_ms
-        let allow_priv = !args.prod
+        let key_worker = signing_key.clone()
+        let poll_worker = poll_ms
+        let allow_priv = !prod_mode
         let reactor_cfg = http.ClientReactorConfig {
-            allow_http: !args.prod,
+            allow_http: !prod_mode,
             allow_private_ips: allow_priv,
             max_conns_per_host: 0u64,
             max_idle_per_host: 256u64,
@@ -472,13 +618,13 @@ pub fn main() -> u8 {
                 }
             }
 
-            provide { VeinApp(store_shared, args.signing_key.clone()) } {
+            provide { VeinApp(store_shared, signing_key.clone(), event_key.clone(), admin_token.clone()) } {
                 let opts = http.ServeOptions { addr: http.ANY_ADDR }
                 let bind_attempts: u64 = 0u64
                 while bind_attempts < 20u64 {
                     let retry = false
                     try {
-                        http.serve_with(args.port, opts, { _ => http.TickAction.Continue })?
+                        http.serve_with(port, opts, { _ => http.TickAction.Continue })?
                     } catch {
                         std.sys.IoError { .. } => {
                             bind_attempts += 1u64

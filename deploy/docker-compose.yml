@@ -1,15 +1,26 @@
 services:
   vein:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    ports:
-      - "8288:8288"
-    volumes:
-      - vein-data:/data
-    environment:
-      - INNGEST_SIGNING_KEY=${INNGEST_SIGNING_KEY:-signkey-prod-change-me}
+    image: ghcr.io/theliberal/vein:latest
+    container_name: vein-engine
     restart: unless-stopped
+    ports:
+      - "${VEIN_PORT:-8288}:8288"
+    environment:
+      VEIN_PORT: "8288"
+      VEIN_DB: "/data/vein.db"
+      VEIN_SYNC_MODE: "full"
+      VEIN_PROD: "true"
+      VEIN_SIGNING_KEY: "${VEIN_SIGNING_KEY:?Set VEIN_SIGNING_KEY}"
+      VEIN_EVENT_KEY: "${VEIN_EVENT_KEY:-}"
+      VEIN_ADMIN_TOKEN: "${VEIN_ADMIN_TOKEN:-}"
+      VEIN_APP_URL: "${VEIN_APP_URL:-}"
+    volumes:
+      - vein_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8288/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
 
 volumes:
-  vein-data:
+  vein_data:

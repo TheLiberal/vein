@@ -1626,6 +1626,43 @@ pub fn Store.stats_json(mut s: Store) -> str
     "{\"status\":\"ok\",\"engine\":\"vein\",\"language\":\"blood\",\"apps\":$apps,\"functions\":$fns,\"events\":$evs,\"runs\":{\"queued\":$queued,\"running\":$running,\"completed\":$completed,\"failed\":$failed}}"
 }
 
+pub fn Store.metrics_text(mut s: Store) -> str
+    needs { std.sys.Fs }
+    fails { bsqlite.Error }
+{
+    let ep: Vec<bsqlite.OwnedVal> = []
+    let apps = cell_i64(s.db.query_params("SELECT COUNT(*) FROM apps", ep.view_of())?, 0, 0)
+    let fns = cell_i64(s.db.query_params("SELECT COUNT(*) FROM functions", ep.view_of())?, 0, 0)
+    let evs = cell_i64(s.db.query_params("SELECT COUNT(*) FROM events", ep.view_of())?, 0, 0)
+    let steps = cell_i64(s.db.query_params("SELECT COUNT(*) FROM steps", ep.view_of())?, 0, 0)
+    let queued = cell_i64(s.db.query_params("SELECT COUNT(*) FROM runs WHERE status = 'QUEUED'", ep.view_of())?, 0, 0)
+    let sleeping = cell_i64(s.db.query_params("SELECT COUNT(*) FROM runs WHERE status IN ('SLEEPING','DEBOUNCING','WAITING')", ep.view_of())?, 0, 0)
+    let running = cell_i64(s.db.query_params("SELECT COUNT(*) FROM runs WHERE status = 'RUNNING'", ep.view_of())?, 0, 0)
+    let completed = cell_i64(s.db.query_params("SELECT COUNT(*) FROM runs WHERE status = 'COMPLETED'", ep.view_of())?, 0, 0)
+    let failed = cell_i64(s.db.query_params("SELECT COUNT(*) FROM runs WHERE status = 'FAILED'", ep.view_of())?, 0, 0)
+    let cancelled = cell_i64(s.db.query_params("SELECT COUNT(*) FROM runs WHERE status = 'CANCELLED'", ep.view_of())?, 0, 0)
+    let out = std.bytes.Bytes.new()
+    out.push_str("# HELP vein_up Whether the Vein engine is up (1 = up).\n")
+    out.push_str("# TYPE vein_up gauge\nvein_up 1\n")
+    out.push_str("# HELP vein_apps_total Registered apps count.\n")
+    out.push_str("# TYPE vein_apps_total gauge\nvein_apps_total $apps\n")
+    out.push_str("# HELP vein_functions_total Registered functions count.\n")
+    out.push_str("# TYPE vein_functions_total gauge\nvein_functions_total $fns\n")
+    out.push_str("# HELP vein_events_total Total ingested events stored.\n")
+    out.push_str("# TYPE vein_events_total counter\nvein_events_total $evs\n")
+    out.push_str("# HELP vein_steps_total Total memoized steps stored.\n")
+    out.push_str("# TYPE vein_steps_total counter\nvein_steps_total $steps\n")
+    out.push_str("# HELP vein_runs_total Current runs by status.\n")
+    out.push_str("# TYPE vein_runs_total gauge\n")
+    out.push_str("vein_runs_total{status=\"queued\"} $queued\n")
+    out.push_str("vein_runs_total{status=\"sleeping\"} $sleeping\n")
+    out.push_str("vein_runs_total{status=\"running\"} $running\n")
+    out.push_str("vein_runs_total{status=\"completed\"} $completed\n")
+    out.push_str("vein_runs_total{status=\"failed\"} $failed\n")
+    out.push_str("vein_runs_total{status=\"cancelled\"} $cancelled\n")
+    try { out.to_str()? } catch { _ => "vein_up 1\n" }
+}
+
 pub fn Store.list_apps_json(mut s: Store) -> str
     needs { std.sys.Fs }
     fails { bsqlite.Error }

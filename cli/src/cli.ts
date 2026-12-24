@@ -1,12 +1,24 @@
-#!/usr/bin/env bun
-import { spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+#!/usr/bin/env node
+import { spawn, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, platform, arch } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runMcpStdioServer } from "./mcp.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const CLI_VERSION = "0.4.1";
+const REPO = "TheLiberal/vein";
 const DEFAULT_URL = process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
+
+function adminHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  if (process.env.VEIN_ADMIN_TOKEN) {
+    headers["Authorization"] = `Bearer ${process.env.VEIN_ADMIN_TOKEN}`;
+  }
+  return headers;
+}
 
 function getFlag(args: string[], name: string, fallback?: string): string | undefined {
   const idx = args.indexOf(name);
@@ -18,22 +30,63 @@ function hasFlag(args: string[], name: string): boolean {
   return args.includes(name);
 }
 
-function findEngineBinary(): string {
+async function ensureEngineBinary(): Promise<string> {
+  const cacheDir = join(homedir(), ".cache", "vein", `v${CLI_VERSION}`);
+  const cachedBin = join(cacheDir, "vein");
   const candidates = [
     process.env.VEIN_BIN,
     resolve(__dirname, "../../bin/vein"),
     resolve(__dirname, "../bin/vein"),
+    cachedBin,
+    join(homedir(), ".local", "bin", "vein"),
     "/usr/local/bin/vein",
   ].filter(Boolean) as string[];
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }
-  return "vein";
+
+  const osMap: Record<string, string> = { linux: "linux", darwin: "darwin" };
+  const archMap: Record<string, string> = { x64: "x86_64", arm64: "arm64" };
+  const osName = osMap[platform()];
+  const archName = archMap[arch()];
+  if (!osName || !archName) {
+    throw new Error(`No prebuilt Vein binary for ${platform()}/${arch()}. Set VEIN_BIN or build from source.`);
+  }
+
+  const asset = `vein-${osName}-${archName}.tar.gz`;
+  const base = `https://github.com/${REPO}/releases/download/v${CLI_VERSION}`;
+  console.error(`\x1b[31m●\x1b[0m Downloading Vein v${CLI_VERSION} (${osName}/${archName})...`);
+  const [tarRes, sumRes] = await Promise.all([
+    fetch(`${base}/${asset}`),
+    fetch(`${base}/checksums.txt`),
+  ]);
+  if (!tarRes.ok || !sumRes.ok) {
+    throw new Error(`Failed to download ${base}/${asset} (HTTP ${tarRes.status}). Build locally or set VEIN_BIN.`);
+  }
+  const tarBuf = Buffer.from(await tarRes.arrayBuffer());
+  const sums = await sumRes.text();
+  const match = sums
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.endsWith(`  ${asset}`) || l.endsWith(` ${asset}`));
+  if (!match) throw new Error(`Missing checksum entry for ${asset}`);
+  const expectedSha = match.split(/\s+/)[0];
+  const actualSha = createHash("sha256").update(tarBuf).digest("hex");
+  if (actualSha !== expectedSha) {
+    throw new Error(`SHA-256 mismatch for ${asset}: expected ${expectedSha}, got ${actualSha}`);
+  }
+
+  mkdirSync(cacheDir, { recursive: true });
+  const tarPath = join(cacheDir, asset);
+  writeFileSync(tarPath, tarBuf);
+  execFileSync("tar", ["-xzf", tarPath, "-C", cacheDir]);
+  chmodSync(cachedBin, 0o755);
+  return cachedBin;
 }
 
 function printHelp() {
   console.log(`
-  VEIN CLI v0.1.0 — Zero-GC Durable Execution (Blood Engine)
+  VEIN CLI v${CLI_VERSION} — Zero-GC Durable Execution (Blood Engine)
 
   Usage:
     vein dev [--port 8288] [--db vein.db] [--app http://localhost:3000/api/inngest]
@@ -69,13 +122,14 @@ async function main() {
   }
 
   if (cmd === "dev" || cmd === "start") {
-    const bin = findEngineBinary();
-    const port = getFlag(args, "--port", "8288")!;
-    const db = getFlag(args, "--db", cmd === "dev" ? ".vein-dev.db" : "vein.db")!;
-    const pollMs = getFlag(args, "--poll-ms", "20")!;
-    const signingKey = getFlag(args, "--signing-key", process.env.INNGEST_SIGNING_KEY ?? "signkey-test-vein")!;
-    const appUrl = getFlag(args, "--app");
+    const bin = await ensureEngineBinary();
+    const port = getFlag(args, "--port", process.env.VEIN_PORT ?? "8288")!;
+    const db = getFlag(args, "--db", process.env.VEIN_DB ?? (cmd === "dev" ? ".vein-dev.db" : "vein.db"))!;
+    const pollMs = getFlag(args, "--poll-ms", process.env.VEIN_POLL_MS ?? "20")!;
+    const signingKey = getFlag(args, "--signing-key", process.env.VEIN_SIGNING_KEY ?? process.env.INNGEST_SIGNING_KEY ?? "signkey-test-vein")!;
+    const appUrl = getFlag(args, "--app", process.env.VEIN_APP_URL);
     const spawnArgs = ["--port", port, "--db", db, "--poll-ms", pollMs, "--signing-key", signingKey];
+    if (cmd === "start") spawnArgs.push("--sync-mode", "full");
     if (appUrl) spawnArgs.push("--app-url", appUrl);
 
     console.error(`\x1b[31m●\x1b[0m Starting Vein (${cmd}) -> http://127.0.0.1:${port}`);
@@ -100,7 +154,7 @@ async function main() {
     }
     const res = await fetch(`${baseUrl}/api/v1/apps/sync`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: adminHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ url: appUrl }),
     }).then((r) => r.json());
     console.log(JSON.stringify(res, null, 2));
@@ -115,7 +169,8 @@ async function main() {
     }
     const rawData = args[2] && !args[2].startsWith("--") ? args[2] : "{}";
     const id = getFlag(args, "--id");
-    const res = await fetch(`${baseUrl}/e/cli`, {
+    const eventKey = process.env.VEIN_EVENT_KEY || process.env.INNGEST_EVENT_KEY || "cli";
+    const res = await fetch(`${baseUrl}/e/${encodeURIComponent(eventKey)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, data: JSON.parse(rawData), ...(id ? { id } : {}) }),
@@ -216,14 +271,19 @@ async function main() {
     const target = args[1] ?? "vein.functions.ts";
     writeFileSync(
       target,
-      `import { Inngest } from "vein-sdk";\n\nexport const vein = new Inngest({ id: "my-app" });\n\nexport const welcomeUser = vein.createFunction(\n  { id: "welcome-user", retries: 3 },\n  { event: "app/user.created" },\n  async ({ event, step }) => {\n    const user = await step.run("load-user", async () => ({\n      email: event.data.email,\n      welcomedAt: new Date().toISOString(),\n    }));\n    await step.sleep("onboarding-delay", "1h");\n    return { ok: true, user };\n  }\n);\n`
+      `import { Inngest } from "@vein-dev/sdk";\n\nexport const vein = new Inngest({ id: "my-app" });\n\nexport const welcomeUser = vein.createFunction(\n  { id: "welcome-user", retries: 3 },\n  { event: "app/user.created" },\n  async ({ event, step }) => {\n    const user = await step.run("load-user", async () => ({\n      email: event.data.email,\n      welcomedAt: new Date().toISOString(),\n    }));\n    await step.sleep("onboarding-delay", "1h");\n    return { ok: true, user };\n  }\n);\n`
     );
     console.log(`Created ${target}`);
     return;
   }
 
   if (cmd === "doctor") {
-    const bin = findEngineBinary();
+    let bin = "";
+    try {
+      bin = await ensureEngineBinary();
+    } catch {
+      bin = "not found (will auto-download on vein dev)";
+    }
     const binOk = existsSync(bin);
     let serverOk = false;
     try {

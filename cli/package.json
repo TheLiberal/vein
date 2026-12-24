@@ -1,6 +1,6 @@
 {
   "name": "@vein-dev/cli",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "CLI and 14-tool Model Context Protocol (MCP) server for the Vein durable execution engine.",
   "license": "MIT",
   "repository": {
@@ -13,7 +13,7 @@
   },
   "type": "module",
   "bin": {
-    "vein": "./dist/cli.js"
+    "vein": "dist/cli.js"
   },
   "main": "./dist/cli.js",
   "scripts": {
