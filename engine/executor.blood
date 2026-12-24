@@ -39,10 +39,10 @@ pub fn apply_run_response(
     let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
     let trimmed = body_str.trim()
 
-    // 200 OK -> Run completed!
+    // 200 OK -> Run completed! (0 extra SELECTs via complete_run_fast!)
     if resp.status == 200u16 {
         let out_json = if trimmed.is_empty() { "null" } else { trimmed }
-        let _ = try st.complete_run(run.id.clone(), out_json, finish_ms)
+        let _ = try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), out_json, finish_ms)
         return
     }
 
@@ -57,8 +57,9 @@ pub fn apply_run_response(
         match parsed {
             .List { items } => {
                 if items.len() == 0 {
-                    let _ = try st.complete_run(run.id.clone(), "null", finish_ms)
+                    let _ = try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), "null", finish_ms)
                 } else {
+                    let cur_steps = run.steps_json.clone()
                     for i in 0..items.len() {
                         let op_obj = items[i].clone()
                         let op_kind = match op_obj.get_view("op") {
@@ -75,7 +76,7 @@ pub fn apply_run_response(
                                 .Some(v) => { let own = v.to_owned(); "$own" }
                                 .None => "null"
                             }
-                            let _ = try st.save_step_and_requeue(run.id.clone(), step_id, data_val, finish_ms)
+                            cur_steps = try { st.save_step_fast(run.id.clone(), cur_steps.clone(), step_id, data_val, finish_ms)? } catch { _ => cur_steps }
                         } else if op_kind == "Sleep" {
                             let dur_str = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("duration") {

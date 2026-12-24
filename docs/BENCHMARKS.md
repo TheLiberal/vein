@@ -51,3 +51,23 @@ Measured in an Ubuntu 24.04 Noble `aarch64` OrbStack VM (`Linux 7.2.12-orbstack`
 | **60s Sustained Multi-Step Soak (`sync=FULL`)** | `bun bench/linux-soak.ts` | **11,900/11,900 runs (23,800 steps)** at **198.0 runs/sec** (**0 failed**) |
 | **Soak Tail Latency (2-step durable)** | `bun bench/linux-soak.ts` | **p50 = 98 ms · p95 = 208 ms · p99 = 249 ms · max = 265 ms** (zero GC spikes) |
 | **Soak Stability (`VmRSS`, FDs, WAL)** | `/proc/$PID/{status,fd}` + ext4 | **VmRSS flat 37.4→39.1 MB**, **FDs flat at 222**, **WAL auto-checkpointed to 696 KB** |
+
+## 5. Engine Performance Hillclimb (`v0.4.1`, `synchronous=FULL`)
+
+Optimizations landed without sacrificing a single feature or durability guarantee:
+- `function_events` B-tree index (`(env, event_name)`) replacing full `functions` table scans on ingest
+- `claim_due_runs` single-transaction WAL Group Commit (1 `fsync` per batch instead of `N`)
+- `active_waiters` O(0) fast path skipping `event_waiters` JOINs when no waiters exist
+- `complete_run_fast` & `save_step_fast` using preloaded `RunRecord` fields (eliminating ~32,000 redundant `SELECT`s / 10s)
+- Coordinator-only timer/lease ticks + atomic `work_gen` generation broadcast + 1ms adaptive wake + 4×160 reactor burst balancing
+
+| Metric (`sync=FULL` 2-step durable workflows) | Before (`v0.4.1` baseline) | After (Hillclimb Passes #1–#4) | Improvement |
+|---|---:|---:|---:|
+| **Steady Soak E2E p50 Latency (`500 runs/s`)** | 259 ms | **23–26 ms** | **~10–11× lower** |
+| **Steady Soak E2E p95 Latency (`500 runs/s`)** | 456 ms | **39–40 ms** | **~11.5× lower** |
+| **Steady Soak E2E p99 Latency (`500 runs/s`)** | 511 ms | **48–49 ms** | **~10.5× lower** |
+| **Steady Soak E2E Max Latency (`500 runs/s`)** | 597 ms | **48–50 ms** | **~12× lower** |
+| **Peak Sustained Throughput (`sync=FULL`)** | 417.6 runs/s (835 steps/s) | **1,601.4 runs/s (3,202.8 steps/s)** | **3.83× higher** |
+| **5,000-Sleeping Event Ingest** | 1,303 ms | **422 ms** | **3.09× faster** |
+| **600-Event Burst Ingest** | 88 ms | **40–49 ms** | **~2× faster** |
+| **In-Memory Unit Test (`@vein-dev/sdk/test`)** | N/A | **1.79 ms** (4-turn multi-step + parallel) | **Zero-server TDD** |

@@ -74,6 +74,11 @@
       "import": "./dist/connect.js",
       "default": "./dist/connect.js"
     },
+    "./test": {
+      "types": "./dist/test.d.ts",
+      "import": "./dist/test.js",
+      "default": "./dist/test.js"
+    },
     "./components/Inngest": {
       "types": "./dist/client.d.ts",
       "import": "./dist/client.js",

@@ -16,6 +16,11 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
   {
+    name: "vein_metrics",
+    description: "Fetch live Prometheus/OpenMetrics counters & gauges from /metrics (apps, functions, events, steps, runs by status).",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "vein_list_apps",
     description: "List all apps synced with the Vein engine along with their URLs, versions, and SDK metadata.",
     inputSchema: { type: "object", properties: {} },
@@ -159,6 +164,55 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "vein_wait_for_run",
+    description: "Wait for a run to reach a terminal state (COMPLETED, FAILED, CANCELLED) and return its full step trace and output/error in one call.",
+    inputSchema: {
+      type: "object",
+      required: ["runId"],
+      properties: {
+        runId: { type: "string", description: "Run ID to wait for" },
+        timeoutMs: { type: "number", description: "Max wait time in ms (default 15000)" },
+      },
+    },
+  },
+  {
+    name: "vein_trigger_and_wait",
+    description: "Emit an event and wait for all matching triggered runs to finish, returning their full step traces and outputs in a single tool call.",
+    inputSchema: {
+      type: "object",
+      required: ["name"],
+      properties: {
+        name: { type: "string", description: "Event name (e.g. order/created)" },
+        data: { type: "object", description: "JSON event payload data" },
+        id: { type: "string", description: "Optional deduplication event ID" },
+        env: { type: "string", description: "Optional branch environment header (X-Inngest-Env)" },
+        timeoutMs: { type: "number", description: "Max wait time in ms (default 15000)" },
+      },
+    },
+  },
+  {
+    name: "vein_cancel_function",
+    description: "Bulk-cancel all active (QUEUED, RUNNING, SLEEPING, WAITING, DEBOUNCING) runs for a specific functionId.",
+    inputSchema: {
+      type: "object",
+      required: ["functionId"],
+      properties: {
+        functionId: { type: "string", description: "Function ID whose active runs should be cancelled" },
+      },
+    },
+  },
+  {
+    name: "vein_diagnose_run",
+    description: "One-shot failure diagnosis for a run: returns status, error, attempts, triggering event, completed vs failing steps, and replay guidance.",
+    inputSchema: {
+      type: "object",
+      required: ["runId"],
+      properties: {
+        runId: { type: "string", description: "Run ID to diagnose" },
+      },
+    },
+  },
 ];
 
 const RESOURCES = [
@@ -181,6 +235,42 @@ const RESOURCES = [
     description: "All currently failed runs available for inspection or bulk replay.",
   },
 ];
+
+function mcpHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const h: Record<string, string> = { ...extra };
+  const token = (globalThis as any).process?.env?.VEIN_ADMIN_TOKEN;
+  if (token) h["Authorization"] = `Bearer ${token}`;
+  return h;
+}
+
+function mcpEventKey(): string {
+  const env = (globalThis as any).process?.env ?? {};
+  return env.VEIN_EVENT_KEY || env.INNGEST_EVENT_KEY || "mcp";
+}
+
+async function apiJson(url: string, init?: RequestInit): Promise<any> {
+  const headers = mcpHeaders((init?.headers as Record<string, string>) ?? {});
+  const res = await fetch(url, { ...init, headers });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 300)}`);
+  }
+  return text ? JSON.parse(text) : {};
+}
+
+const TERMINAL_STATUSES = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+
+async function waitForRunTerminal(api: string, runId: string, timeoutMs = 15_000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  let last: any = null;
+  while (Date.now() < deadline) {
+    last = await apiJson(`${api}/v1/runs/${encodeURIComponent(runId)}`);
+    const status = last?.status ?? last?.data?.status;
+    if (status && TERMINAL_STATUSES.has(status)) return last;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return { timedOut: true, timeoutMs, lastState: last };
+}
 
 export async function handleMcpRequest(
   req: JsonRpcRequest,
@@ -205,7 +295,7 @@ export async function handleMcpRequest(
         },
         serverInfo: {
           name: "vein-mcp",
-          version: "0.1.0",
+          version: "0.4.1",
         },
       },
     };
@@ -228,11 +318,11 @@ export async function handleMcpRequest(
     try {
       let data: unknown;
       if (uri === "vein://status") {
-        data = await fetch(`${api}/health`).then((r) => r.json());
+        data = await apiJson(`${api}/health`);
       } else if (uri === "vein://functions") {
-        data = await fetch(`${api}/v1/functions`).then((r) => r.json());
+        data = await apiJson(`${api}/v1/functions`);
       } else if (uri === "vein://runs/failed") {
-        const runs = (await fetch(`${api}/v1/runs`).then((r) => r.json())) as { data: any[] };
+        const runs = (await apiJson(`${api}/v1/runs`)) as { data: any[] };
         data = { data: (runs.data ?? []).filter((r) => r.status === "FAILED") };
       } else {
         return {
@@ -264,13 +354,26 @@ export async function handleMcpRequest(
       let result: unknown;
       switch (toolName) {
         case "vein_status":
-          result = await fetch(`${api}/health`).then((r) => r.json());
+          result = await apiJson(`${api}/health`);
           break;
+        case "vein_metrics": {
+          const res = await fetch(`${api}/metrics`, { headers: mcpHeaders() });
+          const raw = await res.text();
+          if (!res.ok) throw new Error(`HTTP ${res.status} from ${api}/metrics: ${raw.slice(0, 200)}`);
+          const parsed: Record<string, number> = {};
+          for (const line of raw.split("\n")) {
+            if (!line || line.startsWith("#")) continue;
+            const parts = line.trim().split(/\s+/);
+            if (parts.length === 2) parsed[parts[0]!] = Number(parts[1]);
+          }
+          result = { metrics: parsed, raw };
+          break;
+        }
         case "vein_list_apps":
-          result = await fetch(`${api}/v1/apps`).then((r) => r.json());
+          result = await apiJson(`${api}/v1/apps`);
           break;
         case "vein_list_functions": {
-          const all = (await fetch(`${api}/v1/functions`).then((r) => r.json())) as { data: any[] };
+          const all = (await apiJson(`${api}/v1/functions`)) as { data: any[] };
           const q = (args.search ?? "").toLowerCase();
           result = {
             data: q
@@ -282,14 +385,14 @@ export async function handleMcpRequest(
           break;
         }
         case "vein_sync_app":
-          result = await fetch(`${api}/api/v1/apps/sync`, {
+          result = await apiJson(`${api}/api/v1/apps/sync`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ url: args.url }),
-          }).then((r) => r.json());
+          });
           break;
         case "vein_send_event":
-          result = await fetch(`${api}/e/mcp`, {
+          result = await apiJson(`${api}/e/${encodeURIComponent(mcpEventKey())}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -298,10 +401,10 @@ export async function handleMcpRequest(
               ...(args.id ? { id: args.id } : {}),
               ...(args.user ? { user: args.user } : {}),
             }),
-          }).then((r) => r.json());
+          });
           break;
         case "vein_list_events": {
-          const evs = (await fetch(`${api}/v1/events`).then((r) => r.json())) as { data: any[] };
+          const evs = (await apiJson(`${api}/v1/events`)) as { data: any[] };
           let list = evs.data ?? [];
           if (args.name) {
             list = list.filter((e) => e.name.includes(args.name));
@@ -310,7 +413,7 @@ export async function handleMcpRequest(
           break;
         }
         case "vein_list_runs": {
-          const runs = (await fetch(`${api}/v1/runs`).then((r) => r.json())) as { data: any[] };
+          const runs = (await apiJson(`${api}/v1/runs`)) as { data: any[] };
           let list = runs.data ?? [];
           if (args.status) list = list.filter((r) => r.status === args.status);
           if (args.functionId) list = list.filter((r) => r.functionId.includes(args.functionId));
@@ -318,37 +421,101 @@ export async function handleMcpRequest(
           break;
         }
         case "vein_inspect_run":
-          result = await fetch(`${api}/v1/runs/${encodeURIComponent(args.runId)}`).then((r) => r.json());
+          result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
           break;
         case "vein_replay_run":
-          result = await fetch(`${api}/v1/runs/${encodeURIComponent(args.runId)}/replay`, {
+          result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}/replay`, {
             method: "POST",
-          }).then((r) => r.json());
+          });
           break;
         case "vein_replay_failed":
-          result = await fetch(`${api}/v1/runs/replay-failed`, {
+          result = await apiJson(`${api}/v1/runs/replay-failed`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ functionId: args.functionId ?? "" }),
-          }).then((r) => r.json());
+          });
           break;
         case "vein_cancel_run":
           if (args.runId) {
-            result = await fetch(`${api}/v1/runs/${encodeURIComponent(args.runId)}/cancel`, {
+            result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}/cancel`, {
               method: "POST",
-            }).then((r) => r.json());
+            });
           } else if (args.functionId) {
-            result = await fetch(`${api}/v1/runs/cancel-fn`, {
+            result = await apiJson(`${api}/v1/runs/cancel-fn`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ functionId: args.functionId }),
-            }).then((r) => r.json());
+            });
           } else {
             throw new Error("Provide either runId or functionId");
           }
           break;
+        case "vein_cancel_function":
+          result = await apiJson(`${api}/v1/runs/cancel-fn`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ functionId: args.functionId }),
+          });
+          break;
+        case "vein_wait_for_run":
+          result = await waitForRunTerminal(api, args.runId, args.timeoutMs ?? 15_000);
+          break;
+        case "vein_trigger_and_wait": {
+          const timeoutMs = args.timeoutMs ?? 15_000;
+          const headers: Record<string, string> = { "Content-Type": "application/json" };
+          if (args.env) headers["X-Inngest-Env"] = args.env;
+          const sent = await apiJson(`${api}/e/${encodeURIComponent(mcpEventKey())}`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              name: args.name,
+              data: args.data ?? {},
+              ...(args.id ? { id: args.id } : {}),
+            }),
+          });
+          const eventId = sent?.ids?.[0];
+          if (!eventId) {
+            result = { sent, runs: [] };
+            break;
+          }
+          const deadline = Date.now() + timeoutMs;
+          let matched: any[] = [];
+          while (Date.now() < deadline) {
+            const allRuns = (await apiJson(`${api}/v1/runs`)) as { data: any[] };
+            matched = (allRuns.data ?? []).filter((r) => r.eventId === eventId);
+            if (matched.length > 0 && matched.every((r) => TERMINAL_STATUSES.has(r.status))) {
+              break;
+            }
+            if (matched.length === 0 && Date.now() > deadline - timeoutMs + 500) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const detailed = await Promise.all(
+            matched.map((r) => apiJson(`${api}/v1/runs/${encodeURIComponent(r.id)}`))
+          );
+          result = { eventId, runs: detailed };
+          break;
+        }
+        case "vein_diagnose_run": {
+          const run = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
+          const steps: any[] = run.steps ?? [];
+          result = {
+            runId: run.id ?? args.runId,
+            functionId: run.functionId,
+            status: run.status,
+            attempt: run.attempt,
+            maxAttempts: run.maxAttempts,
+            error: run.error ?? null,
+            output: run.output ?? null,
+            completedSteps: steps.map((s: any) => ({ id: s.id ?? s.stepId, op: s.op, hasData: s.data !== undefined })),
+            replayable: run.status === "FAILED" || run.status === "CANCELLED",
+            replayHint: `Call vein_replay_run({ runId: "${run.id ?? args.runId}" }) after fixing the handler.`,
+          };
+          break;
+        }
         case "vein_realtime_publish":
-          result = await fetch(`${api}/v1/realtime/publish`, {
+          result = await apiJson(`${api}/v1/realtime/publish`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -356,18 +523,15 @@ export async function handleMcpRequest(
               topic: args.topic,
               data: args.data,
             }),
-          }).then((r) => r.json());
+          });
           break;
         case "vein_search_runs":
-          result = await fetch(
-            `${api}/v1/runs/search/${encodeURIComponent(args.query)}`
-          ).then((r) => r.json());
+          result = await apiJson(`${api}/v1/runs/search/${encodeURIComponent(args.query)}`);
           break;
         case "vein_delete_env":
-          result = await fetch(
-            `${api}/v1/envs/${encodeURIComponent(args.env)}`,
-            { method: "DELETE" }
-          ).then((r) => r.json());
+          result = await apiJson(`${api}/v1/envs/${encodeURIComponent(args.env)}`, {
+            method: "DELETE",
+          });
           break;
         default:
           return {

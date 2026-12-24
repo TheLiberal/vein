@@ -20,6 +20,8 @@ export { InngestMiddleware } from "./middleware.js";
 export { createServeHandler, serve } from "./serve.js";
 export type { ServeHandlerOptions } from "./serve.js";
 export { createStepTools } from "./step.js";
+export { TestEngine } from "./test.js";
+export type { TestEngineOptions, TestEngineResult } from "./test.js";
 export type {
   BaseContext,
   BaseHandlerCtx,
