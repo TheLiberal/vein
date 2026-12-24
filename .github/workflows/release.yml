@@ -1,0 +1,145 @@
+name: Release npm Packages (OIDC Trusted Publishing)
+
+# Supply-chain hardened two-stage release (modeled on anomalyco/opencode):
+# 1. build-packages runs repo code with contents: read ONLY (no environment, no secrets, no id-token, no caches).
+# 2. publish-npm runs in the protected `release` environment, sparse-checks out ONLY `.github/release/`,
+#    verifies SHA-256 digests of downloaded tarballs, attests & verifies Sigstore provenance,
+#    and publishes via npm OIDC Trusted Publishing (--provenance --ignore-scripts, zero NPM_TOKEN).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver (e.g. 0.4.0)"
+        required: true
+        type: string
+      npm_tag:
+        description: "npm dist-tag"
+        required: false
+        type: choice
+        default: latest
+        options: [latest, next, canary]
+      dry_run:
+        description: "Rehearse build + validation + npm publish --dry-run without publishing"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-npm-${{ inputs.dry_run && github.run_id || inputs.npm_tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-packages:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      sdk_sha256: ${{ steps.pack.outputs.sdk_sha256 }}
+      cli_sha256: ${{ steps.pack.outputs.cli_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.11.0"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+
+      - name: Build & pack vein-sdk and vein-jobs
+        id: pack
+        env:
+          VEIN_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/npm-tarballs"
+          mkdir -p "$out"
+
+          # Verify package versions match requested release version
+          sdk_ver=$(jq -r .version sdk/package.json)
+          cli_ver=$(jq -r .version cli/package.json)
+          [ "$sdk_ver" = "$VEIN_VERSION" ] || { echo "sdk/package.json version ($sdk_ver) != $VEIN_VERSION" >&2; exit 1; }
+          [ "$cli_ver" = "$VEIN_VERSION" ] || { echo "cli/package.json version ($cli_ver) != $VEIN_VERSION" >&2; exit 1; }
+
+          (cd sdk && bun install --frozen-lockfile || bun install)
+          (cd sdk && bun run build && npm pack --pack-destination "$out")
+
+          (cd cli && bun install --frozen-lockfile || bun install)
+          (cd cli && bun run build && npm pack --pack-destination "$out")
+
+          sdk_tgz="$out/vein-sdk-${VEIN_VERSION}.tgz"
+          cli_tgz="$out/vein-jobs-${VEIN_VERSION}.tgz"
+          sdk_sha=$(sha256sum "$sdk_tgz" | awk '{print $1}')
+          cli_sha=$(sha256sum "$cli_tgz" | awk '{print $1}')
+          echo "sdk_sha256=$sdk_sha" >> "$GITHUB_OUTPUT"
+          echo "cli_sha256=$cli_sha" >> "$GITHUB_OUTPUT"
+          ls -lh "$out"
+
+      - name: Upload tarballs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs/*.tgz
+          if-no-files-found: error
+
+  publish-npm:
+    needs: [build-packages]
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.dry_run && '' || 'release' }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VEIN_VERSION: ${{ inputs.version }}
+      VEIN_NPM_TAG: ${{ inputs.npm_tag }}
+      VEIN_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      # Sparse-checkout ONLY .github/release/ so untrusted repo code never runs in the privileged job
+      - name: Checkout release scripts only
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up Node.js (npm >= 11.5 for OIDC Trusted Publishing)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.11.0"
+
+      - name: Download tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs
+
+      - name: Verify SHA-256 digests
+        env:
+          EXPECTED_SDK_SHA: ${{ needs.build-packages.outputs.sdk_sha256 }}
+          EXPECTED_CLI_SHA: ${{ needs.build-packages.outputs.cli_sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/npm-tarballs"
+          echo "$EXPECTED_SDK_SHA  vein-sdk-${VEIN_VERSION}.tgz" | sha256sum -c -
+          echo "$EXPECTED_CLI_SHA  vein-jobs-${VEIN_VERSION}.tgz" | sha256sum -c -
+
+      - name: Attest build provenance
+        if: ${{ !inputs.dry_run }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/npm-tarballs/*.tgz
+
+      - name: Publish to npm via OIDC Trusted Publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/release/publish-npm.sh "$RUNNER_TEMP/npm-tarballs"

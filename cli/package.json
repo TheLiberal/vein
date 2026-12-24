@@ -1,8 +1,16 @@
 {
-  "name": "vein-cli",
-  "version": "0.1.0",
-  "description": "CLI and full-featured Model Context Protocol (MCP) server for the Vein durable execution engine.",
+  "name": "vein-jobs",
+  "version": "0.4.0",
+  "description": "CLI and 14-tool Model Context Protocol (MCP) server for the Vein durable execution engine.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TheLiberal/vein.git",
+    "directory": "cli"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "bin": {
     "vein": "./dist/cli.js"
@@ -12,8 +20,11 @@
     "build": "tsc -p tsconfig.json",
     "test": "bun test"
   },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2"
+  },
   "files": [
-    "dist",
-    "src"
+    "dist"
   ]
 }

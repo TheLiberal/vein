@@ -1,8 +1,29 @@
 {
   "name": "vein-sdk",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "description": "Ultra-fast, drop-in Inngest-compatible TypeScript SDK for the Vein durable execution engine (written in Blood).",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TheLiberal/vein.git",
+    "directory": "sdk"
+  },
+  "homepage": "https://github.com/TheLiberal/vein#readme",
+  "bugs": {
+    "url": "https://github.com/TheLiberal/vein/issues"
+  },
+  "keywords": [
+    "vein",
+    "inngest",
+    "durable-execution",
+    "background-jobs",
+    "workflows",
+    "queues",
+    "typescript"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -73,8 +94,11 @@
     "build": "tsc -p tsconfig.json",
     "test": "bun test"
   },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  },
   "files": [
     "dist",
-    "src"
+    "README.md"
   ]
 }

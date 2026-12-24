@@ -24,7 +24,7 @@
   - Bulk function cancellation (`vein cancel --fn <id>`)
   - Zero-RAM durable sleeps & `waitForEvent` with CEL expression evaluation
   - Built-in dark-mode Inspector UI at `http://localhost:8288/`
-- **AI-Native MCP Server (`vein mcp`):** 12 MCP tools + 3 live resources so Claude Code, Cursor, Codex, and Antigravity can inspect step traces, emit test events, sync apps, and replay failed runs directly.
+- **AI-Native MCP Server (`vein mcp`):** 14 MCP tools + 3 live resources so Claude Code, Cursor, Codex, and Antigravity can inspect step traces, emit test events, sync apps, and replay failed runs directly.
 
 ## Quick Start
 
@@ -45,10 +45,10 @@ open http://127.0.0.1:8288/
 |---|---|
 | `engine/` | Pure-Blood durable execution engine (`bsqlite` WAL, `http`, `schedule` cron, CEL evaluator, built-in Inspector UI) |
 | `sdk/` | Zero-dependency, ultra-fast drop-in TypeScript SDK (`vein-sdk`) |
-| `cli/` | Full-featured `vein` CLI + 12-tool Model Context Protocol (`vein mcp`) server |
+| `cli/` | Full-featured `vein` CLI + 14-tool Model Context Protocol (`vein mcp`) server |
 | `examples/` | 3 open-source showcase apps (`ai-research-pipeline`, `human-in-the-loop-approvals`, `webhook-fanout-engine`) |
-| `site/` | Vein website, interactive durable execution visualizer, Vein Cloud pricing, and docs |
-| `docs/` | [Hosting Guide](./docs/HOSTING.md), [60s Migration Guide](./docs/MIGRATION.md) |
+| `site/` | Crimson Glass marketing site and docs |
+| `docs/` | [Benchmarks](./docs/BENCHMARKS.md), [Hosting Guide](./docs/HOSTING.md), [60s Migration Guide](./docs/MIGRATION.md), [Cloud Architecture](./docs/CLOUD_ARCHITECTURE.md) |
 | `deploy/` | `Dockerfile`, `docker-compose.yml`, `fly.toml`, `systemd/vein.service` |
 
 ## License

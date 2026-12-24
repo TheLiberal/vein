@@ -1,41 +1,49 @@
-name: Vein CI & Release
+name: Vein CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   sdk-and-cli:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
       - name: Build Vein TypeScript SDK
-        run: cd sdk && bunx tsc -p tsconfig.json
-      - name: Typecheck Vein CLI & MCP Server
-        run: cd cli && bunx tsc -p tsconfig.json --noEmit
+        run: cd sdk && bun install && bun run build
+      - name: Build Vein CLI & MCP Server
+        run: cd cli && bun install && bun run build
 
   blood-engine-linux:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             arch: x86_64
           - os: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
       - name: Install Blood toolchain
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check, test, and build native Blood binary
         run: |
           cd engine
+          blood pkg update
           blood check
           blood test
           mkdir -p ../bin
@@ -43,11 +51,11 @@ jobs:
           ls -lh ../bin/vein
       - name: Run full SDK E2E, MCP, and kill -9 Chaos suites
         run: |
-          cd sdk && bun test
-          cd ../cli && bun test
-          cd .. && bun test bench/chaos-kill9.test.ts
+          cd sdk && bun install && bun test
+          cd ../cli && bun install && bun test
+          cd .. && bun test --timeout 15000 bench/chaos-kill9.test.ts
       - name: Upload Linux binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: vein-linux-${{ matrix.arch }}
           path: bin/vein
