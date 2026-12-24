@@ -37,3 +37,17 @@ Reproducible via `bun bench/concurrency-bench.ts` (4× dedicated kqueue/epoll `h
 | **Register 619 Acquisity Functions (SQLite WAL)** | **36.4 ms** (58 µs / function) |
 | **Full E2E Suite (9 durable workflows)** | **2.46s** (9/9 pass) |
 | **MCP Server Tool Round-Trip (`vein mcp`)** | **1.10 ms** |
+
+## 4. Linux ARM64 (`epoll` + ext4 `synchronous=FULL`) Production Verification
+
+Measured in an Ubuntu 24.04 Noble `aarch64` OrbStack VM (`Linux 7.2.12-orbstack`, Blood `0.0.22 --release`, native **7.7 MB** ELF binary on ext4):
+
+| Benchmark | Command | Measured Result |
+|---|---|---|
+| **SDK E2E + v0.3 Parity Suite** | `cd sdk && bun test` | **16/16 pass** in **3.39s** |
+| **600-Concurrent Slow Burst** | `bun bench/concurrency-bench.ts` | **600/600** in **1,907 ms** (`54 ms` ingest, **24.3 MB RSS**, baseline **11.4 MB**) |
+| **5,000 Sleeping Functions** | `bun bench/concurrency-bench.ts` | **772 ms** ingest, **41.7 MB total RSS** |
+| **`kill -9` Crash-Recovery Chaos (`sync=FULL`)** | `15× bun test bench/chaos-kill9.test.ts` | **15/15 pass (600/600 workflows recovered, 0 lost, 0 duplicate step-1, ~350 ms/run)** |
+| **60s Sustained Multi-Step Soak (`sync=FULL`)** | `bun bench/linux-soak.ts` | **11,900/11,900 runs (23,800 steps)** at **198.0 runs/sec** (**0 failed**) |
+| **Soak Tail Latency (2-step durable)** | `bun bench/linux-soak.ts` | **p50 = 98 ms · p95 = 208 ms · p99 = 249 ms · max = 265 ms** (zero GC spikes) |
+| **Soak Stability (`VmRSS`, FDs, WAL)** | `/proc/$PID/{status,fd}` + ext4 | **VmRSS flat 37.4→39.1 MB**, **FDs flat at 222**, **WAL auto-checkpointed to 696 KB** |

@@ -474,11 +474,24 @@ pub fn main() -> u8 {
 
             provide { VeinApp(store_shared, args.signing_key.clone()) } {
                 let opts = http.ServeOptions { addr: http.ANY_ADDR }
-                try {
-                    http.serve_with(args.port, opts, { _ => http.TickAction.Continue })?
-                } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein: server stopped (io)")
-                    _ => std.sys.Stdio.eprintln("vein: route conflict")
+                let bind_attempts: u64 = 0u64
+                while bind_attempts < 20u64 {
+                    let retry = false
+                    try {
+                        http.serve_with(args.port, opts, { _ => http.TickAction.Continue })?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            bind_attempts += 1u64
+                            if bind_attempts < 20u64 {
+                                retry = true
+                            } else {
+                                std.sys.Stdio.eprintln("vein: server stopped (io)")
+                            }
+                        }
+                        _ => std.sys.Stdio.eprintln("vein: route conflict")
+                    }
+                    if !retry { break }
+                    let _ = try std.tasks.sleep(std.time.millis(50i64))
                 }
             }
 
