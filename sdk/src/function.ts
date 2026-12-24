@@ -79,6 +79,7 @@ export class InngestFunction<
       ...(this.opts.debounce ? { debounce: this.opts.debounce } : {}),
       ...(this.opts.rateLimit ? { rateLimit: this.opts.rateLimit } : {}),
       ...(this.opts.batchEvents ? { batchEvents: this.opts.batchEvents } : {}),
+      ...(this.opts.singleton ? { singleton: this.opts.singleton } : {}),
       ...(this.opts.cancelOn ? { cancel: this.opts.cancelOn } : {}),
       ...(this.opts.idempotency ? { idempotency: this.opts.idempotency } : {}),
       ...(this.opts.priority ? { priority: this.opts.priority } : {}),

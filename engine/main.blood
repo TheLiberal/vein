@@ -19,6 +19,10 @@ priv const R_CANCEL_RUN: u32 = 11
 priv const R_REPLAY_RUN: u32 = 12
 priv const R_REPLAY_FAILED: u32 = 20
 priv const R_BULK_CANCEL: u32 = 21
+priv const R_DELETE_ENV: u32 = 22
+priv const R_SEARCH_RUNS: u32 = 23
+priv const R_CONNECT_POLL: u32 = 24
+priv const R_CONNECT_ACK: u32 = 25
 priv const R_RT_PUBLISH: u32 = 13
 priv const R_RT_LIST: u32 = 14
 priv const R_CORS_1: u32 = 15
@@ -74,6 +78,10 @@ priv layer VeinApp(
         b.add(.Post, "/v1/runs/{id}/replay", R_REPLAY_RUN)?
         b.add(.Post, "/v1/runs/replay-failed", R_REPLAY_FAILED)?
         b.add(.Post, "/v1/runs/cancel-fn", R_BULK_CANCEL)?
+        b.add(.Delete, "/v1/envs/{env}", R_DELETE_ENV)?
+        b.add(.Get, "/v1/runs/search/{query}", R_SEARCH_RUNS)?
+        b.add(.Post, "/v1/connect/poll", R_CONNECT_POLL)?
+        b.add(.Post, "/v1/connect/ack", R_CONNECT_ACK)?
         b.add(.Post, "/v1/realtime/publish", R_RT_PUBLISH)?
         b.add(.Get, "/v1/realtime/messages/{channel}", R_RT_LIST)?
         b.add(.Options, "/e/{eventKey}", R_CORS_1)?
@@ -101,6 +109,7 @@ priv layer VeinApp(
             }
             R_EVENT_INGEST => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
+                let env_hdr = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
                     _ => return json_response(400u16, "{\"error\":\"Invalid JSON event payload\",\"status\":400}")
                 }
@@ -109,12 +118,12 @@ priv layer VeinApp(
                     match parsed {
                         .List { items } => {
                             for i in 0..items.len() {
-                                let id = try { st.ingest_single_event(items[i].clone(), ts_now)? } catch { _ => "" }
+                                let id = try { st.ingest_single_event_in_env(items[i].clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
                                 if !id.is_empty() { out.push(id) }
                             }
                         }
                         .Object { .. } => {
-                            let id = try { st.ingest_single_event(parsed.clone(), ts_now)? } catch { _ => "" }
+                            let id = try { st.ingest_single_event_in_env(parsed.clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
                             if !id.is_empty() { out.push(id) }
                         }
                         _ => {}
@@ -196,10 +205,88 @@ priv layer VeinApp(
             }
             R_REPLAY_RUN => {
                 let id = req.param(0) ?? ""
+                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
+                let ev_override = if raw.trim().is_empty() {
+                    ""
+                } else {
+                    match (try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }).get_view("event") {
+                        .Some(ev) => { let own = ev.to_owned(); "$own" }
+                        .None => ""
+                    }
+                }
                 std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.replay_run(id.clone(), ts_now)
+                    let _ = try st.replay_run_with_event(id.clone(), ev_override.clone(), ts_now)
                 })
                 json_response(200u16, "{\"status\":\"replayed\"}")
+            }
+            R_DELETE_ENV => {
+                let env_name = req.param(0) ?? ""
+                let removed = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.delete_env(env_name.clone())? } catch { _ => 0 }
+                })
+                json_response(200u16, "{\"status\":\"deleted\",\"env\":${json_quote(env_name)},\"functionsRemoved\":$removed}")
+            }
+            R_SEARCH_RUNS => {
+                let q = req.param(0) ?? ""
+                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.search_runs_json(q.clone(), 50)? } catch { _ => "{\"data\":[]}" }
+                })
+                json_response(200u16, body)
+            }
+            R_CONNECT_POLL => {
+                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
+                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                let app_id = match parsed.get_view("appId") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let limit = match parsed.get_view("limit") { .Some(v) => v.as_i64() ?? 16, .None => 16 }
+                let runs = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.claim_connect_runs(app_id.clone(), ts_now, limit)? } catch { _ => [] }
+                })
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"runs\":[")
+                for i in 0..runs.len() {
+                    if i > 0 { out.push_str(",") }
+                    let r = runs[i].clone()
+                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"payload\":${build_execution_payload(r)}}")
+                }
+                out.push_str("]}")
+                let body = try { out.to_str()? } catch { _ => "{\"runs\":[]}" }
+                json_response(200u16, body)
+            }
+            R_CONNECT_ACK => {
+                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
+                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                let run_id = match parsed.get_view("runId") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let fn_id = match parsed.get_view("fnId") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let status = (match parsed.get_view("status") { .Some(v) => v.as_i64() ?? 200, .None => 200 }).to_u16()
+                let resp_body = match parsed.get_view("body") { .Some(v) => v.as_str() ?? "null", .None => "null" }
+                let no_retry = match parsed.get_view("noRetry") { .Some(v) => v.as_bool() ?? false, .None => false }
+                let attempt = match parsed.get_view("attempt") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                let max_attempts = match parsed.get_view("maxAttempts") { .Some(v) => v.as_i64() ?? 4, .None => 4 }
+                let headers = http.ClientHeaders.new()
+                if no_retry {
+                    let _ = try headers.append("x-inngest-no-retry", "true")
+                }
+                let synthetic_resp = http.ClientResponse {
+                    status,
+                    headers,
+                    body: std.bytes.of_str(resp_body),
+                }
+                let run_rec = RunRecord {
+                    id: run_id,
+                    fn_id,
+                    app_url: "connect://",
+                    event_id: "",
+                    event_json: "{}",
+                    events_json: "[]",
+                    attempt,
+                    max_attempts,
+                    steps_json: "{}",
+                    is_failure_run: false,
+                }
+                std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    apply_run_response(mut st, run_rec, synthetic_resp, ts_now)
+                })
+                json_response(200u16, "{\"ok\":true}")
             }
             R_REPLAY_FAILED => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }

@@ -7,7 +7,6 @@ import {
 import type {
   EventPayload,
   InvokeOpts,
-  Jsonify,
   StepIdOrOptions,
   StepReturn,
   StepTools,
@@ -34,18 +33,53 @@ export interface StepRunnerContext {
   appId: string;
 }
 
+export interface StepTurnController {
+  step: StepTools;
+  /**
+   * Resolves with a `StepInterrupt` once all unmemoized step operations
+   * initiated in the current synchronous/microtask turn have settled.
+   */
+  turnInterrupt: Promise<StepInterrupt>;
+  /** Cancel the turn watcher when the handler finishes normally without new steps. */
+  dispose(): void;
+}
+
 /**
- * Create a durable `step` toolset bound to a single execution turn.
+ * Create a durable `step` toolset + parallel turn controller.
  *
- * Replay semantics:
- * - Every `step.*` call gets a deterministic ID (`rawId`, or `rawId:N` if invoked repeatedly).
- * - If `memoizedSteps` already has that ID, the cached value is returned immediately (0ms replay).
- * - Otherwise, the step executes (for `step.run` / `step.sendEvent`) or emits a suspension opcode
- *   (`Sleep`, `WaitForEvent`, `InvokeFunction`) and throws `StepInterrupt` so the Blood engine
- *   commits the opcode atomically to SQLite WAL before re-invoking the next turn.
+ * Supports BOTH sequential steps AND parallel `Promise.all([step.run(...), step.run(...)])`:
+ * - Memoized steps resolve immediately from `memoizedSteps` (0ms replay).
+ * - Unmemoized steps started in the same microtask batch execute concurrently; once
+ *   all of them settle, `turnInterrupt` resolves with the combined `StepOpcode[]` array
+ *   so the Blood engine commits every parallel step in a single `206` round-trip.
  */
-export function createStepTools(ctx: StepRunnerContext): StepTools {
+export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   const seenCounts = new Map<string, number>();
+  const pendingOpcodes: StepOpcode[] = [];
+  const pendingTasks: Promise<void>[] = [];
+  let noRetry = false;
+  let flushScheduled = false;
+  let disposed = false;
+  let resolveTurn!: (interrupt: StepInterrupt) => void;
+
+  const turnInterrupt = new Promise<StepInterrupt>((resolve) => {
+    resolveTurn = resolve;
+  });
+
+  function scheduleFlush() {
+    if (flushScheduled || disposed) return;
+    flushScheduled = true;
+    // Allow all synchronous calls in `Promise.all([...])` to register before flushing
+    queueMicrotask(async () => {
+      if (disposed) return;
+      if (pendingTasks.length > 0) {
+        await Promise.allSettled(pendingTasks);
+      }
+      if (!disposed && pendingOpcodes.length > 0) {
+        resolveTurn(new StepInterrupt(pendingOpcodes, noRetry));
+      }
+    });
+  }
 
   function nextId(rawId: string): string {
     const count = seenCounts.get(rawId) ?? 0;
@@ -69,6 +103,8 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
     return val;
   }
 
+  const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
+
   const stepTools: StepTools = {
     async run<T>(
       idOrOptions: StepIdOrOptions,
@@ -82,33 +118,29 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
         return unwrapMemoized(id);
       }
 
-      try {
-        const result = await fn(...input);
-        const serialized = result === undefined ? null : JSON.parse(JSON.stringify(result));
-        const op: StepOpcode = {
-          op: "StepRun",
-          id,
-          name,
-          data: serialized,
-        };
-        throw new StepInterrupt([op]);
-      } catch (err) {
-        if (err instanceof StepInterrupt) throw err;
-        const isNonRetriable =
-          err instanceof NonRetriableError ||
-          (err instanceof Error && (err as any).noRetry === true);
-        const errObj =
-          err instanceof Error
-            ? { name: err.name, message: err.message, stack: err.stack }
-            : { name: "Error", message: String(err) };
-        const op: StepOpcode = {
-          op: "StepError",
-          id,
-          name,
-          error: errObj,
-        };
-        throw new StepInterrupt([op], isNonRetriable);
-      }
+      const task = (async () => {
+        try {
+          const result = await fn(...input);
+          const serialized = result === undefined ? null : JSON.parse(JSON.stringify(result));
+          pendingOpcodes.push({ op: "StepRun", id, name, data: serialized });
+        } catch (err) {
+          if (
+            err instanceof NonRetriableError ||
+            (err instanceof Error && (err as any).noRetry === true)
+          ) {
+            noRetry = true;
+          }
+          const errObj =
+            err instanceof Error
+              ? { name: err.name, message: err.message, stack: err.stack }
+              : { name: "Error", message: String(err) };
+          pendingOpcodes.push({ op: "StepError", id, name, error: errObj });
+        }
+      })();
+
+      pendingTasks.push(task);
+      scheduleFlush();
+      return neverResolve<StepReturn<Awaited<T>>>();
     },
 
     async sleep(idOrOptions: StepIdOrOptions, duration: TimeStr | number): Promise<void> {
@@ -116,14 +148,14 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
       const id = nextId(rawId);
       if (hasMemoized(id)) return;
 
-      throw new StepInterrupt([
-        {
-          op: "Sleep",
-          id,
-          name,
-          opts: { duration: durationToString(duration) },
-        },
-      ]);
+      pendingOpcodes.push({
+        op: "Sleep",
+        id,
+        name,
+        opts: { duration: durationToString(duration) },
+      });
+      scheduleFlush();
+      return neverResolve<void>();
     },
 
     async sleepUntil(idOrOptions: StepIdOrOptions, time: Date | string | number): Promise<void> {
@@ -138,14 +170,14 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
             ? new Date(time).toISOString()
             : String(time);
 
-      throw new StepInterrupt([
-        {
-          op: "Sleep",
-          id,
-          name,
-          opts: { duration: iso },
-        },
-      ]);
+      pendingOpcodes.push({
+        op: "Sleep",
+        id,
+        name,
+        opts: { duration: iso },
+      });
+      scheduleFlush();
+      return neverResolve<void>();
     },
 
     async waitForEvent<TEvent extends EventPayload = EventPayload>(
@@ -162,18 +194,18 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
         opts.if ??
         (opts.match ? `event.${opts.match} == async.${opts.match}` : undefined);
 
-      throw new StepInterrupt([
-        {
-          op: "WaitForEvent",
-          id,
-          name,
-          opts: {
-            event: opts.event,
-            timeout: durationToString(opts.timeout),
-            ...(ifExpr ? { if: ifExpr } : {}),
-          },
+      pendingOpcodes.push({
+        op: "WaitForEvent",
+        id,
+        name,
+        opts: {
+          event: opts.event,
+          timeout: durationToString(opts.timeout),
+          ...(ifExpr ? { if: ifExpr } : {}),
         },
-      ]);
+      });
+      scheduleFlush();
+      return neverResolve<TEvent | null>();
     },
 
     async sendEvent(
@@ -186,16 +218,14 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
         return unwrapMemoized(id);
       }
 
-      const payloads = Array.isArray(payload) ? payload : [payload];
-      const res = await ctx.sendEvents(payloads);
-      throw new StepInterrupt([
-        {
-          op: "StepRun",
-          id,
-          name,
-          data: res,
-        },
-      ]);
+      const task = (async () => {
+        const payloads = Array.isArray(payload) ? payload : [payload];
+        const res = await ctx.sendEvents(payloads);
+        pendingOpcodes.push({ op: "StepRun", id, name, data: res });
+      })();
+      pendingTasks.push(task);
+      scheduleFlush();
+      return neverResolve<{ ids: string[] }>();
     },
 
     async invoke<TFn = any>(
@@ -216,22 +246,22 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
             ? targetFn.id(ctx.appId)
             : targetFn?.opts?.id ?? String(targetFn);
 
-      throw new StepInterrupt([
-        {
-          op: "InvokeFunction",
-          id,
-          name,
-          opts: {
-            function_id: fnId,
-            payload: {
-              data: opts.data ?? {},
-              ...(opts.user ? { user: opts.user } : {}),
-              ...(opts.v ? { v: opts.v } : {}),
-            },
-            ...(opts.timeout ? { timeout: durationToString(opts.timeout) } : {}),
+      pendingOpcodes.push({
+        op: "InvokeFunction",
+        id,
+        name,
+        opts: {
+          function_id: fnId,
+          payload: {
+            data: opts.data ?? {},
+            ...(opts.user ? { user: opts.user } : {}),
+            ...(opts.v ? { v: opts.v } : {}),
           },
+          ...(opts.timeout ? { timeout: durationToString(opts.timeout) } : {}),
         },
-      ]);
+      });
+      scheduleFlush();
+      return neverResolve<any>();
     },
 
     async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
@@ -252,5 +282,15 @@ export function createStepTools(ctx: StepRunnerContext): StepTools {
     },
   };
 
-  return stepTools;
+  return {
+    step: stepTools,
+    turnInterrupt,
+    dispose() {
+      disposed = true;
+    },
+  };
+}
+
+export function createStepTools(ctx: StepRunnerContext): StepTools {
+  return createStepTurn(ctx).step;
 }

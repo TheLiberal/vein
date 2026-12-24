@@ -1,3 +1,7 @@
+export { connect } from "./connect.js";
+export type { ConnectAppConfig, ConnectOptions, WorkerConnection } from "./connect.js";
+export { encryptionMiddleware } from "./encryption.js";
+export type { EncryptionMiddlewareOptions } from "./encryption.js";
 export { EventSchemas, fetch, Inngest } from "./client.js";
 export {
   internalEvents,

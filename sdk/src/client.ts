@@ -176,7 +176,8 @@ export class Inngest<
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Inngest-SDK": "vein:v0.1.0",
+        "X-Inngest-SDK": "vein:v0.3.0",
+        ...(this.env ? { "X-Inngest-Env": this.env } : {}),
       },
       body: JSON.stringify(payloads),
     });

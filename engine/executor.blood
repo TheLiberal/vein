@@ -30,7 +30,7 @@ priv fn parse_retry_after_ms(raw: str) -> i64 {
 }
 
 /// Apply a single HTTP response for a run to `st` (called while holding `store_lock`).
-priv fn apply_run_response(
+pub fn apply_run_response(
     mut st: Store,
     run: RunRecord,
     resp: http.ClientResponse,

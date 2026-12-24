@@ -32,7 +32,7 @@ describe("Vein MCP Server", () => {
     expect(init?.result.serverInfo.name).toBe("vein-mcp");
 
     const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, URL);
-    expect(tools?.result.tools.length).toBe(12);
+    expect(tools?.result.tools.length).toBe(14);
 
     const status = await handleMcpRequest(
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "vein_status", arguments: {} } },

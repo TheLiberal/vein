@@ -1,0 +1,18 @@
+# Production TLS 1.3 Sidecar for Vein (Blood Engine)
+# Terminates audited TLS 1.3 via Let's Encrypt / ZeroSSL in front of the local Blood binary
+# so Vein never exposes unaudited pre-alpha TLS to the public internet.
+
+vein.yourdomain.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8288 {
+        flush_interval -1
+        transport http {
+            keepalive 90s
+            keepalive_idle_conns 256
+        }
+    }
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+    }
+}

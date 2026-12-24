@@ -43,6 +43,16 @@
       "import": "./dist/types.js",
       "default": "./dist/types.js"
     },
+    "./encryption": {
+      "types": "./dist/encryption.d.ts",
+      "import": "./dist/encryption.js",
+      "default": "./dist/encryption.js"
+    },
+    "./connect": {
+      "types": "./dist/connect.d.ts",
+      "import": "./dist/connect.js",
+      "default": "./dist/connect.js"
+    },
     "./components/Inngest": {
       "types": "./dist/client.d.ts",
       "import": "./dist/client.js",

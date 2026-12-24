@@ -137,6 +137,28 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "vein_search_runs",
+    description: "Full-text search across runs by function ID, event payload, output, or error text.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string", description: "Search substring" },
+      },
+    },
+  },
+  {
+    name: "vein_delete_env",
+    description: "Tear down a PR preview / branch environment and cancel its active runs.",
+    inputSchema: {
+      type: "object",
+      required: ["env"],
+      properties: {
+        env: { type: "string", description: "Branch environment name (e.g. preview-pr-42)" },
+      },
+    },
+  },
 ];
 
 const RESOURCES = [
@@ -335,6 +357,17 @@ export async function handleMcpRequest(
               data: args.data,
             }),
           }).then((r) => r.json());
+          break;
+        case "vein_search_runs":
+          result = await fetch(
+            `${api}/v1/runs/search/${encodeURIComponent(args.query)}`
+          ).then((r) => r.json());
+          break;
+        case "vein_delete_env":
+          result = await fetch(
+            `${api}/v1/envs/${encodeURIComponent(args.env)}`,
+            { method: "DELETE" }
+          ).then((r) => r.json());
           break;
         default:
           return {

@@ -6,7 +6,7 @@ import {
   StepInterrupt,
 } from "./errors.js";
 import type { InngestFunction } from "./function.js";
-import { createStepTools } from "./step.js";
+import { createStepTurn } from "./step.js";
 import type { EventPayload, MiddlewareRunHooks } from "./types.js";
 
 export interface ServeHandlerOptions {
@@ -37,6 +37,35 @@ function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
     if (unit === "d") return String(n * 86400);
   }
   return "60";
+}
+
+async function verifySignature(
+  signingKey: string,
+  bodyText: string,
+  sigHeader: string | null
+): Promise<boolean> {
+  if (!sigHeader) return false;
+  const parts = Object.fromEntries(sigHeader.split("&").map((kv) => kv.split("=")));
+  const ts = parts.t;
+  const sig = parts.s;
+  if (!ts || !sig) return false;
+  const cleanKey = signingKey.replace(/^signkey-(prod|test)-/, "");
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(cleanKey),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const macBuf = await crypto.subtle.sign(
+    "HMAC",
+    cryptoKey,
+    new TextEncoder().encode(`${bodyText}${ts}`)
+  );
+  const expected = Array.from(new Uint8Array(macBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return expected === sig.toLowerCase();
 }
 
 export function createServeHandler(opts: ServeHandlerOptions) {
@@ -137,6 +166,23 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       );
     }
 
+    const rawText = await req.text();
+    const signingKey =
+      opts.signingKey ?? (globalThis as any).process?.env?.INNGEST_SIGNING_KEY;
+    if (signingKey && !client.isDev) {
+      const valid = await verifySignature(
+        signingKey,
+        rawText,
+        req.headers.get("x-inngest-signature")
+      );
+      if (!valid) {
+        return Response.json(
+          { error: "Invalid X-Inngest-Signature" },
+          { status: 401, headers: { "X-Inngest-No-Retry": "true" } }
+        );
+      }
+    }
+
     let body: {
       event: EventPayload;
       events?: EventPayload[];
@@ -149,7 +195,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       };
     };
     try {
-      body = (await req.json()) as typeof body;
+      body = JSON.parse(rawText) as typeof body;
     } catch {
       return Response.json(
         { error: "Invalid JSON body" },
@@ -169,11 +215,12 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         ? Number(req.headers.get("x-inngest-max-attempts"))
         : (fn.opts.retries ?? 3) + 1);
 
-    const step = createStepTools({
+    const stepTurn = createStepTurn({
       memoizedSteps,
       sendEvents: (payloads) => client.send(payloads),
       appId: client.id,
     });
+    const step = stepTurn.step;
 
     const isOwnFailure =
       event?.name === internalEvents.FunctionFailed &&
@@ -242,13 +289,25 @@ export function createServeHandler(opts: ServeHandlerOptions) {
 
     try {
       const targetHandler = isOwnFailure ? fn.opts.onFailure! : fn.fn;
-      resultData = await targetHandler(runCtx);
+      const outcome = await Promise.race([
+        Promise.resolve()
+          .then(() => targetHandler(runCtx))
+          .then((data) => ({ kind: "done" as const, data })),
+        stepTurn.turnInterrupt.then((intr) => ({ kind: "interrupt" as const, intr })),
+      ]);
+      if (outcome.kind === "interrupt") {
+        interrupt = outcome.intr;
+      } else {
+        resultData = outcome.data;
+      }
     } catch (err) {
       if (err instanceof StepInterrupt) {
         interrupt = err;
       } else {
         resultError = err;
       }
+    } finally {
+      stepTurn.dispose();
     }
 
     for (const hooks of runHooksList) {
