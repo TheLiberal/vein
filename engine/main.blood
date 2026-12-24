@@ -35,6 +35,8 @@ priv struct Cli {
     signing_key: str,
     @cli.Command(last_wins: true, default: "25", value_name: "MS", help: "Scheduler poll interval in milliseconds")
     poll_ms: u64,
+    @cli.Command(last_wins: true, default: "1024", value_name: "N", help: "Max concurrent in-flight HTTP runs per reactor batch (default 1024)")
+    max_concurrency: u64,
     @cli.Command(last_wins: true, value_name: "URL", help: "Optional app URL to sync on boot (e.g. http://localhost:3000/api/inngest)")
     app_url: Option<str>,
 }
@@ -259,22 +261,22 @@ priv fn worker_loop(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     signing_key: str,
     poll_ms: u64,
+    batch_limit: u64,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let sleep_dur = std.time.Duration { ns: (poll_ms * 1_000_000).to_i64() }
+    let claim_cap = std.num.max(batch_limit, 1u64).to_i64()
     while !std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
         let ts = now_ms()
         let due: Vec<RunRecord> = std.sync.Shared.with_mutex(store_lock, { mut st =>
             let _ = try st.tick_timers(ts)
             let _ = try st.reclaim_stale_runs(ts, 900_000)
-            try { st.claim_due_runs(ts, 16)? } catch { _ => [] }
+            try { st.claim_due_runs(ts, claim_cap)? } catch { _ => [] }
         })
         if due.len() == 0 {
             std.sys.Clock.sleep(sleep_dur)
         } else {
-            for run in move due {
-                execute_run(store_lock, run, signing_key.clone())
-            }
+            execute_batch(store_lock, move due, signing_key.clone(), batch_limit)
         }
     }
 }
@@ -307,18 +309,56 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
         }
 
-        std.sys.Stdio.eprintln("vein 0.1.0 (blood) listening on http://0.0.0.0:${args.port} · db=${args.db}")
+        let per_dispatcher = std.num.max(args.max_concurrency / 4u64, 16u64)
+        std.sys.Stdio.eprintln("vein 0.2.0 (blood · async reactor) listening on http://0.0.0.0:${args.port} · db=${args.db} · max_concurrency=${args.max_concurrency}")
 
         let key_worker = args.signing_key.clone()
         let poll_worker = args.poll_ms
+        let reactor_cfg = http.ClientReactorConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            max_conns_per_host: 0u64,
+            max_idle_per_host: 256u64,
+            max_idle_total: 1024u64,
+        }
 
         scope {
-            let worker = fork {
-                let sw = store_shared.share()
-                let stw = stop_shared.share()
-                worker_loop(sw, key_worker.clone(), poll_worker, stw)
-                std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                std.sync.Shared.release_atomic<bool>(move stw)
+            // 4 concurrent kqueue/epoll reactor dispatchers (each owns its own non-blocking reactor)
+            let w1 = fork {
+                provide { http.Client.Reactor(reactor_cfg) } {
+                    let sw = store_shared.share()
+                    let stw = stop_shared.share()
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                    std.sync.Shared.release_atomic<bool>(move stw)
+                }
+            }
+            let w2 = fork {
+                provide { http.Client.Reactor(reactor_cfg) } {
+                    let sw = store_shared.share()
+                    let stw = stop_shared.share()
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                    std.sync.Shared.release_atomic<bool>(move stw)
+                }
+            }
+            let w3 = fork {
+                provide { http.Client.Reactor(reactor_cfg) } {
+                    let sw = store_shared.share()
+                    let stw = stop_shared.share()
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                    std.sync.Shared.release_atomic<bool>(move stw)
+                }
+            }
+            let w4 = fork {
+                provide { http.Client.Reactor(reactor_cfg) } {
+                    let sw = store_shared.share()
+                    let stw = stop_shared.share()
+                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stw)
+                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                    std.sync.Shared.release_atomic<bool>(move stw)
+                }
             }
 
             provide { VeinApp(store_shared, args.signing_key.clone()) } {
@@ -332,7 +372,10 @@ pub fn main() -> u8 {
             }
 
             std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Relaxed) })
-            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            std.tasks.Task.join_ok(move w4)
         }
 
         std.sync.Shared.release_mutex_with<Store>(move store_shared, { move st => Store.close(move st) })

@@ -2,8 +2,13 @@ namespace vein
 
 // Durable execution worker: invokes registered app endpoints using the Inngest HTTP execution
 // protocol, processes 200 / 206 opcode streams / 4xx-5xx retries, and supports pull-syncing apps.
-// Crucially, the Store mutex is NEVER held during outbound HTTP calls, preventing deadlocks when
-// user functions call back into Vein (e.g. step.sendEvent or realtime publish).
+//
+// High-concurrency design:
+// - Uses `http.Client.execute_all(reqs, max_in_flight)` over Blood's non-blocking kqueue/epoll
+//   `http.Client.Reactor` so 600–2,000+ slow HTTP runs execute simultaneously with zero threads
+//   per request and automatic keep-alive pooling.
+// - The Store mutex is NEVER held during outbound HTTP calls, preventing deadlocks when user
+//   functions call back into Vein (e.g. step.sendEvent or realtime publish).
 
 /// Build the JSON request body sent to an app endpoint for a single execution turn.
 pub fn build_execution_payload(run: RunRecord) -> str {
@@ -24,58 +29,20 @@ priv fn parse_retry_after_ms(raw: str) -> i64 {
     if secs > 0 { secs * 1_000 } else { 0 }
 }
 
-/// Execute one claimed run against its app HTTP endpoint and update durable state in `store_lock`.
-pub fn execute_run(
-    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+/// Apply a single HTTP response for a run to `st` (called while holding `store_lock`).
+priv fn apply_run_response(
+    mut st: Store,
     run: RunRecord,
-    signing_key: str,
-) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let ts_now = now_ms()
-    let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
-    let payload = build_execution_payload(run.clone())
-    let sig = sign_request(signing_key, payload.clone(), ts_now / 1_000)
-
-    let req = try {
-        http.ClientRequest.post(invoke_url)
-            .with_json_body(payload)
-            .with_header("X-Inngest-Signature", sig)?
-            .with_header("X-Inngest-SDK", "vein:v0.1.0")?
-            .with_header("X-Inngest-Server-Kind", "dev")?
-            .with_header("X-Inngest-Run-Id", run.id.clone())?
-            .with_header("X-Inngest-Attempt", "${run.attempt}")?
-            .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
-            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 600_000 })
-    } catch {
-        _ => {
-            std.sync.Shared.with_mutex(store_lock, { mut st =>
-                let _ = try st.retry_or_fail_run(run.clone(), "Failed to build HTTP request", false, 0, ts_now)
-            })
-            return
-        }
-    }
-
-    // Outbound HTTP call runs WITHOUT holding store_lock!
-    let resp = match (try http.Client.execute(req)) {
-        .Ok(r) => r
-        .Err(_) => {
-            let f_ms = now_ms()
-            std.sync.Shared.with_mutex(store_lock, { mut st =>
-                let _ = try st.retry_or_fail_run(run.clone(), "Failed to connect to app endpoint", false, 0, f_ms)
-            })
-            return
-        }
-    }
-
+    resp: http.ClientResponse,
+    finish_ms: i64,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
     let trimmed = body_str.trim()
-    let finish_ms = now_ms()
 
     // 200 OK -> Run completed!
     if resp.status == 200u16 {
         let out_json = if trimmed.is_empty() { "null" } else { trimmed }
-        std.sync.Shared.with_mutex(store_lock, { mut st =>
-            let _ = try st.complete_run(run.id.clone(), out_json.clone(), finish_ms)
-        })
+        let _ = try st.complete_run(run.id.clone(), out_json, finish_ms)
         return
     }
 
@@ -83,119 +50,115 @@ pub fn execute_run(
     if resp.status == 206u16 {
         let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch {
             _ => {
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.retry_or_fail_run(run.clone(), "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)
-                })
+                let _ = try st.retry_or_fail_run(run, "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)
                 return
             }
         }
-        std.sync.Shared.with_mutex(store_lock, { mut st =>
-            match parsed {
-                .List { items } => {
-                    if items.len() == 0 {
-                        let _ = try st.complete_run(run.id.clone(), "null", finish_ms)
-                    } else {
-                        for i in 0..items.len() {
-                            let op_obj = items[i].clone()
-                            let op_kind = match op_obj.get_view("op") {
-                                .Some(v) => v.as_str() ?? ""
-                                .None => ""
-                            }
-                            let step_id = match op_obj.get_view("id") {
-                                .Some(v) => v.as_str() ?? ""
-                                .None => ""
-                            }
+        match parsed {
+            .List { items } => {
+                if items.len() == 0 {
+                    let _ = try st.complete_run(run.id.clone(), "null", finish_ms)
+                } else {
+                    for i in 0..items.len() {
+                        let op_obj = items[i].clone()
+                        let op_kind = match op_obj.get_view("op") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        let step_id = match op_obj.get_view("id") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
 
-                            if op_kind == "StepRun" || op_kind == "Step" {
-                                let data_val = match op_obj.get_view("data") {
-                                    .Some(v) => { let own = v.to_owned(); "$own" }
-                                    .None => "null"
-                                }
-                                let _ = try st.save_step_and_requeue(run.id.clone(), step_id, data_val, finish_ms)
-                            } else if op_kind == "Sleep" {
-                                let dur_str = match op_obj.get_view("opts") {
-                                    .Some(ov) => match ov.get_view("duration") {
-                                        .Some(dv) => dv.as_str() ?? "0s"
-                                        .None => "0s"
-                                    }
+                        if op_kind == "StepRun" || op_kind == "Step" {
+                            let data_val = match op_obj.get_view("data") {
+                                .Some(v) => { let own = v.to_owned(); "$own" }
+                                .None => "null"
+                            }
+                            let _ = try st.save_step_and_requeue(run.id.clone(), step_id, data_val, finish_ms)
+                        } else if op_kind == "Sleep" {
+                            let dur_str = match op_obj.get_view("opts") {
+                                .Some(ov) => match ov.get_view("duration") {
+                                    .Some(dv) => dv.as_str() ?? "0s"
                                     .None => "0s"
                                 }
-                                let wake_ms = if dur_str.contains("T") && dur_str.contains("-") {
-                                    try { parse_iso8601_ms(dur_str)? } catch { _ => finish_ms }
-                                } else {
-                                    let delta = try { parse_duration_ms(dur_str)? } catch { _ => 0 }
-                                    finish_ms + delta
-                                }
-                                let _ = try st.sleep_run(run.id.clone(), step_id, wake_ms)
-                                break
-                            } else if op_kind == "WaitForEvent" {
-                                let ev_name = match op_obj.get_view("opts") {
-                                    .Some(ov) => match ov.get_view("event") {
-                                        .Some(v) => v.as_str() ?? ""
-                                        .None => ""
-                                    }
+                                .None => "0s"
+                            }
+                            let wake_ms = if dur_str.contains("T") && dur_str.contains("-") {
+                                try { parse_iso8601_ms(dur_str)? } catch { _ => finish_ms }
+                            } else {
+                                let delta = try { parse_duration_ms(dur_str)? } catch { _ => 0 }
+                                finish_ms + delta
+                            }
+                            let _ = try st.sleep_run(run.id.clone(), step_id, wake_ms)
+                            break
+                        } else if op_kind == "WaitForEvent" {
+                            let ev_name = match op_obj.get_view("opts") {
+                                .Some(ov) => match ov.get_view("event") {
+                                    .Some(v) => v.as_str() ?? ""
                                     .None => ""
                                 }
-                                let if_expr = match op_obj.get_view("opts") {
-                                    .Some(ov) => match ov.get_view("if") {
-                                        .Some(v) => v.as_str() ?? ""
-                                        .None => ""
-                                    }
+                                .None => ""
+                            }
+                            let if_expr = match op_obj.get_view("opts") {
+                                .Some(ov) => match ov.get_view("if") {
+                                    .Some(v) => v.as_str() ?? ""
                                     .None => ""
                                 }
-                                let timeout_str = match op_obj.get_view("opts") {
-                                    .Some(ov) => match ov.get_view("timeout") {
-                                        .Some(v) => v.as_str() ?? "1h"
-                                        .None => "1h"
-                                    }
+                                .None => ""
+                            }
+                            let timeout_str = match op_obj.get_view("opts") {
+                                .Some(ov) => match ov.get_view("timeout") {
+                                    .Some(v) => v.as_str() ?? "1h"
                                     .None => "1h"
                                 }
-                                let timeout_ms = try { parse_duration_ms(timeout_str)? } catch { _ => 3_600_000 }
-                                let _ = try st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)
-                                break
-                            } else if op_kind == "InvokeFunction" {
-                                let target_fn = match op_obj.get_view("opts") {
-                                    .Some(ov) => match ov.get_view("function_id") {
-                                        .Some(v) => v.as_str() ?? ""
-                                        .None => ""
-                                    }
+                                .None => "1h"
+                            }
+                            let timeout_ms = try { parse_duration_ms(timeout_str)? } catch { _ => 3_600_000 }
+                            let _ = try st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)
+                            break
+                        } else if op_kind == "InvokeFunction" {
+                            let target_fn = match op_obj.get_view("opts") {
+                                .Some(ov) => match ov.get_view("function_id") {
+                                    .Some(v) => v.as_str() ?? ""
                                     .None => ""
                                 }
-                                let payload_data = match op_obj.get_view("opts") {
-                                    .Some(ov) => match ov.get_view("payload") {
-                                        .Some(pv) => match pv.get_view("data") {
-                                            .Some(dv) => { let own = dv.to_owned(); "$own" }
-                                            .None => "{}"
-                                        }
+                                .None => ""
+                            }
+                            let payload_data = match op_obj.get_view("opts") {
+                                .Some(ov) => match ov.get_view("payload") {
+                                    .Some(pv) => match pv.get_view("data") {
+                                        .Some(dv) => { let own = dv.to_owned(); "$own" }
                                         .None => "{}"
                                     }
                                     .None => "{}"
                                 }
-                                let _ = try st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)
-                                break
-                            } else if op_kind == "StepError" {
-                                let err_msg = match op_obj.get_view("error") {
-                                    .Some(ev) => match ev.get_view("message") {
-                                        .Some(mv) => mv.as_str() ?? "Step error"
-                                        .None => "Step error"
-                                    }
+                                .None => "{}"
+                            }
+                            let _ = try st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)
+                            break
+                        } else if op_kind == "StepError" {
+                            let err_msg = match op_obj.get_view("error") {
+                                .Some(ev) => match ev.get_view("message") {
+                                    .Some(mv) => mv.as_str() ?? "Step error"
                                     .None => "Step error"
                                 }
-                                let no_retry = match resp.headers.get("x-inngest-no-retry") {
-                                    .Some(v) => v == "true"
-                                    .None => false
-                                }
-                                let _ = try st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)
-                                break
+                                .None => "Step error"
                             }
+                            let no_retry = match resp.headers.get("x-inngest-no-retry") {
+                                .Some(v) => v == "true"
+                                .None => false
+                            }
+                            let _ = try st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)
+                            break
                         }
                     }
                 }
-                _ => {
-                    let _ = try st.complete_run(run.id.clone(), trimmed.clone(), finish_ms)
-                }
             }
-        })
+            _ => {
+                let _ = try st.complete_run(run.id.clone(), trimmed, finish_ms)
+            }
+        }
         return
     }
 
@@ -213,8 +176,72 @@ pub fn execute_run(
     } else {
         trimmed
     }
+    let _ = try st.retry_or_fail_run(run, err_msg, no_retry, retry_after_ms, finish_ms)
+}
+
+/// Execute a batch of claimed runs concurrently on Blood's non-blocking `http.Client.Reactor`.
+pub fn execute_batch(
+    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+    move runs: Vec<RunRecord>,
+    signing_key: str,
+    max_in_flight: u64,
+) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if runs.len() == 0 { return }
+    let ts_now = now_ms()
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity<http.ClientRequest>(runs.len())
+    let valid_runs: Vec<RunRecord> = Vec.with_capacity<RunRecord>(runs.len())
+
+    for run in move runs {
+        let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
+        let payload = build_execution_payload(run.clone())
+        let sig = sign_request(signing_key.clone(), payload.clone(), ts_now / 1_000)
+
+        let built: Option<http.ClientRequest> = try {
+            let r = http.ClientRequest.post(invoke_url)
+                .with_json_body(payload)
+                .with_header("X-Inngest-Signature", sig)?
+                .with_header("X-Inngest-SDK", "vein:v0.1.0")?
+                .with_header("X-Inngest-Server-Kind", "dev")?
+                .with_header("X-Inngest-Run-Id", run.id.clone())?
+                .with_header("X-Inngest-Attempt", "${run.attempt}")?
+                .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
+                .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 800_000 })
+            Option.Some(move r)
+        } catch {
+            _ => Option.None
+        }
+
+        match built {
+            .Some(req) => {
+                reqs.push(move req)
+                valid_runs.push(move run)
+            }
+            .None => {
+                std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    let _ = try st.retry_or_fail_run(run.clone(), "Failed to build HTTP request", false, 0, ts_now)
+                })
+            }
+        }
+    }
+
+    if reqs.len() == 0 { return }
+
+    // Multiplex ALL requests concurrently on the non-blocking kqueue/epoll reactor (ZERO locks held!)
+    let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
+    let finish_ms = now_ms()
+
+    // Commit all results back to SQLite WAL in one lock acquisition
     std.sync.Shared.with_mutex(store_lock, { mut st =>
-        let _ = try st.retry_or_fail_run(run.clone(), err_msg.clone(), no_retry, retry_after_ms, finish_ms)
+        for i in 0..results.len() {
+            if i >= valid_runs.len() { break }
+            let run = valid_runs[i].clone()
+            match results[i].clone() {
+                .Ok(resp) => apply_run_response(mut st, run, resp, finish_ms)
+                .Err(_) => {
+                    let _ = try st.retry_or_fail_run(run, "Failed to connect to app endpoint", false, 0, finish_ms)
+                }
+            }
+        }
     })
 }
 

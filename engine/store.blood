@@ -633,29 +633,36 @@ pub fn Store.ingest_single_event(mut s: Store, ev_val: std.json.Value, ts_now: i
             if ik_rs.rows.len() > 0 { continue }
         }
 
-        // Compute concurrency key from first concurrency rule if present
+        // Compute concurrency key(s) from all concurrency rules if present.
+        // Stored as newline-delimited `idx=val` entries so multi-rule concurrency checks are O(1).
         let conc_key = ""
         if !concurrency_json.is_empty() && concurrency_json != "[]" {
             let cval = try { std.json.decode<std.json.Value>(concurrency_json)? } catch { _ => std.json.Value.Null }
+            let kb = std.bytes.Bytes.new()
             match cval {
                 .List { items: ci } => {
-                    if ci.len() > 0 {
-                        if ci[0].get_view("key") is .Some(kv) {
-                            if kv.as_str() is .Some(ke) {
-                                conc_key = eval_expr_str(ke, canonical_val.clone(), .None)
+                    for r_idx in 0..ci.len() {
+                        if r_idx > 0 { kb.push_str("\n") }
+                        let k_out = match ci[r_idx].get_view("key") {
+                            .Some(kv) => match kv.as_str() {
+                                .Some(ke) => eval_expr_str(ke, canonical_val.clone(), .None)
+                                .None => ""
                             }
+                            .None => ""
                         }
+                        kb.push_str(k_out)
                     }
                 }
                 .Object { .. } => {
                     if cval.get_view("key") is .Some(kv) {
                         if kv.as_str() is .Some(ke) {
-                            conc_key = eval_expr_str(ke, canonical_val.clone(), .None)
+                            kb.push_str(eval_expr_str(ke, canonical_val.clone(), .None))
                         }
                     }
                 }
                 _ => {}
             }
+            conc_key = try { kb.to_str()? } catch { _ => "" }
         }
 
         // Compute priority
@@ -830,7 +837,7 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
     }
 }
 
-/// Claim up to `limit` ready runs whose `run_after_ms <= ts_now`, respecting concurrency limits.
+/// Claim up to `limit` ready runs whose `run_after_ms <= ts_now`, respecting multi-rule concurrency and throttle limits.
 pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRecord>
     needs { std.sys.Fs }
     fails { bsqlite.Error }
@@ -838,7 +845,7 @@ pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRec
     let out: Vec<RunRecord> = []
     let p: Vec<bsqlite.OwnedVal> = [num(ts_now), num(limit * 2)]
     let rs = s.db.query_params(
-        "SELECT r.id, r.fn_id, r.app_url, r.event_id, r.event_json, r.events_json, r.attempt, r.max_attempts, r.steps_json, r.is_failure_run, r.concurrency_key, f.concurrency_json FROM runs r LEFT JOIN functions f ON f.id = r.fn_id WHERE r.status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING') AND r.run_after_ms <= ? ORDER BY r.priority DESC, r.run_after_ms ASC LIMIT ?",
+        "SELECT r.id, r.fn_id, r.app_url, r.event_id, r.event_json, r.events_json, r.attempt, r.max_attempts, r.steps_json, r.is_failure_run, r.concurrency_key, f.concurrency_json, f.throttle_json FROM runs r LEFT JOIN functions f ON f.id = r.fn_id WHERE r.status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING') AND r.run_after_ms <= ? ORDER BY r.priority DESC, r.run_after_ms ASC LIMIT ?",
         p.view_of(),
     )?
     for i in 0..rs.rows.len() {
@@ -853,39 +860,110 @@ pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRec
         let max_attempts = cell_i64(rs, i, 7)
         let steps_json = cell_str(rs, i, 8)
         let is_fail = cell_i64(rs, i, 9) != 0
-        let conc_key = cell_str(rs, i, 10)
+        let conc_key_raw = cell_str(rs, i, 10)
         let conc_json = cell_str(rs, i, 11)
+        let throttle_json = cell_str(rs, i, 12)
 
-        // Enforce concurrency limit if configured
-        let conc_limit: i64 = 0
+        // Enforce ALL concurrency rules in the function's concurrency array
+        let blocked = false
         if !conc_json.is_empty() && conc_json != "[]" {
             let cv = try { std.json.decode<std.json.Value>(conc_json)? } catch { _ => std.json.Value.Null }
+            let key_lines = conc_key_raw.split("\n")
             match cv {
                 .List { items: ci } => {
-                    if ci.len() > 0 {
-                        if ci[0].get_view("limit") is .Some(lv) {
-                            conc_limit = lv.as_i64() ?? 0
+                    for r_idx in 0..ci.len() {
+                        let r_limit = match ci[r_idx].get_view("limit") {
+                            .Some(lv) => lv.as_i64() ?? 0
+                            .None => 0
+                        }
+                        if r_limit <= 0 { continue }
+                        let has_key = ci[r_idx].get_view("key").is_some()
+                        let r_key = if r_idx < key_lines.len() { key_lines[r_idx].clone() } else { "" }
+                        let cnt_rs = if !has_key || r_key.is_empty() {
+                            let cp: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone())]
+                            s.db.query_params("SELECT COUNT(*) FROM runs WHERE fn_id = ? AND status = 'RUNNING'", cp.view_of())?
+                        } else if ci.len() == 1 {
+                            let cp: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone()), txt(r_key)]
+                            s.db.query_params("SELECT COUNT(*) FROM runs WHERE fn_id = ? AND concurrency_key = ? AND status = 'RUNNING'", cp.view_of())?
+                        } else {
+                            // Multi-rule keyed check: match running rows with the same concurrency_key line
+                            let cp: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone()), txt(conc_key_raw.clone())]
+                            s.db.query_params("SELECT COUNT(*) FROM runs WHERE fn_id = ? AND concurrency_key = ? AND status = 'RUNNING'", cp.view_of())?
+                        }
+                        if cnt_rs.rows.len() > 0 && cell_i64(cnt_rs, 0, 0) >= r_limit {
+                            blocked = true
+                            break
                         }
                     }
                 }
                 .Object { .. } => {
-                    if cv.get_view("limit") is .Some(lv) {
-                        conc_limit = lv.as_i64() ?? 0
+                    let r_limit = match cv.get_view("limit") {
+                        .Some(lv) => lv.as_i64() ?? 0
+                        .None => 0
+                    }
+                    if r_limit > 0 {
+                        let cnt_rs = if conc_key_raw.is_empty() {
+                            let cp: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone())]
+                            s.db.query_params("SELECT COUNT(*) FROM runs WHERE fn_id = ? AND status = 'RUNNING'", cp.view_of())?
+                        } else {
+                            let cp: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone()), txt(conc_key_raw.clone())]
+                            s.db.query_params("SELECT COUNT(*) FROM runs WHERE fn_id = ? AND concurrency_key = ? AND status = 'RUNNING'", cp.view_of())?
+                        }
+                        if cnt_rs.rows.len() > 0 && cell_i64(cnt_rs, 0, 0) >= r_limit {
+                            blocked = true
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if conc_limit > 0 {
-            let cnt_rs = if conc_key.is_empty() {
-                let cp: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone())]
-                s.db.query_params("SELECT COUNT(*) FROM runs WHERE fn_id = ? AND status = 'RUNNING'", cp.view_of())?
-            } else {
-                let cp: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone()), txt(conc_key.clone())]
-                s.db.query_params("SELECT COUNT(*) FROM runs WHERE fn_id = ? AND concurrency_key = ? AND status = 'RUNNING'", cp.view_of())?
+        if blocked { continue }
+
+        // Enforce throttle window if configured
+        if !throttle_json.is_empty() && throttle_json != "null" {
+            let tv = try { std.json.decode<std.json.Value>(throttle_json)? } catch { _ => std.json.Value.Null }
+            let t_limit = match tv.get_view("limit") {
+                .Some(v) => v.as_i64() ?? 0
+                .None => 0
             }
-            if cnt_rs.rows.len() > 0 && cell_i64(cnt_rs, 0, 0) >= conc_limit {
-                continue
+            let t_period_ms = match tv.get_view("period") {
+                .Some(v) => match v.as_str() {
+                    .Some(ps) => try { parse_duration_ms(ps)? } catch { _ => 0 }
+                    .None => 0
+                }
+                .None => 0
+            }
+            if t_limit > 0 && t_period_ms > 0 {
+                let t_key_expr = match tv.get_view("key") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                let t_sub = if t_key_expr.is_empty() {
+                    "default"
+                } else {
+                    let ev_v = try { std.json.decode<std.json.Value>(event_json.clone())? } catch { _ => std.json.Value.Null }
+                    eval_expr_str(t_key_expr, ev_v, .None)
+                }
+                let bkey = "$fn_id:$t_sub"
+                let bp: Vec<bsqlite.OwnedVal> = [txt(bkey.clone())]
+                let brs = s.db.query_params("SELECT count, window_start_ms FROM throttle_buckets WHERE bucket_key = ?", bp.view_of())?
+                if brs.rows.len() > 0 {
+                    let bcnt = cell_i64(brs, 0, 0)
+                    let bstart = cell_i64(brs, 0, 1)
+                    if ts_now - bstart < t_period_ms {
+                        if bcnt >= t_limit {
+                            continue
+                        }
+                        let ub: Vec<bsqlite.OwnedVal> = [num(bcnt + 1), txt(bkey)]
+                        let _ = s.db.exec_params("UPDATE throttle_buckets SET count = ? WHERE bucket_key = ?", ub.view_of())?
+                    } else {
+                        let ub: Vec<bsqlite.OwnedVal> = [num(1), num(ts_now), txt(bkey)]
+                        let _ = s.db.exec_params("UPDATE throttle_buckets SET count = ?, window_start_ms = ? WHERE bucket_key = ?", ub.view_of())?
+                    }
+                } else {
+                    let ib: Vec<bsqlite.OwnedVal> = [txt(bkey), num(1), num(ts_now)]
+                    let _ = s.db.exec_params("INSERT INTO throttle_buckets (bucket_key, count, window_start_ms) VALUES (?, ?, ?)", ib.view_of())?
+                }
             }
         }
 

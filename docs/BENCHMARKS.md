@@ -24,12 +24,16 @@ Reproducible via `bun bench/tsc-bench.ts`:
 | `tsconfig.tsc.json` (cold `tsrs --checkers 1`, all 620 fns) | 9.37s | **9.48s** | **0 errors** |
 | `served-functions.test.ts` (620-function manifest & runtime test) | 6/6 pass | **6/6 pass** | **100% drop-in parity** |
 
-## 3. Blood Engine Runtime Performance
+## 3. Blood Engine Runtime & Concurrency Load Benchmarks
 
-| Metric | Vein (Blood + `bsqlite` WAL) |
+Reproducible via `bun bench/concurrency-bench.ts` (4× dedicated kqueue/epoll `http.Client.Reactor` dispatchers):
+
+| Metric | Vein `v0.2.0` (Blood + `bsqlite` WAL) |
 |---|---|
 | **Release Binary Size** | **7.1 MB** (single static executable, zero external deps) |
-| **Baseline Memory (RSS)** | **~24 MB** (zero GC pauses) |
+| **Idle Baseline RSS** | **11.6 MB** (zero GC pauses) |
+| **600-Concurrent Slow Burst (300ms/run; 180s sequential)** | **1,407 ms wall time** (600/600 completed, **128x** speedup, **26.0 MB RSS**) |
+| **5,000 Concurrently Sleeping Functions (`step.sleep("1h")`)** | **2.53s ingest**, **45.1 MB total RSS** (0 threads/sockets held) |
 | **Register 619 Acquisity Functions (SQLite WAL)** | **36.4 ms** (58 µs / function) |
-| **Full E2E Suite (9 durable workflows: steps, sleep, waitForEvent, invoke, retry, cancelOn, debounce, idempotency)** | **2.40s** (9/9 pass) |
-| **MCP Server Tool Round-Trip (`vein mcp`)** | **1.54 ms** |
+| **Full E2E Suite (9 durable workflows)** | **2.46s** (9/9 pass) |
+| **MCP Server Tool Round-Trip (`vein mcp`)** | **1.10 ms** |
