@@ -35,9 +35,16 @@ pub struct DnsResult {
 }
 
 /// Build the JSON request body sent to an app endpoint for a single execution turn.
-pub fn build_execution_payload(run: RunRecord) -> str {
+pub fn build_execution_payload(run: RunRecord, prod_mode: bool) -> str {
     let steps_str = if run.steps_json.is_empty() { "{}" } else { run.steps_json.clone() }
-    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"replay_count\":${run.replay_count},\"env\":\"dev\",\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
+    let ctx_env = if !run.env.is_empty() {
+        run.env.clone()
+    } else if prod_mode {
+        "prod"
+    } else {
+        "dev"
+    }
+    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"replay_count\":${run.replay_count},\"env\":${json_quote(ctx_env)},\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
 }
 
 /// Append `?fnId=...&stepId=step` (or `&fnId=...` if query exists) to `app_url`.
@@ -254,6 +261,7 @@ pub fn apply_run_response(
                             }
                             let run_with_steps = RunRecord {
                                 id: run.id.clone(),
+                                env: run.env.clone(),
                                 fn_id: run.fn_id.clone(),
                                 app_url: run.app_url.clone(),
                                 event_id: run.event_id.clone(),
@@ -419,29 +427,43 @@ priv struct PendingDnsRun {
 
 priv enum CompletedRun {
     Response { run: RunRecord, resp: http.ClientResponse },
-    Error { run: RunRecord, msg: str },
+    Error { run: RunRecord, msg: str, no_retry: bool },
 }
 
 priv fn slot_key(slot: u32, gen: u32) -> u64 {
     (slot.to_u64() << 32u64) | gen.to_u64()
 }
 
-priv fn build_run_request(run: RunRecord, signing_key: str, ts_now: i64) -> Option<http.ClientRequest> {
+priv fn build_run_request(
+    run: RunRecord,
+    signing_key: str,
+    ts_now: i64,
+    prod_mode: bool,
+    outbound_proxy: str,
+) -> Option<http.ClientRequest> {
     let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
-    let payload = build_execution_payload(run.clone())
+    let payload = build_execution_payload(run.clone(), prod_mode)
     let sig = sign_request(signing_key, payload.clone(), ts_now / 1_000)
+    let server_kind = if prod_mode { "cloud" } else { "dev" }
+    let use_proxy = !outbound_proxy.is_empty()
+    let target_dest = if use_proxy { outbound_proxy } else { invoke_url.clone() }
 
     try {
-        let r = http.ClientRequest.post(invoke_url)
+        let r = http.ClientRequest.post(target_dest)
             .with_json_body(payload)
             .with_header("X-Inngest-Signature", sig)?
             .with_header("X-Inngest-SDK", "vein:v0.1.0")?
-            .with_header("X-Inngest-Server-Kind", "dev")?
+            .with_header("X-Inngest-Server-Kind", server_kind)?
             .with_header("X-Inngest-Run-Id", run.id.clone())?
             .with_header("X-Inngest-Attempt", "${run.attempt}")?
             .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
             .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 800_000 })
-        Option.Some(move r)
+        let r2 = if use_proxy {
+            r.with_header("X-Vein-Target-Url", invoke_url)?
+        } else {
+            move r
+        }
+        Option.Some(move r2)
     } catch {
         _ => Option.None
     }
@@ -460,15 +482,17 @@ priv fn submit_resolved_run(
     ts_now: i64,
     force_fresh: bool,
     retried_stale: bool,
+    prod_mode: bool,
+    outbound_proxy: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
-    let req_opt = build_run_request(run.clone(), signing_key, ts_now)
+    let req_opt = build_run_request(run.clone(), signing_key, ts_now, prod_mode, outbound_proxy)
     let .Some(req) = move req_opt else {
-        completed.push(CompletedRun.Error { run, msg: "Failed to build HTTP request" })
+        completed.push(CompletedRun.Error { run, msg: "Failed to build HTTP request", no_retry: false })
         return
     }
     let parsed_opt: Option<http.Url> = try { Option.Some(http.parse_url(req.url.clone())?) } catch { _ => Option.None }
     let .Some(parsed) = parsed_opt else {
-        completed.push(CompletedRun.Error { run, msg: "Invalid app endpoint URL" })
+        completed.push(CompletedRun.Error { run, msg: "Invalid app endpoint URL", no_retry: true })
         return
     }
     let is_https = parsed.scheme is http.Scheme.Https
@@ -509,7 +533,7 @@ priv fn submit_resolved_run(
             })
         }
         .Err(_) => {
-            completed.push(CompletedRun.Error { run, msg: "Failed to connect to app endpoint" })
+            completed.push(CompletedRun.Error { run, msg: "Failed to connect to app endpoint", no_retry: false })
         }
     }
 }
@@ -531,17 +555,30 @@ priv fn dispatch_run_nonblocking(
     ts_now: i64,
     force_fresh: bool,
     retried_stale: bool,
+    prod_mode: bool,
+    outbound_proxy: str,
+    proxy_addrs: Vec<str>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
     let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
+    if check_outbound_url_syntax(invoke_url.clone(), prod_mode) is .Some(reason) {
+        completed.push(CompletedRun.Error { run, msg: "Outbound URL blocked: $reason", no_retry: true })
+        return
+    }
     let parsed_opt: Option<http.Url> = try { Option.Some(http.parse_url(invoke_url)?) } catch { _ => Option.None }
     let .Some(parsed) = parsed_opt else {
-        completed.push(CompletedRun.Error { run, msg: "Invalid app endpoint URL" })
+        completed.push(CompletedRun.Error { run, msg: "Invalid app endpoint URL", no_retry: true })
         return
     }
     let host = parsed.host.clone()
 
-    // Fast path 1: IPv4 literal (e.g. 127.0.0.1) — zero DNS!
-    if is_ipv4_literal(host.clone()) {
+    // Fast path 1: IP literal (IPv4 or IPv6) — zero DNS!
+    if is_ipv4_literal(host.clone()) || http.parse_ip(host.clone()).is_some() {
+        let target_addrs: Vec<str> = [host]
+        if check_outbound_addrs(target_addrs.view_of(), prod_mode) is .Some(reason) {
+            completed.push(CompletedRun.Error { run, msg: "Outbound URL blocked: $reason", no_retry: true })
+            return
+        }
+        let connect_addrs = if !outbound_proxy.is_empty() { proxy_addrs.clone() } else { target_addrs }
         submit_resolved_run(
             mut core,
             reactor_cfg,
@@ -549,11 +586,13 @@ priv fn dispatch_run_nonblocking(
             mut in_flight,
             mut completed,
             move run,
-            [host],
+            connect_addrs,
             signing_key,
             ts_now,
             force_fresh,
             retried_stale,
+            prod_mode,
+            outbound_proxy,
         )
         return
     }
@@ -563,6 +602,11 @@ priv fn dispatch_run_nonblocking(
         if ts_now < entry.expires_at_ms {
             match entry.addrs {
                 .Some(addrs) => {
+                    if check_outbound_addrs(addrs.view_of(), prod_mode) is .Some(reason) {
+                        completed.push(CompletedRun.Error { run, msg: "Outbound URL blocked: $reason", no_retry: true })
+                        return
+                    }
+                    let connect_addrs = if !outbound_proxy.is_empty() { proxy_addrs.clone() } else { addrs }
                     submit_resolved_run(
                         mut core,
                         reactor_cfg,
@@ -570,15 +614,17 @@ priv fn dispatch_run_nonblocking(
                         mut in_flight,
                         mut completed,
                         move run,
-                        addrs,
+                        connect_addrs,
                         signing_key,
                         ts_now,
                         force_fresh,
                         retried_stale,
+                        prod_mode,
+                        outbound_proxy,
                     )
                 }
                 .None => {
-                    completed.push(CompletedRun.Error { run, msg: "Failed to resolve app endpoint host" })
+                    completed.push(CompletedRun.Error { run, msg: "Failed to resolve app endpoint host", no_retry: false })
                 }
             }
             return
@@ -634,6 +680,7 @@ pub fn dns_resolver_worker(
 ///
 /// - Claims due runs up to `max_concurrency` and submits them immediately without blocking.
 /// - Offloads DNS cache misses to background resolver workers with positive & negative caching.
+/// - Enforces `--prod` SSRF policy (and optional `VEIN_OUTBOUND_PROXY` routing) without blocking.
 /// - Commits completed responses incrementally on the exact reactor tick they finish.
 /// - Cancels reclaimed in-flight requests so hung endpoints never tie up concurrency slots.
 /// - Sleeps in kqueue/epoll with near-0% CPU when idle, waking immediately via `waker` on new work.
@@ -649,6 +696,9 @@ pub fn run_dispatcher(
     stale_lease_ms: i64,
     retention_ms: i64,
     shutdown_drain_ms: i64,
+    prod_mode: bool,
+    outbound_proxy: str,
+    proxy_addrs: Vec<str>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     drain_done: std.sync.Shared<std.sync.Atomic<bool>>,
     dns_req_sink: view std.sync.Sink<str>,
@@ -704,22 +754,29 @@ pub fn run_dispatcher(
                                 if still_leased {
                                     match res.addrs.clone() {
                                         .Some(addrs) => {
-                                            submit_resolved_run(
-                                                mut core,
-                                                reactor_cfg,
-                                                mut cached_roots,
-                                                mut in_flight,
-                                                mut completed,
-                                                move w.run,
-                                                addrs,
-                                                signing_key.clone(),
-                                                ts,
-                                                w.force_fresh,
-                                                w.retried_stale,
-                                            )
+                                            if check_outbound_addrs(addrs.view_of(), prod_mode) is .Some(reason) {
+                                                completed.push(CompletedRun.Error { run: w.run, msg: "Outbound URL blocked: $reason", no_retry: true })
+                                            } else {
+                                                let connect_addrs = if !outbound_proxy.is_empty() { proxy_addrs.clone() } else { addrs }
+                                                submit_resolved_run(
+                                                    mut core,
+                                                    reactor_cfg,
+                                                    mut cached_roots,
+                                                    mut in_flight,
+                                                    mut completed,
+                                                    move w.run,
+                                                    connect_addrs,
+                                                    signing_key.clone(),
+                                                    ts,
+                                                    w.force_fresh,
+                                                    w.retried_stale,
+                                                    prod_mode,
+                                                    outbound_proxy.clone(),
+                                                )
+                                            }
                                         }
                                         .None => {
-                                            completed.push(CompletedRun.Error { run: w.run, msg: "Failed to resolve app endpoint host" })
+                                            completed.push(CompletedRun.Error { run: w.run, msg: "Failed to resolve app endpoint host", no_retry: false })
                                         }
                                     }
                                 }
@@ -822,7 +879,7 @@ pub fn run_dispatcher(
                         let _ = try st.maintain_wal_and_prune(ts, retention_ms)
                         last_maint_ms = ts
                     }
-                    let claimed = if claim_cap > 0 {
+                    let claimed = if claim_cap > 0 && !(prod_mode && is_default_signing_key(signing_key.clone())) {
                         try { st.claim_due_runs(0, claim_cap)? } catch { _ => [] }
                     } else {
                         []
@@ -912,6 +969,9 @@ pub fn run_dispatcher(
                     ts,
                     false,
                     false,
+                    prod_mode,
+                    outbound_proxy.clone(),
+                    proxy_addrs.clone(),
                 )
             }
         }
@@ -996,7 +1056,7 @@ pub fn run_dispatcher(
                             }
                             .Err(_) => {
                                 let _ = core.submit_close(move body_handle, true, ev_now_ns)
-                                completed.push(CompletedRun.Error { run: entry.run, msg: "Failed reading HTTP response body" })
+                                completed.push(CompletedRun.Error { run: entry.run, msg: "Failed reading HTTP response body", no_retry: false })
                             }
                         }
                     } else {
@@ -1009,7 +1069,7 @@ pub fn run_dispatcher(
                         if retryable_stale && !entry.retried_stale && !draining {
                             retry_stale_runs.push(entry.run)
                         } else {
-                            completed.push(CompletedRun.Error { run: entry.run, msg: "Failed to connect to app endpoint" })
+                            completed.push(CompletedRun.Error { run: entry.run, msg: "Failed to connect to app endpoint", no_retry: false })
                         }
                     }
                 }
@@ -1025,7 +1085,7 @@ pub fn run_dispatcher(
                                     let _ = core.submit_close(move bh, true, ev_now_ns)
                                 }
                             }
-                            completed.push(CompletedRun.Error { run: entry.run, msg: "HTTP response body exceeded 16 MiB limit" })
+                            completed.push(CompletedRun.Error { run: entry.run, msg: "HTTP response body exceeded 16 MiB limit", no_retry: false })
                         } else {
                             body.push_bytes(chunk.data.view_of())
                             if chunk.done {
@@ -1069,7 +1129,7 @@ pub fn run_dispatcher(
                                             let _ = core.submit_close(move bh, true, ev_now_ns)
                                         }
                                     }
-                                    completed.push(CompletedRun.Error { run: entry.run, msg: "Failed continuing HTTP response read" })
+                                    completed.push(CompletedRun.Error { run: entry.run, msg: "Failed continuing HTTP response read", no_retry: false })
                                 }
                             }
                         }
@@ -1085,7 +1145,7 @@ pub fn run_dispatcher(
                         }
                     }
                     if in_flight.remove(key) is .Some(entry) {
-                        completed.push(CompletedRun.Error { run: entry.run, msg: "HTTP response read failed" })
+                        completed.push(CompletedRun.Error { run: entry.run, msg: "HTTP response read failed", no_retry: false })
                     }
                 }
                 http.ReactorEvent.Closed { slot: _, gen: _ } => {}
@@ -1113,6 +1173,9 @@ pub fn run_dispatcher(
                     retry_ts,
                     true,
                     true,
+                    prod_mode,
+                    outbound_proxy.clone(),
+                    proxy_addrs.clone(),
                 )
             }
         }
@@ -1153,8 +1216,8 @@ pub fn run_dispatcher(
                                     break
                                 }
                             }
-                            CompletedRun.Error { run, msg } => {
-                                if (try st.retry_or_fail_run(run, msg, false, 0, finish_ms)) is .Err(_) {
+                            CompletedRun.Error { run, msg, no_retry } => {
+                                if (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)) is .Err(_) {
                                     all_ok = false
                                     break
                                 }
@@ -1200,7 +1263,7 @@ pub fn run_dispatcher(
                         } else if (try st.begin_tx()) is .Ok(()) {
                             let ok = match item.clone() {
                                 CompletedRun.Response { run, resp } => apply_run_response(mut st, run, resp, finish_ms)
-                                CompletedRun.Error { run, msg } => (try st.retry_or_fail_run(run, msg, false, 0, finish_ms)).is_ok()
+                                CompletedRun.Error { run, msg, no_retry } => (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)).is_ok()
                             }
                             if ok {
                                 match (try st.commit_tx()) {
@@ -1277,21 +1340,129 @@ pub fn run_dispatcher(
     std.sync.Shared.with(drain_done, { a => a.store(true, std.sync.Ordering.Release) })
 }
 
+/// Verify app URL ownership in `--prod` mode by performing a signed `PUT <app_url>` challenge
+/// (routed through `outbound_proxy` when configured) and verifying:
+///   1. HTTP 2xx valid JSON response containing a `"functions"` array
+///   2. Exact `"url"` match against `app_url` (and `"appName"` match when `expected_app_name` is set)
+///   3. Cryptographic `X-Vein-Ownership-Proof` HMAC-SHA256 over `"<challenge>:<app_url>"` using `signing_key`
+/// Returns `.None` on success or `.Some(reason)` on failure.
+pub fn verify_app_url_ownership(
+    app_url: str,
+    expected_app_name: str,
+    signing_key: str,
+    prod_mode: bool,
+    outbound_proxy: str,
+) -> Option<str> needs { http.Client, http.HostLookup, std.sys.Random, std.sys.Clock } {
+    let clean_url = app_url.trim()
+    if prod_mode && is_default_signing_key(signing_key.clone()) {
+        return .Some("VEIN_SIGNING_KEY must be set to a non-default key in --prod mode")
+    }
+    if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
+        return .Some(err_reason)
+    }
+    let ts_now = now_ms()
+    let sig = sign_request(signing_key.clone(), "", ts_now / 1_000)
+    let challenge = new_id()
+    let server_kind = if prod_mode { "cloud" } else { "dev" }
+    let use_proxy = !outbound_proxy.is_empty()
+    let target_dest = if use_proxy { outbound_proxy.clone() } else { clean_url.clone() }
+
+    let req = try {
+        let r = http.ClientRequest.put(target_dest)
+            .with_header("X-Inngest-Signature", sig)?
+            .with_header("X-Inngest-Server-Kind", server_kind)?
+            .with_header("X-Vein-Pull-Sync", "1")?
+            .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
+            .with_timeout(http.ClientTimeout { connect_ms: 1_500, headers_ms: 2_000, idle_ms: 2_000, total_ms: 3_000 })
+        if use_proxy {
+            r.with_header("X-Vein-Target-Url", clean_url.clone())?
+        } else {
+            move r
+        }
+    } catch {
+        _ => return .Some("Failed to construct ownership challenge request")
+    }
+
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r
+        .Err(_) => return .Some("Ownership challenge PUT failed to reach app URL")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Some("Ownership challenge PUT returned HTTP ${resp.status}")
+    }
+    let expected_proof = compute_ownership_proof(signing_key, challenge, clean_url.clone())
+    let provided_proof = resp.headers.get("x-vein-ownership-proof") ?? ""
+    if provided_proof.is_empty() || !const_time_eq(provided_proof.trim(), expected_proof) {
+        return .Some("Ownership challenge failed: missing or invalid X-Vein-Ownership-Proof")
+    }
+    let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
+    let parsed = try { std.json.decode<std.json.Value>(body)? } catch {
+        _ => return .Some("Ownership challenge response was not valid JSON")
+    }
+    let has_functions = match parsed.get_view("functions") {
+        .Some(v) => match v.to_owned() {
+            .List { .. } => true
+            _ => false
+        }
+        .None => false
+    }
+    if !has_functions {
+        return .Some("Ownership challenge response missing functions array")
+    }
+    let resp_url = match parsed.get_view("url") {
+        .Some(uv) => (uv.as_str() ?? "").trim()
+        .None => ""
+    }
+    if resp_url.is_empty() || resp_url != clean_url {
+        return .Some("Ownership challenge URL mismatch")
+    }
+    if !expected_app_name.is_empty() {
+        let resp_app = match parsed.get_view("appName") {
+            .Some(av) => av.as_str() ?? ""
+            .None => ""
+        }
+        if resp_app.is_empty() || resp_app != expected_app_name {
+            return .Some("Ownership challenge appName mismatch")
+        }
+    }
+    .None
+}
+
 /// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
-/// Returns `.Ok(count)` on success or `.Err("storage:...")` / `.Err("upstream:...")` on failure.
+/// In `--prod` mode, also requires valid `X-Vein-Ownership-Proof` and exact `"url"` match.
+/// Returns `.Ok(count)` on success or `.Err("policy:...")` / `.Err("storage:...")` / `.Err("upstream:...")` / `.Err("bad_json")` on failure.
 pub fn sync_app_url(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     app_url: str,
     signing_key: str,
-) -> Result<u64, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    prod_mode: bool,
+    outbound_proxy: str,
+) -> Result<u64, str> needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let clean_url = app_url.trim()
+    if prod_mode && is_default_signing_key(signing_key.clone()) {
+        return .Err("policy:VEIN_SIGNING_KEY must be set to a non-default key in --prod mode")
+    }
+    if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
+        return .Err("policy:$err_reason")
+    }
     let ts_now = now_ms()
-    let sig = sign_request(signing_key, "", ts_now / 1_000)
+    let sig = sign_request(signing_key.clone(), "", ts_now / 1_000)
+    let challenge = new_id()
+    let server_kind = if prod_mode { "cloud" } else { "dev" }
+    let use_proxy = !outbound_proxy.is_empty()
+    let target_dest = if use_proxy { outbound_proxy.clone() } else { clean_url.clone() }
     let req = try {
-        http.ClientRequest.put(app_url.clone())
+        let r = http.ClientRequest.put(target_dest)
             .with_header("X-Inngest-Signature", sig)?
-            .with_header("X-Inngest-Server-Kind", "dev")?
+            .with_header("X-Inngest-Server-Kind", server_kind)?
             .with_header("X-Vein-Pull-Sync", "1")?
+            .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
             .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
+        if use_proxy {
+            r.with_header("X-Vein-Target-Url", clean_url.clone())?
+        } else {
+            move r
+        }
     } catch {
         _ => return .Err("upstream:failed to build sync request")
     }
@@ -1304,6 +1475,20 @@ pub fn sync_app_url(
     }
     let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => return .Err("bad_json") }
     let parsed_manifest = try { std.json.decode<std.json.Value>(body.clone())? } catch { _ => return .Err("bad_json") }
+    if prod_mode {
+        let expected_proof = compute_ownership_proof(signing_key, challenge, clean_url.clone())
+        let provided_proof = resp.headers.get("x-vein-ownership-proof") ?? ""
+        if provided_proof.is_empty() || !const_time_eq(provided_proof.trim(), expected_proof) {
+            return .Err("policy:Ownership challenge failed: missing or invalid X-Vein-Ownership-Proof")
+        }
+        let resp_url = match parsed_manifest.get_view("url") {
+            .Some(v) => (v.as_str() ?? "").trim()
+            .None => ""
+        }
+        if resp_url.is_empty() || resp_url != clean_url {
+            return .Err("policy:Ownership challenge URL mismatch")
+        }
+    }
     let manifest_valid = match parsed_manifest {
         .Object { .. } => {
             let has_url = match parsed_manifest.get_view("url") {

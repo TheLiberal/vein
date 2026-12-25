@@ -99,6 +99,7 @@ echo "================================================================"
 echo "Paste these env vars into Vercel / your app:"
 echo ""
 echo "  INNGEST_BASE_URL=https://${DOMAIN}"
+echo "  VEIN_SERVE_HOST=https://your-app.example.com"
 grep -E '^VEIN_(SIGNING_KEY|EVENT_KEY|ADMIN_TOKEN)=' /etc/vein.env | sed 's/^VEIN_SIGNING_KEY=/  INNGEST_SIGNING_KEY=/; s/^VEIN_EVENT_KEY=/  INNGEST_EVENT_KEY=/; s/^VEIN_ADMIN_TOKEN=/  VEIN_ADMIN_TOKEN=/'
 echo ""
 echo "Health check : curl https://${DOMAIN}/healthz"
