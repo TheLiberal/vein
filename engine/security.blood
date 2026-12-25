@@ -1,0 +1,375 @@
+namespace vein
+
+// Production security helpers: constant-time token/HMAC verification, SSRF URL/IP validation
+// (RFC 6890 + Fly.io fdaa::/16 + IPv6-mapped IPv4 + CGNAT + cloud metadata + non-canonical
+// octal/hex/integer host rejection), and outbound egress proxy validation.
+
+/// Result of validating an outbound target URL against `--prod` SSRF policy.
+pub enum UrlCheck {
+    Allowed,
+    PolicyBlocked { reason: str },
+    ResolveFailed { reason: str },
+}
+
+/// Constant-time string equality to avoid timing side-channels on tokens and HMACs.
+pub fn const_time_eq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..ab.len() {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0u8
+}
+
+/// Returns true if `signing_key` is unset or still the insecure default test key.
+pub fn is_default_signing_key(signing_key: str) -> bool {
+    signing_key.is_empty() || signing_key == "signkey-test-vein"
+}
+
+/// Strip `signkey-prod-` or `signkey-test-` prefix for HMAC key derivation.
+pub fn clean_signing_key(signing_key: str) -> str {
+    if signing_key.starts_with("signkey-prod-") {
+        signing_key[13..signing_key.len()].clone()
+    } else if signing_key.starts_with("signkey-test-") {
+        signing_key[13..signing_key.len()].clone()
+    } else {
+        signing_key.clone()
+    }
+}
+
+/// Compute hex HMAC-SHA256 ownership proof over `"<challenge>:<app_url>"`.
+pub fn compute_ownership_proof(signing_key: str, challenge: str, app_url: str) -> str {
+    let key_clean = clean_signing_key(signing_key)
+    let msg = "$challenge:$app_url"
+    let key_bytes = std.bytes.of_str(key_clean)
+    let msg_bytes = std.bytes.of_str(msg)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(key_bytes.view_of(), msg_bytes.view_of())
+    bytes_to_hex(mac)
+}
+
+/// Case-insensitive lookup for an HTTP request header (tries lower and canonical forms).
+pub fn req_header_ci(req: view http.Request, lower: str, canonical: str) -> Option<str> {
+    if req.header(lower) is .Some(v) { return .Some(v) }
+    if req.header(canonical) is .Some(v) { return .Some(v) }
+    .None
+}
+
+/// Verify an Inngest HMAC-SHA256 signature header (`t=<unix_secs>&s=<hex>`) against `raw_body`.
+/// Enforces a +/- 300 second replay window and constant-time comparison.
+pub fn verify_hmac_signature(signing_key: str, raw_body: str, sig_header: str, now_secs: i64) -> bool {
+    if signing_key.is_empty() || sig_header.is_empty() { return false }
+    let parts = sig_header.split("&")
+    let ts_str = ""
+    let sig_hex = ""
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.starts_with("t=") {
+            ts_str = p[2..p.len()].clone()
+        } else if p.starts_with("s=") {
+            sig_hex = p[2..p.len()].clone()
+        }
+    }
+    if ts_str.is_empty() || sig_hex.is_empty() { return false }
+    let ts_secs = try { std.num.parse_i64(ts_str)? } catch { _ => return false }
+    if ts_secs <= 0 || ts_secs < now_secs - 300 || ts_secs > now_secs + 300 { return false }
+    let expected = sign_request(signing_key, raw_body, ts_secs)
+    let provided = "t=$ts_secs&s=${to_lower_ascii(sig_hex)}"
+    const_time_eq(expected, provided)
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { _ => s }
+}
+
+/// Check admin authentication (`Authorization: Bearer <token>` or `X-Vein-Admin-Token: <token>`).
+/// Fails CLOSED whenever `prod_mode` is true OR a custom `signing_key` is configured and `admin_token` is unset.
+pub fn check_admin_auth(req: view http.Request, admin_token: str, signing_key: str, prod_mode: bool) -> bool {
+    if admin_token.is_empty() {
+        return !prod_mode && is_default_signing_key(signing_key)
+    }
+    let expected_bearer = "Bearer $admin_token"
+    if req_header_ci(req, "authorization", "Authorization") is .Some(h) {
+        if const_time_eq(h.trim(), expected_bearer.clone()) { return true }
+    }
+    if req_header_ci(req, "x-vein-admin-token", "X-Vein-Admin-Token") is .Some(h) {
+        if const_time_eq(h.trim(), admin_token.clone()) { return true }
+    }
+    false
+}
+
+/// Check worker/SDK authentication for `/fn/register`, `/v1/connect/*`, and `/v1/realtime/*`.
+/// Enforced whenever `prod_mode` is true OR `admin_token` is set OR a non-default `signing_key` is set.
+/// Accepts:
+///   1. Valid `VEIN_ADMIN_TOKEN` (Bearer or `X-Vein-Admin-Token`)
+///   2. Valid non-default `VEIN_SIGNING_KEY` via `Authorization: Bearer <key>` or `X-Inngest-Signing-Key` / `X-Vein-Signing-Key`
+///   3. When `allow_hmac` is true AND `raw_body` is non-empty: valid `X-Inngest-Signature` HMAC over `raw_body`
+///      (disabled for GET / empty-body / connect / realtime routes so outbound sync/exec signatures cannot be replayed).
+pub fn check_worker_auth(
+    req: view http.Request,
+    raw_body: str,
+    admin_token: str,
+    signing_key: str,
+    prod_mode: bool,
+    ts_now_ms: i64,
+    allow_hmac: bool,
+) -> bool {
+    let has_custom_key = !is_default_signing_key(signing_key.clone())
+    let auth_required = prod_mode || !admin_token.is_empty() || has_custom_key
+    if !auth_required { return true }
+
+    if !admin_token.is_empty() && check_admin_auth(req, admin_token, signing_key.clone(), prod_mode) {
+        return true
+    }
+
+    if has_custom_key {
+        if allow_hmac && !raw_body.is_empty() {
+            if req_header_ci(req, "x-inngest-signature", "X-Inngest-Signature") is .Some(sig) {
+                if verify_hmac_signature(signing_key.clone(), raw_body, sig, ts_now_ms / 1_000) {
+                    return true
+                }
+            }
+        }
+        let expected_bearer = "Bearer $signing_key"
+        if req_header_ci(req, "authorization", "Authorization") is .Some(h) {
+            if const_time_eq(h.trim(), expected_bearer) { return true }
+        }
+        if req_header_ci(req, "x-inngest-signing-key", "X-Inngest-Signing-Key") is .Some(h) {
+            if const_time_eq(h.trim(), signing_key.clone()) { return true }
+        }
+        if req_header_ci(req, "x-vein-signing-key", "X-Vein-Signing-Key") is .Some(h) {
+            if const_time_eq(h.trim(), signing_key.clone()) { return true }
+        }
+    }
+
+    false
+}
+
+/// Whether an IPv4 address (big-endian u32) is non-global / private / loopback / metadata / CGNAT (RFC 6890).
+pub fn is_private_ipv4(addr: u32) -> bool {
+    let o0: u32 = addr >> 24
+    let o1: u32 = (addr >> 16) & 255u32
+    let o2: u32 = (addr >> 8) & 255u32
+    o0 == 0u32
+        || o0 == 10u32
+        || (o0 == 100u32 && o1 >= 64u32 && o1 <= 127u32)
+        || o0 == 127u32
+        || (o0 == 168u32 && o1 == 63u32 && o2 == 129u32 && (addr & 255u32) == 16u32)
+        || (o0 == 169u32 && o1 == 254u32)
+        || (o0 == 172u32 && o1 >= 16u32 && o1 <= 31u32)
+        || (o0 == 192u32 && o1 == 0u32 && (o2 == 0u32 || o2 == 2u32))
+        || (o0 == 192u32 && o1 == 88u32 && o2 == 99u32)
+        || (o0 == 192u32 && o1 == 168u32)
+        || (o0 == 198u32 && (o1 == 18u32 || o1 == 19u32))
+        || (o0 == 198u32 && o1 == 51u32 && o2 == 100u32)
+        || (o0 == 203u32 && o1 == 0u32 && o2 == 113u32)
+        || o0 >= 224u32
+}
+
+/// Whether an IPv6 address (hi, lo) is non-global: loopback (`::1`), unspecified (`::`),
+/// IPv4-mapped (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`),
+/// ULA (`fc00::/7`, including Fly.io `fdaa::/16`), link-local (`fe80::/10`), site-local (`fec0::/10`),
+/// multicast (`ff00::/8`), and RFC 6890 special-purpose prefixes.
+pub fn is_private_ipv6(hi: u64, lo: u64) -> bool {
+    (hi == 0u64 && (lo >> 32) == 0u64)
+        || (hi == 0u64 && (lo >> 32) == 0x0000_ffffu64)
+        || (hi == 0u64 && (lo >> 32) == 0xffff_0000u64)
+        || (hi == 0x0064_ff9b_0000_0000u64 && (lo >> 32) == 0u64)
+        || (hi >> 16) == 0x0064_ff9b_0001u64
+        || hi == 0x0100_0000_0000_0000u64
+        || (hi >> 32) == 0x2001_0000u64
+        || (hi >> 16) == 0x2001_0002_0000u64
+        || (hi >> 36) == 0x2001_001u64
+        || (hi >> 36) == 0x2001_002u64
+        || (hi >> 32) == 0x2001_0db8u64
+        || (hi >> 48) == 0x2002u64
+        || (hi >> 57) == 0x7eu64
+        || (hi >> 54) == 0x3fau64
+        || (hi >> 54) == 0x3fbu64
+        || (hi >> 56) == 0xffu64
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+/// Detect ambiguous / non-canonical numeric IPv4 hostnames (e.g. octal `0177.0.0.1`,
+/// hex `0x7f.0.0.1`, decimal integer `2130706433`, shorthand `127.1`) that different
+/// URL parsers / DNS resolvers interpret differently (WHATWG vs POSIX).
+priv fn is_non_canonical_numeric_host(host: str) -> bool {
+    if host.is_empty() { return true }
+    // Bracketed IPv6 literals are handled by http.parse_ip
+    if host.starts_with("[") && host.ends_with("]") { return false }
+    let labels = host.split(".")
+    if labels.len() == 0 { return true }
+    let all_numeric_like = true
+    let has_leading_zero = false
+    let has_hex_prefix = false
+    for i in 0..labels.len() {
+        let lbl = labels[i].clone()
+        if lbl.is_empty() { return true }
+        let b = std.bytes.of_str(lbl.clone())
+        if lbl.starts_with("0x") || lbl.starts_with("0X") {
+            if b.len() <= 2 { all_numeric_like = false; continue }
+            let ok_hex = true
+            for j in 2..b.len() {
+                if !is_hex_digit(b[j]) { ok_hex = false; break }
+            }
+            if ok_hex {
+                has_hex_prefix = true
+            } else {
+                all_numeric_like = false
+            }
+        } else {
+            let all_digits = true
+            for j in 0..b.len() {
+                if b[j] < 48u8 || b[j] > 57u8 { all_digits = false; break }
+            }
+            if all_digits {
+                if b.len() > 1 && b[0] == 48u8 {
+                    has_leading_zero = true
+                }
+            } else {
+                all_numeric_like = false
+            }
+        }
+    }
+    if all_numeric_like {
+        // Must be canonical 4-octet decimal IPv4 with no leading zeros or hex prefixes
+        if labels.len() != 4 || has_leading_zero || has_hex_prefix {
+            return true
+        }
+        if http.parse_ip(host) is .None {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate an outbound target URL against `--prod` SSRF policy.
+/// Distinguishes permanent policy blocks (`.PolicyBlocked`) from transient DNS failures (`.ResolveFailed`).
+pub fn check_outbound_url(url: str, prod_mode: bool) -> UrlCheck needs { http.HostLookup } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return UrlCheck.PolicyBlocked { reason: "URL is empty" }
+    }
+    let parsed = try { http.parse_url(trimmed.clone())? } catch {
+        _ => return UrlCheck.PolicyBlocked { reason: "Invalid URL syntax" }
+    }
+    if !prod_mode {
+        return UrlCheck.Allowed
+    }
+    if !(parsed.scheme is .Https) {
+        return UrlCheck.PolicyBlocked { reason: "Production mode requires https:// URLs" }
+    }
+    let host = parsed.host.clone()
+    if host.is_empty() {
+        return UrlCheck.PolicyBlocked { reason: "URL host is empty" }
+    }
+    if is_non_canonical_numeric_host(host.clone()) {
+        return UrlCheck.PolicyBlocked { reason: "Blocked non-canonical numeric host in --prod mode" }
+    }
+    let addrs = try { http.HostLookup.resolve(host.clone())? } catch {
+        _ => return UrlCheck.ResolveFailed { reason: "Failed to resolve target host" }
+    }
+    if addrs.len() == 0 {
+        return UrlCheck.ResolveFailed { reason: "Target host resolved to no addresses" }
+    }
+    for i in 0..addrs.len() {
+        let a = addrs[i].clone()
+        match http.parse_ip(a.clone()) {
+            .None => return UrlCheck.PolicyBlocked { reason: "Target host resolved to invalid IP address" },
+            Option.Some { value: http.Ip.V4 { addr } } => {
+                if is_private_ipv4(addr) {
+                    return UrlCheck.PolicyBlocked { reason: "Blocked private/non-global IPv4 address in --prod mode" }
+                }
+            }
+            Option.Some { value: http.Ip.V6 { hi, lo } } => {
+                if is_private_ipv6(hi, lo) {
+                    return UrlCheck.PolicyBlocked { reason: "Blocked private/non-global IPv6 address in --prod mode" }
+                }
+            }
+        }
+    }
+    UrlCheck.Allowed
+}
+
+/// Convenience wrapper returning `.None` if allowed or `.Some(reason)` if blocked/unresolvable.
+pub fn validate_outbound_url(url: str, prod_mode: bool) -> Option<str> needs { http.HostLookup } {
+    match check_outbound_url(url, prod_mode) {
+        .Allowed => .None
+        .PolicyBlocked { reason } => .Some(reason)
+        .ResolveFailed { reason } => .Some(reason)
+    }
+}
+
+/// Validate that a configured `VEIN_OUTBOUND_PROXY` URL is a valid http:// or https:// URL.
+pub fn validate_proxy_url(proxy_url: str) -> Option<str> {
+    let trimmed = proxy_url.trim()
+    if trimmed.is_empty() { return .None }
+    let _ = try { http.parse_url(trimmed)? } catch {
+        _ => return .Some("Invalid VEIN_OUTBOUND_PROXY URL")
+    }
+    .None
+}
+
+test "security: constant-time eq, hmac verification, and ownership proof" {
+    assert const_time_eq("abc123", "abc123")
+    assert !const_time_eq("abc123", "abc124")
+    assert !const_time_eq("abc", "abcd")
+
+    let key = "signkey-prod-supersecret"
+    let body = "{\"appName\":\"shop\"}"
+    let ts: i64 = 1_700_000_000
+    let sig = sign_request(key.clone(), body.clone(), ts)
+    assert verify_hmac_signature(key.clone(), body.clone(), sig.clone(), ts + 10)
+    assert !verify_hmac_signature(key.clone(), body.clone(), sig.clone(), ts + 600)
+    assert !verify_hmac_signature(key.clone(), "{\"appName\":\"evil\"}", sig.clone(), ts)
+    assert !verify_hmac_signature("wrong-key", body.clone(), sig, ts)
+    // Extreme i64 timestamps must return false without overflow panic
+    assert !verify_hmac_signature(key.clone(), body.clone(), "t=-9223372036854775808&s=0000", ts)
+    assert !verify_hmac_signature(key.clone(), body.clone(), "t=9223372036854775807&s=0000", ts)
+
+    let p1 = compute_ownership_proof(key.clone(), "nonce-1", "https://93.184.216.34/api")
+    let p2 = compute_ownership_proof(key.clone(), "nonce-1", "https://93.184.216.34/other")
+    assert p1.len() == 64
+    assert !const_time_eq(p1, p2)
+}
+
+test "security: SSRF URL, IP, and non-canonical numeric host blocking in prod mode" {
+    provide { http.LiteralLookup } {
+        // Blocked in prod: http://, loopback, RFC1918, metadata, CGNAT, Fly fdaa::/16, IPv6-mapped IPv4, octal/hex/int
+        assert validate_outbound_url("http://93.184.216.34/api/inngest", true).is_some()
+        assert validate_outbound_url("https://127.0.0.1/api/inngest", true).is_some()
+        assert validate_outbound_url("https://0177.0.0.1/api/inngest", true).is_some()
+        assert validate_outbound_url("https://0x7f.0.0.1/api/inngest", true).is_some()
+        assert validate_outbound_url("https://2130706433/api/inngest", true).is_some()
+        assert validate_outbound_url("https://127.1/api/inngest", true).is_some()
+        assert validate_outbound_url("https://10.0.0.5/api/inngest", true).is_some()
+        assert validate_outbound_url("https://172.16.0.1/api/inngest", true).is_some()
+        assert validate_outbound_url("https://192.168.1.10/api/inngest", true).is_some()
+        assert validate_outbound_url("https://169.254.169.254/latest/meta-data/", true).is_some()
+        assert validate_outbound_url("https://100.64.0.1/api/inngest", true).is_some()
+        assert validate_outbound_url("https://[::1]/api/inngest", true).is_some()
+        assert validate_outbound_url("https://[fdaa:0:1234::1]/api/inngest", true).is_some()
+        assert validate_outbound_url("https://[::ffff:127.0.0.1]/api/inngest", true).is_some()
+        assert validate_outbound_url("https://[::ffff:169.254.169.254]/api/inngest", true).is_some()
+
+        // Allowed in prod: public global HTTPS
+        assert validate_outbound_url("https://93.184.216.34/api/inngest", true).is_none()
+
+        // Allowed in dev: local HTTP
+        assert validate_outbound_url("http://127.0.0.1:3000/api/inngest", false).is_none()
+    }
+}

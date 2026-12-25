@@ -55,8 +55,10 @@ priv struct Cli {
     stale_lease_ms: i64,
     @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Monotonic split-brain fencing epoch; 0 disables fencing (env: VEIN_CELL_EPOCH)")
     cell_epoch: u64,
-    @cli.Command(help: "Production mode: enforce SSRF protection (block RFC1918 private IPs) and full fsync")
+    @cli.Command(help: "Production mode: enforce SSRF protection (block RFC1918 private IPs), strict auth, and full fsync")
     prod: bool,
+    @cli.Command(last_wins: true, default: "", value_name: "URL", help: "Outbound HTTP egress proxy URL for webhook/sync calls (env: VEIN_OUTBOUND_PROXY)")
+    outbound_proxy: str,
     @cli.Command(last_wins: true, value_name: "URL", help: "Optional app URL to sync on boot (e.g. http://localhost:3000/api/inngest)")
     app_url: Option<str>,
 }
@@ -87,16 +89,6 @@ priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
     }
 }
 
-priv fn check_admin_auth(req: view http.Request, admin_token: str) -> bool {
-    if admin_token.is_empty() { return true }
-    let expected_bearer = "Bearer $admin_token"
-    if req.header("authorization") is .Some(h) && h == expected_bearer { return true }
-    if req.header("Authorization") is .Some(h) && h == expected_bearer { return true }
-    if req.header("x-vein-admin-token") is .Some(h) && h == admin_token { return true }
-    if req.header("X-Vein-Admin-Token") is .Some(h) && h == admin_token { return true }
-    false
-}
-
 priv fn request_cell_epoch(req: view http.Request) -> Option<str> {
     if req.header("x-vein-cell-epoch") is .Some(v) { return .Some(v) }
     if req.header("X-Vein-Cell-Epoch") is .Some(v) { return .Some(v) }
@@ -119,7 +111,9 @@ priv layer VeinApp(
     event_key: str,
     admin_token: str,
     cell_epoch: u64,
-): http.App needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    prod_mode: bool,
+    outbound_proxy: str,
+): http.App needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_UI)?
         b.add(.Get, "/health", R_HEALTH)?
@@ -186,7 +180,7 @@ priv layer VeinApp(
             R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
-        if is_admin_route && !check_admin_auth(req, admin_token.clone()) {
+        if is_admin_route && !check_admin_auth(req, admin_token.clone(), signing_key.clone(), prod_mode) {
             return with_epoch_header(
                 move json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN>\",\"status\":401}"),
                 cell_epoch,
@@ -200,7 +194,14 @@ priv layer VeinApp(
                     .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
                     .with_header("Access-Control-Allow-Headers", "*")
             }
-            R_UI => html_response(200u16, inspector_html())
+            R_UI => {
+                if prod_mode && admin_token.is_empty() {
+                    json_response(401u16, "{\"error\":\"Unauthorized: VEIN_ADMIN_TOKEN must be set to use Inspector UI in --prod mode\",\"status\":401}")
+                        .with_header("WWW-Authenticate", "Bearer realm=\"Vein Inspector\"")
+                } else {
+                    html_response(200u16, inspector_html())
+                }
+            }
             R_HEALTH | R_HEALTHZ | R_READYZ => {
                 let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     try { st.stats_json()? } catch { _ => "{\"status\":\"error\"}" }
@@ -208,9 +209,6 @@ priv layer VeinApp(
                 json_response(200u16, body)
             }
             R_METRICS => {
-                if !check_admin_auth(req, admin_token.clone()) {
-                    return with_epoch_header(move json_response(401u16, "{\"error\":\"Unauthorized\",\"status\":401}"), cell_epoch)
-                }
                 let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     try { st.metrics_text()? } catch { _ => "vein_up 0\n" }
                 })
@@ -218,9 +216,13 @@ priv layer VeinApp(
                     .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             }
             R_EVENT_INGEST => {
-                if !event_key.is_empty() {
+                if event_key.is_empty() {
+                    if prod_mode {
+                        return with_epoch_header(move json_response(401u16, "{\"error\":\"Unauthorized: VEIN_EVENT_KEY must be set in --prod mode\",\"status\":401}"), cell_epoch)
+                    }
+                } else {
                     let provided = req.param(0) ?? ""
-                    if provided != event_key {
+                    if !const_time_eq(provided, event_key.clone()) {
                         return with_epoch_header(move json_response(401u16, "{\"error\":\"Invalid event key\",\"status\":401}"), cell_epoch)
                     }
                 }
@@ -264,10 +266,47 @@ priv layer VeinApp(
             }
             R_FN_REGISTER | R_FN_REGISTER_POST => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
-                let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.register_app(raw.clone(), ts_now)? } catch { _ => 0u64 }
+                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, true) {
+                    return with_epoch_header(
+                        move json_response(401u16, "{\"error\":\"Unauthorized: provide VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
+                        cell_epoch,
+                    )
+                }
+                let parsed = try { std.json.decode<std.json.Value>(raw.clone())? } catch {
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON registration payload\",\"status\":400}"), cell_epoch)
+                }
+                let app_url = match parsed.get_view("url") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                let app_name = match parsed.get_view("appName") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => ""
+                }
+                if app_url != "connect://" {
+                    if validate_outbound_url(app_url.clone(), prod_mode) is .Some(err_reason) {
+                        return with_epoch_header(
+                            move json_response(403u16, "{\"error\":${json_quote(err_reason)},\"status\":403}"),
+                            cell_epoch,
+                        )
+                    }
+                    if prod_mode {
+                        if verify_app_url_ownership(app_url.clone(), app_name, signing_key.clone(), true, outbound_proxy.clone()) is .Some(err_reason) {
+                            return with_epoch_header(
+                                move json_response(403u16, "{\"error\":${json_quote(err_reason)},\"status\":403}"),
+                                cell_epoch,
+                            )
+                        }
+                    }
+                }
+                let env_hdr = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
+                let reg_res: Option<u64> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { .Some(st.register_app_in_env(raw.clone(), env_hdr.clone(), ts_now)?) } catch { _ => .None }
                 })
-                json_response(200u16, "{\"status\":200,\"registered\":$count}")
+                match reg_res {
+                    .Some(count) => json_response(200u16, "{\"status\":200,\"registered\":$count}")
+                    .None => json_response(500u16, "{\"error\":\"Failed to persist app registration\",\"status\":500}")
+                }
             }
             R_APP_SYNC => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
@@ -281,7 +320,13 @@ priv layer VeinApp(
                 if url.is_empty() {
                     return with_epoch_header(move json_response(400u16, "{\"error\":\"Missing url\"}"), cell_epoch)
                 }
-                let count = sync_app_url(store_lock, url, signing_key.clone())
+                if validate_outbound_url(url.clone(), prod_mode) is .Some(err_reason) {
+                    return with_epoch_header(
+                        move json_response(403u16, "{\"error\":${json_quote(err_reason)},\"status\":403}"),
+                        cell_epoch,
+                    )
+                }
+                let count = sync_app_url(store_lock, url, signing_key.clone(), prod_mode, outbound_proxy.clone())
                 json_response(200u16, "{\"status\":200,\"synced\":$count}")
             }
             R_LIST_APPS => {
@@ -357,18 +402,36 @@ priv layer VeinApp(
             }
             R_CONNECT_POLL => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
+                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                    return with_epoch_header(
+                        move json_response(401u16, "{\"error\":\"Unauthorized: connect poll requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
+                        cell_epoch,
+                    )
+                }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                let proto_ver = match parsed.get_view("protocolVersion") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                if proto_ver < 2 {
+                    return with_epoch_header(
+                        move json_response(426u16, "{\"error\":\"Connect worker must send protocolVersion >= 2 (claimGen support required)\",\"status\":426}"),
+                        cell_epoch,
+                    )
+                }
                 let app_id = match parsed.get_view("appId") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let env_raw = match parsed.get_view("env") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
+                }
+                let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
                 let limit = match parsed.get_view("limit") { .Some(v) => v.as_i64() ?? 16, .None => 16 }
                 let runs = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.claim_connect_runs(app_id.clone(), ts_now, limit)? } catch { _ => [] }
+                    try { st.claim_connect_runs(app_id.clone(), env_filter.clone(), ts_now, limit)? } catch { _ => [] }
                 })
                 let out = std.bytes.Bytes.new()
                 out.push_str("{\"runs\":[")
                 for i in 0..runs.len() {
                     if i > 0 { out.push_str(",") }
                     let r = runs[i].clone()
-                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"payload\":${build_execution_payload(r)}}")
+                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"claimGen\":${r.claim_gen},\"payload\":${build_execution_payload(r, prod_mode)}}")
                 }
                 out.push_str("]}")
                 let body = try { out.to_str()? } catch { _ => "{\"runs\":[]}" }
@@ -376,14 +439,24 @@ priv layer VeinApp(
             }
             R_CONNECT_ACK => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
+                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                    return with_epoch_header(
+                        move json_response(401u16, "{\"error\":\"Unauthorized: connect ack requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
+                        cell_epoch,
+                    )
+                }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
                 let run_id = match parsed.get_view("runId") { .Some(v) => v.as_str() ?? "", .None => "" }
                 let fn_id = match parsed.get_view("fnId") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let env_raw = match parsed.get_view("env") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
+                }
+                let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
+                let claim_gen = match parsed.get_view("claimGen") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
                 let status = (match parsed.get_view("status") { .Some(v) => v.as_i64() ?? 200, .None => 200 }).to_u16()
                 let resp_body = match parsed.get_view("body") { .Some(v) => v.as_str() ?? "null", .None => "null" }
                 let no_retry = match parsed.get_view("noRetry") { .Some(v) => v.as_bool() ?? false, .None => false }
-                let attempt = match parsed.get_view("attempt") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                let max_attempts = match parsed.get_view("maxAttempts") { .Some(v) => v.as_i64() ?? 4, .None => 4 }
                 let headers = http.ClientHeaders.new()
                 if no_retry {
                     let _ = try headers.append("x-inngest-no-retry", "true")
@@ -393,51 +466,72 @@ priv layer VeinApp(
                     headers,
                     body: std.bytes.of_str(resp_body),
                 }
-                let run_rec = RunRecord {
-                    id: run_id,
-                    fn_id,
-                    app_url: "connect://",
-                    event_id: "",
-                    event_json: "{}",
-                    events_json: "[]",
-                    attempt,
-                    max_attempts,
-                    steps_json: "{}",
-                    is_failure_run: false,
-                    parent_run_id: "",
-                    parent_step_id: "",
-                }
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    apply_run_response(mut st, run_rec, synthetic_resp, ts_now)
+                let acked = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    let stored_opt = try { st.get_connect_running_run(run_id.clone(), env_filter.clone(), fn_id.clone(), claim_gen)? } catch { _ => .None }
+                    match stored_opt {
+                        .Some(run_rec) => {
+                            apply_run_response(mut st, run_rec, synthetic_resp, ts_now)
+                            true
+                        }
+                        .None => false
+                    }
                 })
+                if !acked {
+                    return with_epoch_header(
+                        move json_response(404u16, "{\"error\":\"No matching RUNNING connect run found\",\"status\":404}"),
+                        cell_epoch,
+                    )
+                }
                 json_response(200u16, "{\"ok\":true}")
             }
             R_REPLAY_FAILED => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
-                let fn_filter = match (try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }).get_view("functionId") {
+                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                let fn_filter = match parsed.get_view("functionId") {
                     .Some(v) => v.as_str() ?? ""
                     .None => ""
                 }
+                let env_raw = match parsed.get_view("env") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
+                }
+                let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
                 let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.replay_failed_runs(fn_filter.clone(), ts_now)? } catch { _ => 0 }
+                    try { st.replay_failed_runs(env_filter.clone(), fn_filter.clone(), ts_now)? } catch { _ => 0 }
                 })
                 json_response(200u16, "{\"status\":\"replayed\",\"count\":$count}")
             }
             R_BULK_CANCEL => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
-                let fn_id = match (try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }).get_view("functionId") {
+                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                let fn_id = match parsed.get_view("functionId") {
                     .Some(v) => v.as_str() ?? ""
                     .None => ""
                 }
+                let env_raw = match parsed.get_view("env") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
+                }
+                let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
                 let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.cancel_fn_runs(fn_id.clone(), ts_now)? } catch { _ => 0 }
+                    try { st.cancel_fn_runs(env_filter.clone(), fn_id.clone(), ts_now)? } catch { _ => 0 }
                 })
                 json_response(200u16, "{\"status\":\"cancelled\",\"count\":$count}")
             }
             R_RT_PUBLISH => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
+                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                    return with_epoch_header(
+                        move json_response(401u16, "{\"error\":\"Unauthorized: realtime publish requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
+                        cell_epoch,
+                    )
+                }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
                     _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON\"}"), cell_epoch)
+                }
+                let rt_env = match parsed.get_view("env") {
+                    .Some(v) => v.as_str() ?? ""
+                    .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 }
                 let channel = match parsed.get_view("channel") {
                     .Some(v) => v.as_str() ?? "default"
@@ -452,14 +546,21 @@ priv layer VeinApp(
                     .None => "null"
                 }
                 std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.publish_realtime(channel.clone(), topic.clone(), data_json.clone(), ts_now)
+                    let _ = try st.publish_realtime(rt_env.clone(), channel.clone(), topic.clone(), data_json.clone(), ts_now)
                 })
                 json_response(200u16, "{\"ok\":true}")
             }
             R_RT_LIST => {
+                if !check_worker_auth(req, "", admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                    return with_epoch_header(
+                        move json_response(401u16, "{\"error\":\"Unauthorized: realtime messages require VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
+                        cell_epoch,
+                    )
+                }
+                let rt_env = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 let channel = req.param(0) ?? "default"
                 let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_realtime_json(channel.clone(), 0)? } catch { _ => "{\"messages\":[]}" }
+                    try { st.list_realtime_json(rt_env.clone(), channel.clone(), 0)? } catch { _ => "{\"messages\":[]}" }
                 })
                 json_response(200u16, body)
             }
@@ -477,9 +578,11 @@ priv fn worker_loop(
     stale_lease_ms: i64,
     retention_ms: i64,
     do_maintenance: bool,
+    prod_mode: bool,
+    outbound_proxy: str,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     work_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let idle_dur = std.time.Duration { ns: (poll_ms * 1_000_000).to_i64() }
     let hot_dur = std.time.Duration { ns: 1_000_000 }
     let claim_cap = std.num.max(batch_limit, 1u64).to_i64()
@@ -505,7 +608,11 @@ priv fn worker_loop(
                     last_maint_ms = ts
                 }
             }
-            try { st.claim_due_runs(ts, claim_cap)? } catch { _ => [] }
+            if prod_mode && is_default_signing_key(signing_key.clone()) {
+                []
+            } else {
+                try { st.claim_due_runs(ts, claim_cap)? } catch { _ => [] }
+            }
         })
         if due.len() == 0 {
             let cur_gen = std.sync.Shared.with(work_gen, { a => a.load(std.sync.Ordering.Relaxed) })
@@ -520,7 +627,7 @@ priv fn worker_loop(
             }
         } else {
             idle_streak = 0u64
-            execute_batch(store_lock, move due, signing_key.clone(), batch_limit)
+            execute_batch(store_lock, move due, signing_key.clone(), batch_limit, prod_mode, outbound_proxy.clone())
             std.sync.Shared.with(work_gen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
         }
     }
@@ -531,7 +638,6 @@ pub fn main() -> u8 {
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let args = try { cli.parse<Cli>(std.os.args())? } catch {
             cli.Usage { message, .. } => {
@@ -570,6 +676,15 @@ pub fn main() -> u8 {
             env_nonempty("VEIN_ADMIN_TOKEN") ?? ""
         }
         let prod_mode = args.prod || env_bool("VEIN_PROD")
+        let outbound_proxy = if !args.outbound_proxy.is_empty() {
+            args.outbound_proxy.clone()
+        } else {
+            env_nonempty("VEIN_OUTBOUND_PROXY") ?? ""
+        }
+        if validate_proxy_url(outbound_proxy.clone()) is .Some(perr) {
+            std.sys.Stdio.eprintln("vein: invalid outbound proxy '${outbound_proxy}': $perr")
+            return 2u8
+        }
         let sync_mode_val = if args.sync_mode != "normal" {
             args.sync_mode.clone()
         } else {
@@ -622,13 +737,13 @@ pub fn main() -> u8 {
 
         if prod_mode {
             if signing_key == "signkey-test-vein" {
-                std.sys.Stdio.eprintln("vein: WARNING: running in --prod mode with default test signing key! Set VEIN_SIGNING_KEY.")
+                std.sys.Stdio.eprintln("vein: WARNING: running in --prod mode with default test signing key! Set VEIN_SIGNING_KEY (worker routes will fail closed until set).")
             }
             if event_key.is_empty() {
-                std.sys.Stdio.eprintln("vein: WARNING: VEIN_EVENT_KEY is unset; POST /e/{key} accepts any key.")
+                std.sys.Stdio.eprintln("vein: WARNING: VEIN_EVENT_KEY is unset; POST /e/{key} will fail closed (401) in --prod mode.")
             }
             if admin_token.is_empty() {
-                std.sys.Stdio.eprintln("vein: WARNING: VEIN_ADMIN_TOKEN is unset; Inspector UI and /metrics are unauthenticated.")
+                std.sys.Stdio.eprintln("vein: WARNING: VEIN_ADMIN_TOKEN is unset; Inspector UI, /metrics, and /v1/* admin APIs will fail closed (401) in --prod mode.")
             }
         }
 
@@ -643,105 +758,120 @@ pub fn main() -> u8 {
         let stop_shared = std.sync.Shared.new_atomic<bool>(false)
         let work_shared = std.sync.Shared.new_atomic<u64>(0u64)
 
-        if app_url_opt is .Some(url) {
-            let n = sync_app_url(store_shared, url.clone(), signing_key.clone())
-            std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
+        // When VEIN_OUTBOUND_PROXY is unset in --prod, enforce fail-closed SSRF & HTTPS-only
+        // at BOTH the Blood http.ClientFetch (app sync / ownership challenge) AND worker Reactor layers.
+        // When VEIN_OUTBOUND_PROXY is set, allow connecting to the local egress proxy while
+        // `validate_outbound_url` still strictly blocks non-HTTPS and private/loopback target URLs.
+        let use_proxy = !outbound_proxy.is_empty()
+        let transport_allow_http = !prod_mode || use_proxy
+        let transport_allow_priv = !prod_mode || use_proxy
+        let fetch_cfg = http.ClientFetchConfig {
+            allow_http: transport_allow_http,
+            allow_private_ips: transport_allow_priv,
         }
 
         // Cap per-reactor batch at 160 so all 4 kqueue/epoll reactors share large bursts simultaneously (4x160 = 640 in-flight!)
         let per_dispatcher = std.num.min(std.num.max(max_conc / 4u64, 16u64), 160u64)
         let retention_ms = (retention_days * 86_400_000u64).to_i64()
         let sync_label = if full_sync { "FULL" } else { "NORMAL" }
-        let auth_label = if !admin_token.is_empty() { "auth=ON" } else { "auth=OFF" }
+        let auth_label = if !admin_token.is_empty() || prod_mode { "auth=ON" } else { "auth=OFF" }
         let epoch_label = if cell_epoch > 0u64 { " · epoch=$cell_epoch" } else { "" }
-        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+        let proxy_label = if use_proxy { " · proxy=ON" } else { "" }
+        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
         let key_worker = signing_key.clone()
         let poll_worker = poll_ms
-        let allow_priv = !prod_mode
+        let proxy_worker = outbound_proxy.clone()
         let reactor_cfg = http.ClientReactorConfig {
-            allow_http: !prod_mode,
-            allow_private_ips: allow_priv,
+            allow_http: transport_allow_http,
+            allow_private_ips: transport_allow_priv,
             max_conns_per_host: 0u64,
             max_idle_per_host: 256u64,
             max_idle_total: 1024u64,
         }
 
-        scope {
-            // 4 concurrent kqueue/epoll reactor dispatchers (w1 also runs periodic timers, lease reclaim & WAL maintenance)
-            let w1 = fork {
-                provide { http.Client.Reactor(reactor_cfg) } {
-                    let sw = store_shared.share()
-                    let stw = stop_shared.share()
-                    let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, true, stw, whw)
-                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                    std.sync.Shared.release_atomic<bool>(move stw)
-                    std.sync.Shared.release_atomic<u64>(move whw)
-                }
-            }
-            let w2 = fork {
-                provide { http.Client.Reactor(reactor_cfg) } {
-                    let sw = store_shared.share()
-                    let stw = stop_shared.share()
-                    let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw, whw)
-                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                    std.sync.Shared.release_atomic<bool>(move stw)
-                    std.sync.Shared.release_atomic<u64>(move whw)
-                }
-            }
-            let w3 = fork {
-                provide { http.Client.Reactor(reactor_cfg) } {
-                    let sw = store_shared.share()
-                    let stw = stop_shared.share()
-                    let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw, whw)
-                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                    std.sync.Shared.release_atomic<bool>(move stw)
-                    std.sync.Shared.release_atomic<u64>(move whw)
-                }
-            }
-            let w4 = fork {
-                provide { http.Client.Reactor(reactor_cfg) } {
-                    let sw = store_shared.share()
-                    let stw = stop_shared.share()
-                    let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw, whw)
-                    std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                    std.sync.Shared.release_atomic<bool>(move stw)
-                    std.sync.Shared.release_atomic<u64>(move whw)
-                }
+        provide { http.ClientFetch(fetch_cfg) } {
+            if app_url_opt is .Some(url) {
+                let n = sync_app_url(store_shared, url.clone(), signing_key.clone(), prod_mode, outbound_proxy.clone())
+                std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
             }
 
-            provide { VeinApp(store_shared, work_shared, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch) } {
-                let opts = http.ServeOptions { addr: http.ANY_ADDR }
-                let bind_attempts: u64 = 0u64
-                while bind_attempts < 20u64 {
-                    let retry = false
-                    try {
-                        http.serve_with(port, opts, { _ => http.TickAction.Continue })?
-                    } catch {
-                        std.sys.IoError { .. } => {
-                            bind_attempts += 1u64
-                            if bind_attempts < 20u64 {
-                                retry = true
-                            } else {
-                                std.sys.Stdio.eprintln("vein: server stopped (io)")
-                            }
-                        }
-                        _ => std.sys.Stdio.eprintln("vein: route conflict")
+            scope {
+                // 4 concurrent kqueue/epoll reactor dispatchers (w1 also runs periodic timers, lease reclaim & WAL maintenance)
+                let w1 = fork {
+                    provide { http.Client.Reactor(reactor_cfg) } {
+                        let sw = store_shared.share()
+                        let stw = stop_shared.share()
+                        let whw = work_shared.share()
+                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, true, prod_mode, proxy_worker.clone(), stw, whw)
+                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                        std.sync.Shared.release_atomic<bool>(move stw)
+                        std.sync.Shared.release_atomic<u64>(move whw)
                     }
-                    if !retry { break }
-                    let _ = try std.tasks.sleep(std.time.millis(50i64))
                 }
-            }
+                let w2 = fork {
+                    provide { http.Client.Reactor(reactor_cfg) } {
+                        let sw = store_shared.share()
+                        let stw = stop_shared.share()
+                        let whw = work_shared.share()
+                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, prod_mode, proxy_worker.clone(), stw, whw)
+                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                        std.sync.Shared.release_atomic<bool>(move stw)
+                        std.sync.Shared.release_atomic<u64>(move whw)
+                    }
+                }
+                let w3 = fork {
+                    provide { http.Client.Reactor(reactor_cfg) } {
+                        let sw = store_shared.share()
+                        let stw = stop_shared.share()
+                        let whw = work_shared.share()
+                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, prod_mode, proxy_worker.clone(), stw, whw)
+                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                        std.sync.Shared.release_atomic<bool>(move stw)
+                        std.sync.Shared.release_atomic<u64>(move whw)
+                    }
+                }
+                let w4 = fork {
+                    provide { http.Client.Reactor(reactor_cfg) } {
+                        let sw = store_shared.share()
+                        let stw = stop_shared.share()
+                        let whw = work_shared.share()
+                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, prod_mode, proxy_worker.clone(), stw, whw)
+                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                        std.sync.Shared.release_atomic<bool>(move stw)
+                        std.sync.Shared.release_atomic<u64>(move whw)
+                    }
+                }
 
-            std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Relaxed) })
-            std.tasks.Task.join_ok(move w1)
-            std.tasks.Task.join_ok(move w2)
-            std.tasks.Task.join_ok(move w3)
-            std.tasks.Task.join_ok(move w4)
+                provide { VeinApp(store_shared, work_shared, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch, prod_mode, outbound_proxy.clone()) } {
+                    let opts = http.ServeOptions { addr: http.ANY_ADDR }
+                    let bind_attempts: u64 = 0u64
+                    while bind_attempts < 20u64 {
+                        let retry = false
+                        try {
+                            http.serve_with(port, opts, { _ => http.TickAction.Continue })?
+                        } catch {
+                            std.sys.IoError { .. } => {
+                                bind_attempts += 1u64
+                                if bind_attempts < 20u64 {
+                                    retry = true
+                                } else {
+                                    std.sys.Stdio.eprintln("vein: server stopped (io)")
+                                }
+                            }
+                            _ => std.sys.Stdio.eprintln("vein: route conflict")
+                        }
+                        if !retry { break }
+                        let _ = try std.tasks.sleep(std.time.millis(50i64))
+                    }
+                }
+
+                std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Relaxed) })
+                std.tasks.Task.join_ok(move w1)
+                std.tasks.Task.join_ok(move w2)
+                std.tasks.Task.join_ok(move w3)
+                std.tasks.Task.join_ok(move w4)
+            }
         }
 
         std.sync.Shared.release_mutex_with<Store>(move store_shared, { move st => Store.close(move st) })
