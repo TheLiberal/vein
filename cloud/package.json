@@ -1,0 +1,23 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun control-plane/server.ts --local",
+    "check": "tsc --noEmit",
+    "test:edge": "bun build edge-gateway/worker.ts --outdir dist --target browser && node tests/edge.mjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "ipaddr.js": "^2.5.0",
+    "postgres": "^4.3.0",
+    "stripe": "18.5.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "@types/bun": "^1.5.0",
+    "miniflare": "4",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

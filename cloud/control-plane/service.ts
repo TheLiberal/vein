@@ -1,0 +1,220 @@
+import { createHmac } from "node:crypto";
+import type { DB, Query } from "./db";
+import { digest, sign } from "../route";
+export function requireThat(ok: unknown, status = 409): asserts ok {
+  if (!ok) throw new Response(null, { status });
+}
+export const uuid = () => crypto.randomUUID();
+export const isId = (s: string) =>
+  typeof s === "string" &&
+  /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(s);
+export class Service {
+  constructor(
+    readonly db: DB,
+    readonly root: string,
+    readonly signer: string,
+    readonly hosts: Record<string, string>,
+  ) {
+    requireThat(
+      root.length >= 32 && signer.length >= 32 && root !== signer && hosts.iad,
+      500,
+    );
+  }
+  derive(label: string) {
+    return createHmac("sha256", this.root).update(label).digest("hex");
+  }
+  async credit(owner: string, cents: number, reference: string) {
+    requireThat(Number.isSafeInteger(cents) && cents > 0, 400);
+    return this.db.transaction(async (q) => {
+      const rows = await q(
+        "insert into billing_ledger values($1,$2,$3) on conflict do nothing returning reference",
+        [reference, owner, cents],
+      );
+      if (rows.length)
+        await q("update accounts set balance=balance+$2 where id=$1", [
+          owner,
+          cents,
+        ]);
+    });
+  }
+  async provision(owner: string, name: string, operation: string) {
+    requireThat(
+      isId(operation) &&
+        typeof name === "string" &&
+        /^[\w -]{1,48}$/.test(name),
+      400,
+    );
+    const tenant = await this.db.transaction(async (q) => {
+      await q("select id from accounts where id=$1 for update", [owner]);
+      const [prior] = await q(
+        "select * from tenants where owner=$1 and operation=$2",
+        [owner, operation],
+      );
+      if (prior) {
+        requireThat(prior.name === name);
+        return prior.id;
+      }
+      requireThat(
+        (
+          await q(
+            "update accounts set balance=balance-2900 where id=$1 and balance>=2900 returning id",
+            [owner],
+          )
+        ).length,
+        402,
+      );
+      const id = uuid();
+      await q("insert into billing_ledger values($1,$2,-2900)", [
+        "reserve:" + id,
+        owner,
+      ]);
+      await q("insert into tenants values($1,$2,$3,$4)", [
+        id,
+        owner,
+        name,
+        operation,
+      ]);
+      await q("insert into epochs values($1,1,'iad')", [id]);
+      await q("insert into cell_placement values($1,1)", [id]);
+      await q(
+        "insert into audit_log(owner,action,subject) values($1,'provision',$2)",
+        [owner, id],
+      );
+      return id;
+    });
+    return { tenant, token: await this.snapshot(tenant) };
+  }
+  async snapshot(id: string) {
+    const [r] = await this.db.query(
+      `select t.credential_version version,p.epoch,e.host,
+ coalesce(json_agg(k.digest) filter(where k.digest is not null),'[]') keys
+ from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch)
+ left join api_keys k on k.tenant=t.id and k.revoked_at is null where t.id=$1
+ group by t.id,p.epoch,e.host`,
+      [id],
+    );
+    requireThat(r, 404);
+    return sign(
+      {
+        tenant: id,
+        version: r.version,
+        epoch: r.epoch,
+        keys: r.keys,
+        origin: this.hosts[r.host],
+        expires: Date.now() + 30000,
+      },
+      this.signer,
+    );
+  }
+  async changeKey(
+    owner: string,
+    id: string,
+    revoke?: string,
+    invalidate?: (version: number) => Promise<void>,
+  ) {
+    return this.db.transaction(async (q) => {
+      const [t] = await q(
+        "select * from tenants where id=$1 and owner=$2 for update",
+        [id, owner],
+      );
+      requireThat(t, 404);
+      const keyId = revoke ?? uuid();
+      const key = id + "." + this.derive("api:" + keyId);
+      if (revoke !== undefined) {
+        requireThat(isId(revoke), 400);
+        const [old] = await q(
+          "select revoked_at from api_keys where tenant=$1 and id=$2",
+          [id, keyId],
+        );
+        requireThat(old, 404);
+        if (old.revoked_at) return { version: t.credential_version };
+        // Advance the journal floor before committing. A failed push leaves an explicitly retryable operation.
+        await invalidate?.(t.credential_version + 1);
+        await q("update api_keys set revoked_at=now() where id=$1", [keyId]);
+      } else {
+        const [n] = await q(
+          "select count(*) n from api_keys where tenant=$1 and revoked_at is null",
+          [id],
+        );
+        requireThat(n.n < 32);
+        await q("insert into api_keys values($1,$2,$3,$4)", [
+          keyId,
+          id,
+          await digest(key),
+          t.credential_version + 1,
+        ]);
+      }
+      await q(
+        "update tenants set credential_version=credential_version+1 where id=$1",
+        [id],
+      );
+      await q("insert into audit_log(owner,action,subject) values($1,$2,$3)", [
+        owner,
+        revoke ? "revoke" : "issue",
+        keyId,
+      ]);
+      return {
+        version: t.credential_version + 1,
+        key: revoke ? undefined : key,
+        keyId,
+      };
+    });
+  }
+  async locked(q: Query, id: string) {
+    const [r] = await q(
+      `select p.epoch,e.host,t.credential_version version from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 for update of t,p`,
+      [id],
+    );
+    requireThat(r, 404);
+    return r;
+  }
+  async promote(id: string, epoch: number, host: string, version: number) {
+    requireThat(Object.hasOwn(this.hosts, host), 400);
+    return this.db.transaction(async (q) => {
+      const r = await this.locked(q, id);
+      requireThat(epoch === r.epoch && version === r.version);
+      requireThat(
+        !(
+          await q(
+            "select 1 from leases where tenant=$1 and expires>clock_timestamp()",
+            [id],
+          )
+        ).length,
+      );
+      await q("insert into epochs values($1,$2,$3)", [id, epoch + 1, host]);
+      await q(
+        "update cell_placement set epoch=$2,backup_at=null where tenant=$1",
+        [id, epoch + 1],
+      );
+      await q(
+        "insert into audit_log(owner,action,subject) values($1,'promote',$2)",
+        [host, id],
+      );
+      return epoch + 1;
+    });
+  }
+  async heartbeat(id: string, host: string, epoch: number, session: string) {
+    requireThat(isId(session), 400);
+    return this.db.transaction(async (q) => {
+      const r = await this.locked(q, id);
+      requireThat(r.host === host && r.epoch === epoch);
+      const [lease] = await q(
+        `insert into leases values($1,$2,$3,clock_timestamp()+interval '15 seconds')
+ on conflict(tenant) do update set epoch=excluded.epoch,session=excluded.session,expires=excluded.expires
+ where leases.epoch<excluded.epoch or (leases.session=excluded.session and leases.expires>clock_timestamp())
+ returning epoch`,
+        [id, epoch, session],
+      );
+      requireThat(lease);
+      const secret = (role: string) => this.derive(role + ":" + id);
+      return {
+        epoch,
+        version: r.version,
+        signing: secret("signing"),
+        event: secret("event"),
+        admin: secret("admin"),
+        lineage: secret("lineage"),
+      };
+    });
+  }
+}

@@ -1,0 +1,66 @@
+const bytes = new TextEncoder();
+export const digest = async (s: string) =>
+  Array.from(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes.encode(s))),
+    (x) => x.toString(16).padStart(2, "0"),
+  ).join("");
+export type Route = {
+  tenant: string;
+  version: number;
+  epoch: number;
+  origin: string;
+  keys: string[];
+  expires: number;
+};
+async function key(secret: string) {
+  if (secret.length < 32) throw Error("missing route secret");
+  return crypto.subtle.importKey(
+    "raw",
+    bytes.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+}
+export async function sign(route: Route, secret: string) {
+  const data = btoa(JSON.stringify(route));
+  return (
+    data +
+    "." +
+    btoa(
+      String.fromCharCode(
+        ...new Uint8Array(
+          await crypto.subtle.sign(
+            "HMAC",
+            await key(secret),
+            bytes.encode(data),
+          ),
+        ),
+      ),
+    )
+  );
+}
+export async function verify(
+  token: string,
+  tenant: string,
+  secret: string,
+): Promise<Route> {
+  const [data, mac] = token.split(".");
+  if (
+    !(await crypto.subtle.verify(
+      "HMAC",
+      await key(secret),
+      Uint8Array.from(atob(mac), (x) => x.charCodeAt(0)),
+      bytes.encode(data),
+    ))
+  )
+    throw Error("bad signature");
+  const r = JSON.parse(atob(data));
+  if (
+    r.tenant !== tenant ||
+    !(r.expires > Date.now() && r.expires <= Date.now() + 60000) ||
+    new URL(r.origin).protocol !== "https:"
+  )
+    throw Error("invalid route");
+  return r;
+}

@@ -1,0 +1,85 @@
+import { Miniflare, Response } from "miniflare";
+import { sign, digest } from "../route.ts";
+import assert from "node:assert/strict";
+const tenant = crypto.randomUUID(),
+  key = tenant + "." + "a".repeat(64),
+  secret = crypto.randomUUID();
+let epoch = 1,
+  keys = [await digest(key)],
+  version = 1;
+const received = [];
+const mf = new Miniflare({
+  modules: true,
+  scriptPath: "dist/worker.js",
+  compatibilityDate: "2026-06-01",
+  durableObjects: { JOURNAL: { className: "Journal", useSQLite: true } },
+  bindings: {
+    DIRECTORY: "https://dir.test",
+    EDGE_TOKEN: secret,
+    ROUTE_SECRET: secret,
+    CELL_TOKEN: secret,
+  },
+  outboundService: async (req) => {
+    if (new URL(req.url).hostname === "dir.test")
+      return Response.json({
+        token: await sign(
+          {
+            tenant,
+            epoch,
+            keys,
+            version,
+            origin: "https://host.test",
+            expires: Date.now() + 25000,
+          },
+          secret,
+        ),
+      });
+    received.push([
+      req.headers.get("x-vein-cell-epoch"),
+      (await req.json()).id,
+    ]);
+    if (epoch === 1) {
+      epoch = 2;
+      return new Response(null, { status: 421 });
+    }
+    return new Response(null, { status: 200 });
+  },
+});
+async function send(path, body) {
+  const res = await mf.dispatchFetch("https://api.test/" + path, {
+    method: "POST",
+    headers: { authorization: "Bearer " + secret },
+    body: JSON.stringify(body),
+  });
+  await res.text();
+  return res.status;
+}
+async function wait(count) {
+  for (let i = 0; i < 100 && received.length < count; i++)
+    await new Promise((r) => setTimeout(r, 50));
+  assert.equal(received.length, count);
+}
+try {
+  const path = "e/" + key,
+    body = [{ name: "created", id: "order-1" }];
+  assert.equal(await send(path, body), 202);
+  await wait(2);
+  assert.deepEqual(received, [
+    ["1", "order-1"],
+    ["2", "order-1"],
+  ]);
+  assert.equal(await send(path, body), 202);
+  assert.equal(await send(path, [{ name: "changed", id: "order-1" }]), 409);
+  assert.equal(await send("replay", { tenant, after: 0 }), 200);
+  await wait(3);
+  keys = [];
+  version++;
+  assert.equal(await send("invalidate", { tenant, version }), 200);
+  assert.equal(await send(path, body), 401);
+  assert.equal(await send(path, "x".repeat(100000)), 413);
+  console.log(
+    "Worker journal, epoch retry, replay, revocation and payload limits passed",
+  );
+} finally {
+  await mf.dispose();
+}
