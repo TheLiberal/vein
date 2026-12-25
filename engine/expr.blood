@@ -66,7 +66,8 @@ pub fn json_val_to_key_str(v: std.json.Value) -> str {
 }
 
 /// Strip matching outer parentheses if they wrap the entire expression.
-priv fn strip_outer_parens(raw: str) -> str {
+priv fn strip_outer_parens(raw: str, level: u64) -> str fails { std.Malformed } {
+    if level >= 64 { fail std.Malformed { at: level } }
     let s = raw.trim()
     if s.len() < 2 { return s }
     let bytes = std.bytes.of_str(s)
@@ -91,7 +92,7 @@ priv fn strip_outer_parens(raw: str) -> str {
         }
     }
     if depth == 0 {
-        strip_outer_parens(s[1..(s.len() - 1)].clone())
+        strip_outer_parens(s[1..(s.len() - 1)].clone(), level + 1)?
     } else {
         s
     }
@@ -144,7 +145,12 @@ priv fn find_top_op1(s: str, target: u8) -> Option<u64> {
 
 /// Evaluate a CEL expression to a string value (used for concurrency keys, debounce keys, idempotency, etc.).
 pub fn eval_expr_str(expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> str {
-    let s = strip_outer_parens(expr)
+    eval_expr_str_at(0, expr, event_val, async_val) ?? ""
+}
+
+priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> str fails { std.Malformed } {
+    if depth >= 64 { fail std.Malformed { at: depth } }
+    let s = strip_outer_parens(expr, depth)?
     if s.is_empty() { return "" }
 
     // Ternary: cond ? a : b
@@ -154,10 +160,10 @@ pub fn eval_expr_str(expr: str, event_val: std.json.Value, async_val: Option<std
         if find_top_op1(rest.clone(), 58u8) is .Some(c_pos) {
             let then_part: view str = rest[0..c_pos]
             let else_part: view str = rest[(c_pos + 1)..rest.len()]
-            if eval_expr_bool(cond_part.clone(), event_val, async_val) {
-                return eval_expr_str(then_part.clone(), event_val, async_val)
+            if eval_expr_bool_at(depth + 1, cond_part.clone(), event_val, async_val)? {
+                return eval_expr_str_at(depth + 1, then_part.clone(), event_val, async_val)?
             } else {
-                return eval_expr_str(else_part.clone(), event_val, async_val)
+                return eval_expr_str_at(depth + 1, else_part.clone(), event_val, async_val)?
             }
         }
     }
@@ -166,8 +172,8 @@ pub fn eval_expr_str(expr: str, event_val: std.json.Value, async_val: Option<std
     if find_top_op1(s, 43u8) is .Some(plus_pos) {
         let lhs: view str = s[0..plus_pos]
         let rhs: view str = s[(plus_pos + 1)..s.len()]
-        let out = eval_expr_str(lhs.clone(), event_val, async_val)
-        out.push(eval_expr_str(rhs.clone(), event_val, async_val))
+        let out = eval_expr_str_at(depth + 1, lhs.clone(), event_val, async_val)?
+        out.push(eval_expr_str_at(depth + 1, rhs.clone(), event_val, async_val)?)
         return out
     }
 
@@ -197,62 +203,67 @@ pub fn eval_expr_str(expr: str, event_val: std.json.Value, async_val: Option<std
 
 /// Evaluate a CEL boolean expression (used for trigger `if`, `cancelOn.if`, `waitForEvent.if`).
 pub fn eval_expr_bool(expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> bool {
-    let s = strip_outer_parens(expr)
+    eval_expr_bool_at(0, expr, event_val, async_val) ?? false
+}
+
+priv fn eval_expr_bool_at(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> bool fails { std.Malformed } {
+    if depth >= 64 { fail std.Malformed { at: depth } }
+    let s = strip_outer_parens(expr, depth)?
     if s.is_empty() { return true }
 
     // Logical OR: ||
     if find_top_op2(s, 124u8, 124u8) is .Some(pos) {
         let lhs: view str = s[0..pos]
         let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_bool(lhs.clone(), event_val, async_val) || eval_expr_bool(rhs.clone(), event_val, async_val)
+        return eval_expr_bool_at(depth + 1, lhs.clone(), event_val, async_val)? || eval_expr_bool_at(depth + 1, rhs.clone(), event_val, async_val)?
     }
 
     // Logical AND: &&
     if find_top_op2(s, 38u8, 38u8) is .Some(pos) {
         let lhs: view str = s[0..pos]
         let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_bool(lhs.clone(), event_val, async_val) && eval_expr_bool(rhs.clone(), event_val, async_val)
+        return eval_expr_bool_at(depth + 1, lhs.clone(), event_val, async_val)? && eval_expr_bool_at(depth + 1, rhs.clone(), event_val, async_val)?
     }
 
     // Equality: ==
     if find_top_op2(s, 61u8, 61u8) is .Some(pos) {
         let lhs: view str = s[0..pos]
         let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_str(lhs.clone(), event_val, async_val) == eval_expr_str(rhs.clone(), event_val, async_val)
+        return eval_expr_str_at(depth + 1, lhs.clone(), event_val, async_val)? == eval_expr_str_at(depth + 1, rhs.clone(), event_val, async_val)?
     }
 
     // Inequality: !=
     if find_top_op2(s, 33u8, 61u8) is .Some(pos) {
         let lhs: view str = s[0..pos]
         let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_str(lhs.clone(), event_val, async_val) != eval_expr_str(rhs.clone(), event_val, async_val)
+        return eval_expr_str_at(depth + 1, lhs.clone(), event_val, async_val)? != eval_expr_str_at(depth + 1, rhs.clone(), event_val, async_val)?
     }
 
     // Numeric comparisons: >=, <=, >, <
     if find_top_op2(s, 62u8, 61u8) is .Some(pos) {
-        let l = try { std.num.parse_f64(eval_expr_str(s[0..pos].clone(), event_val, async_val))? } catch { _ => 0.0 }
-        let r = try { std.num.parse_f64(eval_expr_str(s[(pos + 2)..s.len()].clone(), event_val, async_val))? } catch { _ => 0.0 }
+        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
+        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 2)..s.len()].clone(), event_val, async_val)?) ?? 0.0
         return l >= r
     }
     if find_top_op2(s, 60u8, 61u8) is .Some(pos) {
-        let l = try { std.num.parse_f64(eval_expr_str(s[0..pos].clone(), event_val, async_val))? } catch { _ => 0.0 }
-        let r = try { std.num.parse_f64(eval_expr_str(s[(pos + 2)..s.len()].clone(), event_val, async_val))? } catch { _ => 0.0 }
+        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
+        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 2)..s.len()].clone(), event_val, async_val)?) ?? 0.0
         return l <= r
     }
     if find_top_op1(s, 62u8) is .Some(pos) {
-        let l = try { std.num.parse_f64(eval_expr_str(s[0..pos].clone(), event_val, async_val))? } catch { _ => 0.0 }
-        let r = try { std.num.parse_f64(eval_expr_str(s[(pos + 1)..s.len()].clone(), event_val, async_val))? } catch { _ => 0.0 }
+        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
+        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 1)..s.len()].clone(), event_val, async_val)?) ?? 0.0
         return l > r
     }
     if find_top_op1(s, 60u8) is .Some(pos) {
-        let l = try { std.num.parse_f64(eval_expr_str(s[0..pos].clone(), event_val, async_val))? } catch { _ => 0.0 }
-        let r = try { std.num.parse_f64(eval_expr_str(s[(pos + 1)..s.len()].clone(), event_val, async_val))? } catch { _ => 0.0 }
+        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
+        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 1)..s.len()].clone(), event_val, async_val)?) ?? 0.0
         return l < r
     }
 
     // Logical NOT: !
     if s.starts_with("!") {
-        return !eval_expr_bool(s[1..s.len()].clone(), event_val, async_val)
+        return !eval_expr_bool_at(depth + 1, s[1..s.len()].clone(), event_val, async_val)?
     }
 
     // has(path)
@@ -268,7 +279,7 @@ pub fn eval_expr_bool(expr: str, event_val: std.json.Value, async_val: Option<st
     if s == "false" { return false }
 
     // Truthy path lookup
-    let val = eval_expr_str(s, event_val, async_val)
+    let val = eval_expr_str_at(depth + 1, s, event_val, async_val)?
     !val.is_empty() && val != "false" && val != "0"
 }
 

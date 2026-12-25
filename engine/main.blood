@@ -213,7 +213,7 @@ priv layer VeinApp(
         }
         let ts_now = now_ms()
         let is_admin_route = match req.route_id {
-            R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+            R_CONNECT_ACK | R_CONNECT_POLL | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
         if is_admin_route && !check_admin_auth(req, admin_token.clone()) {
@@ -587,11 +587,13 @@ priv layer VeinApp(
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
                 let supports_claim_tokens = match parsed.get_view("claimTokens") { .Some(v) => v.as_bool() ?? false, .None => false }
                 let supports_lease_token = match parsed.get_view("supportsLeaseToken") { .Some(v) => v.as_bool() ?? false, .None => false }
-                let supports_token = supports_lease_token || supports_claim_tokens
+                if !supports_lease_token && !supports_claim_tokens {
+                    return with_epoch_header(move json_response(426u16, "{\"error\":\"Connect requires claimTokens or supportsLeaseToken\",\"status\":426}"), cell_epoch)
+                }
                 let app_id = match parsed.get_view("appId") { .Some(v) => v.as_str() ?? "", .None => "" }
                 let limit = match parsed.get_view("limit") { .Some(v) => v.as_i64() ?? 16, .None => 16 }
                 let runs_res: Result<Vec<RunRecord>, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.claim_connect_runs(app_id.clone(), 0, limit, supports_token)? }
+                    try { st.claim_connect_runs(app_id.clone(), 0, limit)? }
                 })
                 let runs: Vec<RunRecord> = match runs_res {
                     .Ok(v) => v
@@ -603,8 +605,8 @@ priv layer VeinApp(
                 for i in 0..runs.len() {
                     if i > 0 { out.push_str(",") }
                     let r = runs[i].clone()
-                    let ct = "${r.lease_token}"
-                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"leaseToken\":${r.lease_token},\"claimToken\":${json_quote(ct)},\"payload\":${build_execution_payload(r)}}")
+                    let ct = "${r.claim_gen}"
+                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"claimGen\":${r.claim_gen},\"leaseToken\":${r.claim_gen},\"claimToken\":${json_quote(ct)},\"payload\":${build_execution_payload(r)}}")
                 }
                 out.push_str("]}")
                 let body = try { out.to_str()? } catch { _ => "{\"runs\":[]}" }
@@ -645,14 +647,14 @@ priv layer VeinApp(
                     }
                     .None => "null"
                 }
-                let req_lease_token = match parsed.get_view("leaseToken") {
+                let generation = match parsed.get_view("claimGen") {
                     .Some(v) => v.as_i64() ?? 0
-                    .None => match parsed.get_view("claimToken") {
-                        .Some(cv) => match cv.as_str() {
-                            .Some(cs) => std.num.parse_i64(cs) ?? 0
+                    .None => match parsed.get_view("leaseToken") {
+                        .Some(v) => v.as_i64() ?? 0
+                        .None => match parsed.get_view("claimToken") {
+                            .Some(v) => std.num.parse_i64(v.as_str() ?? "") ?? 0
                             .None => 0
                         }
-                        .None => 0
                     }
                 }
                 let headers = http.ClientHeaders.new()
@@ -670,78 +672,23 @@ priv layer VeinApp(
                 }
                 // Return codes: 0 = accepted, 1 = stale/invalid lease (409), 2 = storage failure (503)
                 let outcome: i64 = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let ack_ts = now_ms()
-                    match (try st.get_running_run_record(run_id.clone())) {
-                        .Err(_) => 2
-                        .Ok(.None) => 1
-                        .Ok(.Some(rec)) => {
-                            if rec.finish_deadline_ms > 0 && ack_ts >= rec.finish_deadline_ms {
-                                match (try st.tick_timers(ack_ts)) {
-                                    .Ok(()) => 1
-                                    .Err(_) => 2
-                                }
-                            } else {
-                                let valid = if req_lease_token > 0 {
-                                    req_lease_token == rec.lease_token
-                                } else if !rec.token_required && !rec.reclaimed {
-                                    if status == 206u16 && rec.steps_json != "{}" {
-                                        let dup_206 = match (try { std.json.decode<std.json.Value>(resp_body.clone())? } catch { _ => std.json.Value.Null }) {
-                                            .List { items: ops } => {
-                                                if ops.len() > 0u64 {
-                                                    let cur_steps = try { std.json.decode<std.json.Value>(rec.steps_json.clone())? } catch { _ => std.json.Value.Null }
-                                                    let all_seen = true
-                                                    for oi in 0..ops.len() {
-                                                        let sid = match ops[oi].get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
-                                                        if sid.is_empty() || cur_steps.get_view(sid).is_none() {
-                                                            all_seen = false
-                                                            break
-                                                        }
-                                                    }
-                                                    all_seen
-                                                } else {
-                                                    false
-                                                }
-                                            }
-                                            _ => false
-                                        }
-                                        !dup_206
-                                    } else {
-                                        true
-                                    }
-                                } else {
-                                    false
-                                }
-                                if valid {
-                                    let synthetic_resp = http.ClientResponse {
-                                        status,
-                                        headers: headers.clone(),
-                                        body: std.bytes.of_str(resp_body.clone()),
-                                    }
-                                    let saved_waiters = st.active_waiters
-                                    if (try st.begin_tx()) is .Err(_) {
-                                        2
-                                    } else {
-                                        let applied = apply_run_response(mut st, rec, synthetic_resp, ack_ts)
-                                        if applied {
-                                            match (try st.commit_tx()) {
-                                                .Ok(()) => 0
-                                                .Err(_) => {
-                                                    st.rollback_if_in_tx()
-                                                    st.active_waiters = saved_waiters
-                                                    2
-                                                }
-                                            }
-                                        } else {
-                                            st.rollback_if_in_tx()
-                                            st.active_waiters = saved_waiters
-                                            2
-                                        }
-                                    }
-                                } else {
-                                    1
-                                }
-                            }
+                    let result = try st.with_tx<i64>({ mut tx =>
+                        let .Some(rec) = tx.get_running_run_record(run_id.clone())? else { return 1 }
+                        if generation <= 0 || generation != rec.claim_gen { return 1 }
+                        let ack_ts = now_ms()
+                        if rec.finish_deadline_ms > 0 && ack_ts >= rec.finish_deadline_ms { return 3 }
+                        let response = http.ClientResponse {
+                            status,
+                            headers: headers.clone(),
+                            body: std.bytes.of_str(resp_body.clone()),
                         }
+                        if !apply_run_response(mut tx, rec, response, ack_ts) { fail bsqlite.Error.Usage }
+                        0
+                    })
+                    match result {
+                        .Err(_) => 2
+                        .Ok(3) => if (try st.tick_timers(now_ms())).is_ok() { 1 } else { 2 }
+                        .Ok(code) => code
                     }
                 })
                 if outcome == 0 {

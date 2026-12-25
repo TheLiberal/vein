@@ -1,0 +1,214 @@
+namespace vein
+
+// Two parent claims, one replay, and one optional invoked child. Generation
+// advances also on invalidation, so it is distinct from the claim budget.
+@derive(Copy, Eq, Hash, Show)
+priv struct LeaseState {
+    status: RunStatus = .Queued,
+    generation: i64 = 0,
+    claims: i64 = 0,
+    replayed: bool = false,
+    waiter: bool = false,
+    child: Option<RunStatus> = .None,
+    writer: i64 = 0,
+    attempt: i64 = 0,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Action { Claim, Reclaim, LateResponse, Complete, Retry, Cancel, Replay, WaitForEvent, InvokeChild, Tick, ChildDone }
+
+priv struct LeaseModel { stale_writes: bool = false, leak_waiter: bool = false }
+
+priv fn terminal(status: RunStatus) -> bool {
+    status == .Completed || status == .Cancelled || status == .Failed
+}
+
+impl verify.Model<LeaseState, Action> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) { out.push(LeaseState {}) }
+
+    fn actions(_m: Self, s: LeaseState, mut out: Vec<Action>) {
+        if s.status == .Queued { out.push(.Claim) }
+        if s.status == .Running {
+            out.push(.Complete)
+            if s.claims < 2 {
+                out.push(.Reclaim)
+                out.push(.Retry)
+                out.push(.WaitForEvent)
+                out.push(.InvokeChild)
+            }
+        }
+        if s.generation > 1 { out.push(.LateResponse) }
+        if !terminal(s.status) { out.push(.Cancel) }
+        if s.claims < 2 && !s.replayed { out.push(.Replay) }
+        if s.waiter { out.push(.Tick) }
+        if s.child == .Some(.Queued) { out.push(.ChildDone) }
+    }
+
+    fn step(m: Self, s: LeaseState, a: Action) -> Option<LeaseState> {
+        let n = s
+        match a {
+            .Claim => {
+                n.generation = s.generation + 1
+                n.claims = s.claims + 1
+                n.status = .Running
+            }
+            .Reclaim => { n.status = .Queued; n.generation = s.generation + 1 }
+            .Complete => { n.status = .Completed; n.writer = s.generation }
+            .LateResponse => {
+                if m.stale_writes && s.status == .Running {
+                    n.status = .Completed
+                    n.writer = s.generation - 1
+                }
+            }
+            .Retry => { n.status = .Queued; n.attempt = s.attempt + 1 }
+            .Cancel => {
+                n.status = .Cancelled
+                n.generation = s.generation + 1
+                if !m.leak_waiter { n.waiter = false }
+            }
+            .Replay => {
+                n.status = .Queued
+                n.generation = s.generation + 1
+                n.writer = 0
+                n.attempt = 0
+                n.replayed = true
+                n.waiter = false
+                if s.child == .Some(.Queued) { n.child = .Some(.Cancelled) }
+            }
+            .WaitForEvent => { n.status = .Waiting; n.waiter = true }
+            .InvokeChild => { n.status = .Waiting; n.child = .Some(.Queued) }
+            .Tick => { n.status = .Queued; n.waiter = false }
+            .ChildDone => {
+                n.child = .Some(.Completed)
+                if s.status == .Waiting { n.status = .Queued }
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.status == .Completed && (s.writer != s.generation || s.writer == 0) {
+            broken.push(verify.FailureId.invariant("owner", .Custom("stale completion")))
+        }
+        if (s.status == .Waiting) != (s.waiter || s.child == .Some(.Queued) && !terminal(s.status)) {
+            broken.push(verify.FailureId.invariant("wait", .Custom("orphaned wait")))
+        }
+    }
+}
+
+impl verify.Temporal<LeaseState, Action, bool, u8> for LeaseModel {
+    fn holds(_m: Self, _p: bool, s: LeaseState) -> bool {
+        terminal(s.status) && s.child != .Some(.Queued)
+    }
+    fn law(_m: Self, a: Action) -> Option<u8> {
+        match a {
+            .Claim => .Some(0)
+            .Tick => .Some(1)
+            .Reclaim => .Some(2)
+            .Complete => .Some(3)
+            .ChildDone => .Some(4)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.EventuallyAlways { pred: true })
+        for i in 0..5 { fair.push(.Weak { law: i.to_u8() }) }
+    }
+}
+
+test "bounded lease safety, fair termination and mutation witnesses" {
+    let spec = verify.spec<LeaseModel, LeaseState, Action>(LeaseModel {})
+    let graph = spec.explore(.{ name: "leases" })
+    assert graph.is_exhausted()
+    spec.liveness(graph, .{ name: "bounded termination" })
+    let stale = verify.spec<LeaseModel, LeaseState, Action>(LeaseModel { stale_writes: true })
+    let leak = verify.spec<LeaseModel, LeaseState, Action>(LeaseModel { leak_waiter: true })
+    verify.breaks("no fence", stale.try_explore(.{}).verdict, op: .Some("owner")).assert_caught()
+    verify.breaks("no cleanup", leak.try_explore(.{}).verdict, op: .Some("wait")).assert_caught()
+}
+
+// Replay a shortest path plus one outgoing edge. Including the edge covers
+// self loops (notably stale ACKs) which never appear in shortest paths.
+priv fn replay_trace(trace: [Action])
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.r#test.Asserts }
+    fails { bsqlite.Error, std.json.Bad }
+{
+    let st = Store.open_memory()?
+    defer Store.close(move st)
+    let _ = st.register_app(TEST_APP, 1000)?
+    let _ = st.ingest_single_event(std.json.decode<std.json.Value>(START_EVENT)?, 1000)?
+    let root = cell_str(st.db.query_params("SELECT id FROM runs", [])?, 0, 0)
+    let lease: Option<RunRecord> = .None
+    let expected = LeaseState {}
+    for i in 0..trace.len() {
+        let now = 2000 + i.to_i64() * 1000
+        let a = trace[i]
+        match a {
+            .Claim => {
+                let runs = st.claim_due_runs(now, 1)?
+                assert runs.len() == 1 && runs[0].id == root
+                lease = .Some(runs[0].clone())
+            }
+            .Reclaim => { assert st.reclaim_stale_runs(now, 100)? == 1 }
+            .LateResponse => { assert !st.complete_run(root, expected.generation - 1, "false", now)? }
+            .Complete => { assert st.complete_run(root, expected.generation, "true", now)? }
+            .Retry => {
+                if lease is .Some(run) {
+                    assert st.retry_or_fail_run(run, "again", false, 1, now)?
+                } else { assert false }
+            }
+            .Cancel => { assert st.cancel_run(root, now)? == 1 }
+            .Replay => { assert st.replay_run(root, now)? }
+            .WaitForEvent => { assert st.wait_for_event_with_steps(root, expected.generation, "{}", "event", "go", "", now + 1, now)? }
+            .InvokeChild => { assert st.invoke_child_with_steps(root, expected.generation, "{}", "invoke", "job", "{}", now)? }
+            .Tick => st.tick_timers(now)?
+            .ChildDone => {
+                let runs = st.claim_due_runs(now, 1)?
+                assert runs.len() == 1 && runs[0].id != root
+                assert st.complete_run(runs[0].id, runs[0].claim_gen, "true", now)?
+            }
+        }
+        let .Some(next) = verify.Model.step(LeaseModel {}, expected, a) else { fail bsqlite.Error.Usage }
+        expected = next
+        let rows = st.db.query_params("SELECT status, claim_gen, replay_count, attempt, claimed_at_ms, output_json, waiting_child_id FROM runs WHERE id = ?", [txt(root)])?
+        assert rows.rows.len() == 1
+        assert cell_str(rows, 0, 0) == expected.status.to_db_str()
+        assert cell_i64(rows, 0, 1) == expected.generation
+        assert (cell_i64(rows, 0, 2) > 0) == expected.replayed
+        assert cell_i64(rows, 0, 3) == expected.attempt
+        assert (cell_i64(rows, 0, 4) > 0) == (expected.status == .Running)
+        assert cell_str(rows, 0, 5) == (if expected.writer > 0 { "true" } else { "null" })
+        assert !cell_str(rows, 0, 6).is_empty() == (expected.status == .Waiting && !expected.waiter)
+        let waits = st.db.query_params("SELECT run_id FROM event_waiters", [])?
+        assert waits.rows.len() == (if expected.waiter { 1 } else { 0 })
+        let child = st.db.query_params("SELECT status FROM runs WHERE id != ?", [txt(root)])?
+        if expected.child is .Some(status) {
+            assert child.rows.len() == 1 && cell_str(child, 0, 0) == status.to_db_str()
+        } else { assert child.rows.len() == 0 }
+    }
+}
+
+@timeout(ms: 90000)
+test "every explored edge conforms to SQLite after every trace step" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty } {
+        std.sim.TapeCtrl.seed(71)
+        let model = LeaseModel {}
+        let graph = verify.spec<LeaseModel, LeaseState, Action>(model.clone()).explore(.{})
+        let checked: u64 = 0
+        for i in 0..graph.states_len() {
+            let id: verify.StateId = std.arena.Ordinal.of(i)
+            let prefix = graph.trace(id)
+            let .Some(state) = graph.get_cloned(i) else { fail bsqlite.Error.Usage }
+            let actions: Vec<Action> = []
+            verify.Model.actions(model, state, mut actions)
+            for a in actions {
+                let trace = prefix.clone()
+                trace.push(a)
+                replay_trace(trace.view_of())?
+                checked = checked + 1
+            }
+        }
+        assert checked > 0 && checked == graph.generated_edges()
+    }
+}

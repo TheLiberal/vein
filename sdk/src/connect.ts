@@ -11,6 +11,8 @@ export interface ConnectOptions {
   apps: ConnectAppConfig[];
   /** Base URL of the Vein engine (defaults to client.getBaseUrl()). */
   baseUrl?: string;
+  /** Engine admin token for authenticated registration, polling and ACKs. */
+  adminToken?: string;
   /** Max concurrent executions pulled per poll (default 16). */
   maxWorkerConcurrency?: number;
   /** Idle poll interval in ms (default 50). */
@@ -33,6 +35,10 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
     throw new Error("connect() requires at least one app");
   }
   const baseUrl = (opts.baseUrl ?? opts.apps[0].client.getBaseUrl()).replace(/\/$/, "");
+  const engineHeaders = {
+    "Content-Type": "application/json",
+    ...(opts.adminToken ? { Authorization: `Bearer ${opts.adminToken}` } : {}),
+  };
   const limit = opts.maxWorkerConcurrency ?? 16;
   const pollMs = opts.pollIntervalMs ?? 50;
 
@@ -55,7 +61,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
     };
     const res = await globalThis.fetch(`${baseUrl}/fn/register`, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: engineHeaders,
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -74,7 +80,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
         try {
           const pollRes = await globalThis.fetch(`${baseUrl}/v1/connect/poll`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: engineHeaders,
             body: JSON.stringify({
               appId: app.client.id,
               limit,
@@ -87,6 +93,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
             runs: Array<{
               runId: string;
               fnId: string;
+              claimGen?: number;
               leaseToken?: number;
               claimToken?: string;
               payload: any;
@@ -123,6 +130,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               const ackBody = JSON.stringify({
                 runId: item.runId,
                 fnId: item.fnId,
+                claimGen: item.claimGen,
                 leaseToken: item.leaseToken,
                 claimToken: item.claimToken ?? "",
                 status: resp.status,
@@ -133,6 +141,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
               });
               const canRetryAck =
+                item.claimGen !== undefined ||
                 item.leaseToken !== undefined ||
                 (typeof item.claimToken === "string" && item.claimToken.length > 0);
               let ackDeadline = Date.now() + 60_000;
@@ -151,7 +160,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 try {
                   const ackRes = await globalThis.fetch(`${baseUrl}/v1/connect/ack`, {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    headers: engineHeaders,
                     body: ackBody,
                     signal:
                       closeDeadline !== null
