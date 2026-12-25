@@ -64,6 +64,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
   }
 
   let closed = false;
+  let closeDeadline: number | null = null;
 
   const loop = (async () => {
     while (!closed) {
@@ -74,11 +75,22 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
           const pollRes = await globalThis.fetch(`${baseUrl}/v1/connect/poll`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ appId: app.client.id, limit, supportsLeaseToken: true }),
+            body: JSON.stringify({
+              appId: app.client.id,
+              limit,
+              supportsLeaseToken: true,
+              claimTokens: true,
+            }),
           });
           if (!pollRes.ok) continue;
           const { runs } = (await pollRes.json()) as {
-            runs: Array<{ runId: string; fnId: string; leaseToken?: number; payload: any }>;
+            runs: Array<{
+              runId: string;
+              fnId: string;
+              leaseToken?: number;
+              claimToken?: string;
+              payload: any;
+            }>;
           };
           if (!runs || runs.length === 0) continue;
           ranAny = true;
@@ -112,6 +124,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 runId: item.runId,
                 fnId: item.fnId,
                 leaseToken: item.leaseToken,
+                claimToken: item.claimToken ?? "",
                 status: resp.status,
                 body: respBody,
                 noRetry,
@@ -119,20 +132,60 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 attempt: item.payload?.ctx?.attempt ?? 0,
                 maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
               });
-              for (let ackAttempt = 0; ackAttempt < 5; ackAttempt++) {
+              const canRetryAck =
+                item.leaseToken !== undefined ||
+                (typeof item.claimToken === "string" && item.claimToken.length > 0);
+              let ackDeadline = Date.now() + 60_000;
+              let ackBackoffMs = 50;
+              while (true) {
+                if (closeDeadline !== null) {
+                  ackDeadline = Math.min(ackDeadline, closeDeadline);
+                }
+                const remainingMs = ackDeadline - Date.now();
+                if (remainingMs <= 0) {
+                  app.client.logger.error(
+                    `Vein connect() ack failed after retries for run ${item.runId}`
+                  );
+                  break;
+                }
                 try {
                   const ackRes = await globalThis.fetch(`${baseUrl}/v1/connect/ack`, {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: ackBody,
+                    signal:
+                      closeDeadline !== null
+                        ? AbortSignal.timeout(Math.max(1, remainingMs))
+                        : undefined,
                   });
                   if (ackRes.ok || ackRes.status === 409) break;
+                  if (!canRetryAck || (ackRes.status < 500 && ackRes.status !== 429)) {
+                    app.client.logger.error(
+                      `Vein connect() ack rejected (${ackRes.status}) for run ${item.runId}`
+                    );
+                    break;
+                  }
                 } catch {
-                  // Engine may be restarting; retry ack briefly before giving up
+                  if (!canRetryAck) {
+                    app.client.logger.error(
+                      `Vein connect() ack failed (no lease/claim token for safe retry) for run ${item.runId}`
+                    );
+                    break;
+                  }
+                  // Transient network/storage failure; retry below
                 }
-                if (ackAttempt < 4) {
-                  await new Promise((r) => setTimeout(r, 200 * (ackAttempt + 1)));
+                if (closeDeadline !== null) {
+                  ackDeadline = Math.min(ackDeadline, closeDeadline);
                 }
+                const waitMs = Math.min(ackBackoffMs, Math.max(0, ackDeadline - Date.now()));
+                if (waitMs <= 0) {
+                  app.client.logger.error(
+                    `Vein connect() ack failed after retries for run ${item.runId}`
+                  );
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, waitMs));
+                ackBackoffMs = Math.min(ackBackoffMs * 2, 1000);
               }
             })
           );
@@ -152,6 +205,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
     },
     async close() {
       closed = true;
+      closeDeadline = Date.now() + 10_000;
       await loop;
     },
   };

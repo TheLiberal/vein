@@ -37,7 +37,7 @@ pub struct DnsResult {
 /// Build the JSON request body sent to an app endpoint for a single execution turn.
 pub fn build_execution_payload(run: RunRecord) -> str {
     let steps_str = if run.steps_json.is_empty() { "{}" } else { run.steps_json.clone() }
-    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"env\":\"dev\",\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
+    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"replay_count\":${run.replay_count},\"env\":\"dev\",\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
 }
 
 /// Append `?fnId=...&stepId=step` (or `&fnId=...` if query exists) to `app_url`.
@@ -162,7 +162,7 @@ pub fn apply_run_response(
     let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
     let trimmed = body_str.trim()
 
-    // 200 OK -> Run completed! (0 extra SELECTs via complete_run_fast!)
+    // 200 OK -> Run completed! Reload parent relationship from DB inside commit tx so detached children never wake replayed parents.
     if resp.status == 200u16 {
         let out_json = if trimmed.is_empty() { "null" } else { trimmed }
         return match (try st.complete_run_fast(
@@ -272,6 +272,7 @@ pub fn apply_run_response(
                                 token_required: run.token_required,
                                 retry_base_ms: run.retry_base_ms,
                                 retry_max_ms: run.retry_max_ms,
+                                replay_count: run.replay_count,
                             }
                             return match (try st.retry_or_fail_run(run_with_steps, err_msg, no_retry, retry_after_ms, finish_ms)) {
                                 .Ok(_) => true
@@ -1277,12 +1278,12 @@ pub fn run_dispatcher(
 }
 
 /// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
-/// Returns number of functions registered if the app responded with a registration payload.
+/// Returns `.Ok(count)` on success or `.Err("storage:...")` / `.Err("upstream:...")` on failure.
 pub fn sync_app_url(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     app_url: str,
     signing_key: str,
-) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } {
+) -> Result<u64, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let ts_now = now_ms()
     let sig = sign_request(signing_key, "", ts_now / 1_000)
     let req = try {
@@ -1292,19 +1293,87 @@ pub fn sync_app_url(
             .with_header("X-Vein-Pull-Sync", "1")?
             .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
     } catch {
-        _ => return 0
+        _ => return .Err("upstream:failed to build sync request")
     }
     let resp = match (try http.Client.execute(req)) {
         .Ok(r) => r
-        .Err(_) => return 0
+        .Err(_) => return .Err("upstream:failed to reach app endpoint")
     }
-    if resp.status >= 200u16 && resp.status < 300u16 {
-        let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
-        if body.contains("functions") {
-            return std.sync.Shared.with_mutex(store_lock, { mut st =>
-                try { st.register_app(body.clone(), ts_now)? } catch { _ => 0 }
-            })
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("upstream:app returned HTTP ${resp.status}")
+    }
+    let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => return .Err("bad_json") }
+    let parsed_manifest = try { std.json.decode<std.json.Value>(body.clone())? } catch { _ => return .Err("bad_json") }
+    let manifest_valid = match parsed_manifest {
+        .Object { .. } => {
+            let has_url = match parsed_manifest.get_view("url") {
+                .Some(uv) => match uv.as_str() {
+                    .Some(s) => !s.trim().is_empty()
+                    .None => false
+                }
+                .None => false
+            }
+            if !has_url {
+                false
+            } else {
+                match parsed_manifest.get_view("functions") {
+                    .Some(v) => match v.to_owned() {
+                        .List { items } => {
+                            let all_ok = true
+                            for i in 0..items.len() {
+                                let fn_ok = match items[i] {
+                                    .Object { .. } => match items[i].get_view("id") {
+                                        .Some(idv) => match idv.as_str() {
+                                            .Some(s) => !s.trim().is_empty()
+                                            .None => false
+                                        }
+                                        .None => false
+                                    }
+                                    _ => false
+                                }
+                                if !fn_ok {
+                                    all_ok = false
+                                    break
+                                }
+                            }
+                            all_ok
+                        }
+                        _ => false
+                    }
+                    .None => false
+                }
+            }
+        }
+        _ => false
+    }
+    if !manifest_valid {
+        return .Err("bad_json")
+    }
+    let deadline = now_ms() + 250
+    let backoff_ms: i64 = 15
+    loop {
+        let reg_res: Result<u64, str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+            try {
+                .Ok(st.register_app(body.clone(), ts_now)?)
+            } catch {
+                std.json.Bad { .. } => .Err("bad_json")
+                bsqlite.Error.Busy => .Err("busy")
+                e => .Err("storage:${bsqlite.error_text(e)}")
+            }
+        })
+        match reg_res {
+            .Ok(n) => return .Ok(n)
+            .Err(code) => {
+                if code == "busy" {
+                    if now_ms() >= deadline {
+                        return .Err("storage:database is locked")
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
+                    backoff_ms = std.num.min(backoff_ms * 2, 150)
+                } else {
+                    return .Err(code)
+                }
+            }
         }
     }
-    0
 }

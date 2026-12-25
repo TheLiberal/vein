@@ -1,11 +1,12 @@
 # Continuous SQLite WAL replication to Cloudflare R2 ($0 egress) via Litestream.
-# Run alongside `vein` on your VPS for sub-second point-in-time recovery (PITR).
+# Run alongside `vein --litestream` (or set `VEIN_LITESTREAM=1`) on your VPS for sub-second PITR.
 #
 # Env vars required:
 #   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET, R2_ACCOUNT_ID
 
 dbs:
   - path: /var/lib/vein/vein.db
+    max-checkpoint-page-count: 0
     replicas:
       - type: s3
         bucket: ${R2_BUCKET}

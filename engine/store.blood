@@ -23,6 +23,7 @@ pub struct RunRecord {
     pub token_required: bool,
     pub retry_base_ms: i64,
     pub retry_max_ms: i64,
+    pub replay_count: i64,
 }
 
 pub struct Store {
@@ -30,6 +31,8 @@ pub struct Store {
     pub active_waiters: i64,
     pub retry_base_ms: i64,
     pub retry_max_ms: i64,
+    pub busy_timeout_ms: i64,
+    pub litestream_mode: bool,
 }
 
 priv fn val_str(v: view bsqlite.OwnedVal) -> str {
@@ -71,6 +74,44 @@ priv fn txt(s: str) -> bsqlite.OwnedVal {
 
 priv fn num(n: i64) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Int(n)
+}
+
+/// True when `s` is empty or contains only ASCII or Unicode whitespace (matching JS `String.prototype.trim()`).
+pub fn is_blank_unicode(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        let c = b[i]
+        // ASCII whitespace: \t (9), \n (10), \v (11), \f (12), \r (13), ' ' (32)
+        if c == 32u8 || (c >= 9u8 && c <= 13u8) {
+            i += 1u64
+            continue
+        }
+        // 2-byte UTF-8: U+00A0 (C2 A0) NBSP
+        if c == 0xC2u8 && i + 1u64 < n && b[i + 1u64] == 0xA0u8 {
+            i += 2u64
+            continue
+        }
+        // 3-byte UTF-8 Unicode spaces:
+        // U+1680 (E1 9A 80), U+2000..U+200A (E2 80 80..8A), U+2028..U+2029 (E2 80 A8..A9),
+        // U+202F (E2 80 AF), U+205F (E2 81 9F), U+3000 (E3 80 80), U+FEFF (EF BB BF)
+        if i + 2u64 < n {
+            let c1 = b[i + 1u64]
+            let c2 = b[i + 2u64]
+            let is_u3 = (c == 0xE1u8 && c1 == 0x9Au8 && c2 == 0x80u8)
+                || (c == 0xE2u8 && c1 == 0x80u8 && ((c2 >= 0x80u8 && c2 <= 0x8Au8) || c2 == 0xA8u8 || c2 == 0xA9u8 || c2 == 0xAFu8))
+                || (c == 0xE2u8 && c1 == 0x81u8 && c2 == 0x9Fu8)
+                || (c == 0xE3u8 && c1 == 0x80u8 && c2 == 0x80u8)
+                || (c == 0xEFu8 && c1 == 0xBBu8 && c2 == 0xBFu8)
+            if is_u3 {
+                i += 3u64
+                continue
+            }
+        }
+        return false
+    }
+    true
 }
 
 /// Generate a time-ordered UUIDv7 string.
@@ -119,6 +160,39 @@ pub fn json_quote(s: str) -> str {
     std.json.encode<str>(s)
 }
 
+/// True when `steps_json` is a JSON object containing `step_id` as a top-level key.
+priv fn steps_json_has_key(steps_json: str, step_id: str) -> bool {
+    let trimmed = steps_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return false }
+    let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch { _ => return false }
+    match parsed {
+        .Object { .. } => parsed.get_view(step_id).is_some()
+        _ => false
+    }
+}
+
+/// Wake a `WAITING` parent run with `wrapped_val` for `parent_step` only if `parent_step` is not
+/// already populated as a top-level key in `steps_json`.
+priv fn Store.wake_waiting_parent(
+    mut s: Store,
+    parent_id: str,
+    parent_step: str,
+    wrapped_val: str,
+    ts_now: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if parent_id.is_empty() || parent_step.is_empty() { return }
+    let pq: Vec<bsqlite.OwnedVal> = [txt(parent_id.clone())]
+    let prs = s.db.query_params("SELECT steps_json FROM runs WHERE id = ? AND status = 'WAITING'", pq.view_of())?
+    if prs.rows.len() > 0 {
+        let psteps = cell_str(prs, 0, 0)
+        if !steps_json_has_key(psteps.clone(), parent_step.clone()) {
+            let next_steps = merge_step_json(psteps, parent_step, wrapped_val)
+            let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(ts_now), txt(parent_id)]
+            let _ = s.db.exec_params("UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING'", up.view_of())?
+        }
+    }
+}
+
 /// Merge a single `step_id -> raw_json_value` entry into a JSON object string `steps_json`.
 pub fn merge_step_json(steps_json: str, step_id: str, val_json: str) -> str {
     let trimmed = steps_json.trim()
@@ -163,19 +237,35 @@ pub fn merge_step_json(steps_json: str, step_id: str, val_json: str) -> str {
     }
 }
 
-pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    Store.open_with_sync(path, false)?
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    Store.open_with_options(path, false, false)?
 }
 
-pub fn Store.open_with_sync(path: str, full_sync: bool) -> Store needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn Store.open_with_sync(path: str, full_sync: bool) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    Store.open_with_options(path, full_sync, false)?
+}
+
+pub fn Store.open_with_options(path: str, full_sync: bool, litestream_mode: bool) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    // Use a generous busy_timeout during startup PRAGMAs, DDL, and migrations so brief Litestream
+    // checkpoints on restart never abort boot; lowered to `default_busy_ms` before returning Store.
+    db.set_busy_timeout(std.time.millis(5_000))
+    let default_busy_ms: i64 = 10
     if path != ":memory:" {
-        if full_sync {
-            let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;")?
+        if litestream_mode {
+            if full_sync {
+                let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 0;")?
+            } else {
+                let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0;")?
+            }
         } else {
-            let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?
+            if full_sync {
+                let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?
+            } else {
+                let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
+            }
         }
     }
     let schema = r#"
@@ -213,14 +303,15 @@ CREATE TABLE IF NOT EXISTS functions (
     updated_at_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
-    id TEXT PRIMARY KEY,
+    id TEXT NOT NULL,
     env TEXT NOT NULL DEFAULT 'prod',
     name TEXT NOT NULL,
     data_json TEXT NOT NULL DEFAULT '{}',
     user_json TEXT NOT NULL DEFAULT '{}',
     ts_ms INTEGER NOT NULL,
     raw_json TEXT NOT NULL,
-    received_at_ms INTEGER NOT NULL
+    received_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (env, id)
 );
 CREATE INDEX IF NOT EXISTS idx_events_name ON events(name);
 CREATE INDEX IF NOT EXISTS idx_events_received ON events(received_at_ms);
@@ -252,6 +343,7 @@ CREATE TABLE IF NOT EXISTS runs (
     output_json TEXT NOT NULL DEFAULT 'null',
     error_json TEXT NOT NULL DEFAULT '',
     is_failure_run INTEGER NOT NULL DEFAULT 0,
+    replay_count INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     started_at_ms INTEGER NOT NULL DEFAULT 0,
     leased_at_ms INTEGER NOT NULL DEFAULT 0,
@@ -299,18 +391,123 @@ CREATE TABLE IF NOT EXISTS realtime_messages (
     created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rt_channel ON realtime_messages(channel, id);
+CREATE TABLE IF NOT EXISTS run_claims (
+    run_id TEXT PRIMARY KEY,
+    claim_token TEXT NOT NULL,
+    claimed_at_ms INTEGER NOT NULL DEFAULT 0
+);
 "#
     let _ = db.exec(schema)?
-    // Idempotent migrations for pre-existing databases created before lease columns existed
-    let _ = try db.exec("ALTER TABLE runs ADD COLUMN leased_at_ms INTEGER NOT NULL DEFAULT 0;")
-    let _ = try db.exec("ALTER TABLE runs ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0;")
-    let _ = try db.exec("ALTER TABLE runs ADD COLUMN reclaimed INTEGER NOT NULL DEFAULT 0;")
-    let _ = try db.exec("ALTER TABLE runs ADD COLUMN token_required INTEGER NOT NULL DEFAULT 0;")
-    let _ = try db.exec("CREATE INDEX IF NOT EXISTS idx_runs_running_lease ON runs(status, leased_at_ms);")
-    let _ = try db.exec("UPDATE runs SET leased_at_ms = started_at_ms WHERE status = 'RUNNING' AND leased_at_ms = 0 AND started_at_ms > 0;")
+    // Idempotent migrations for pre-existing databases created before lease / replay_count / composite event PK existed
+    let ti_params: Vec<bsqlite.OwnedVal> = []
+    let ti_rs = db.query_params("PRAGMA table_info(events)", ti_params.view_of())?
+    let ev_pk_cols: i64 = 0
+    for i in 0..ti_rs.rows.len() {
+        if cell_i64(ti_rs, i, 5) > 0 {
+            ev_pk_cols = ev_pk_cols + 1
+        }
+    }
+    if ev_pk_cols < 2 {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let migrated = false
+        defer {
+            if !migrated && db.is_in_transaction() {
+                let _ = try db.exec("ROLLBACK")
+            }
+        }
+        let mig_sql = r#"
+CREATE TABLE events_migrated (
+    id TEXT NOT NULL,
+    env TEXT NOT NULL DEFAULT 'prod',
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL DEFAULT '{}',
+    user_json TEXT NOT NULL DEFAULT '{}',
+    ts_ms INTEGER NOT NULL,
+    raw_json TEXT NOT NULL,
+    received_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (env, id)
+);
+INSERT OR IGNORE INTO events_migrated (id, env, name, data_json, user_json, ts_ms, raw_json, received_at_ms)
+SELECT id, COALESCE(env, 'prod'), name, data_json, user_json, ts_ms, raw_json, received_at_ms FROM events WHERE id IS NOT NULL;
+"#
+        let _ = db.exec(mig_sql)?
+        let null_rs = db.query_params(
+            "SELECT COALESCE(env, 'prod'), name, data_json, user_json, ts_ms, raw_json, received_at_ms FROM events WHERE id IS NULL",
+            ti_params.view_of(),
+        )?
+        for ni in 0..null_rs.rows.len() {
+            let gen_id = new_id()
+            let np: Vec<bsqlite.OwnedVal> = [
+                txt(gen_id),
+                txt(cell_str(null_rs, ni, 0)),
+                txt(cell_str(null_rs, ni, 1)),
+                txt(cell_str(null_rs, ni, 2)),
+                txt(cell_str(null_rs, ni, 3)),
+                num(cell_i64(null_rs, ni, 4)),
+                txt(cell_str(null_rs, ni, 5)),
+                num(cell_i64(null_rs, ni, 6)),
+            ]
+            let _ = db.exec_params(
+                "INSERT INTO events_migrated (id, env, name, data_json, user_json, ts_ms, raw_json, received_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                np.view_of(),
+            )?
+        }
+        let finish_mig_sql = r#"
+DROP TABLE events;
+ALTER TABLE events_migrated RENAME TO events;
+CREATE INDEX IF NOT EXISTS idx_events_name ON events(name);
+CREATE INDEX IF NOT EXISTS idx_events_received ON events(received_at_ms);
+"#
+        let _ = db.exec(finish_mig_sql)?
+        let _ = db.exec("COMMIT")?
+        migrated = true
+    }
+
+    let runs_ti = db.query_params("PRAGMA table_info(runs)", ti_params.view_of())?
+    let has_replay_count = false
+    let has_leased_at = false
+    let has_lease_token = false
+    let has_reclaimed = false
+    let has_token_required = false
+    for i in 0..runs_ti.rows.len() {
+        let col_name = cell_str(runs_ti, i, 1)
+        if col_name == "replay_count" { has_replay_count = true }
+        if col_name == "leased_at_ms" { has_leased_at = true }
+        if col_name == "lease_token" { has_lease_token = true }
+        if col_name == "reclaimed" { has_reclaimed = true }
+        if col_name == "token_required" { has_token_required = true }
+    }
+    if !has_replay_count { let _ = db.exec("ALTER TABLE runs ADD COLUMN replay_count INTEGER NOT NULL DEFAULT 0;")? }
+    if !has_leased_at { let _ = db.exec("ALTER TABLE runs ADD COLUMN leased_at_ms INTEGER NOT NULL DEFAULT 0;")? }
+    if !has_lease_token { let _ = db.exec("ALTER TABLE runs ADD COLUMN lease_token INTEGER NOT NULL DEFAULT 0;")? }
+    if !has_reclaimed { let _ = db.exec("ALTER TABLE runs ADD COLUMN reclaimed INTEGER NOT NULL DEFAULT 0;")? }
+    if !has_token_required { let _ = db.exec("ALTER TABLE runs ADD COLUMN token_required INTEGER NOT NULL DEFAULT 0;")? }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_runs_running_lease ON runs(status, leased_at_ms);")?
+    let _ = db.exec("UPDATE runs SET leased_at_ms = started_at_ms WHERE status = 'RUNNING' AND leased_at_ms = 0 AND started_at_ms > 0;")?
+
     let ep_init: Vec<bsqlite.OwnedVal> = []
     let init_waiters = cell_i64(db.query_params("SELECT COUNT(*) FROM event_waiters", ep_init.view_of())?, 0, 0)
-    Store { db, active_waiters: init_waiters, retry_base_ms: 2_000, retry_max_ms: 3_600_000 }
+    db.set_busy_timeout(std.time.millis(default_busy_ms))
+    Store {
+        db,
+        active_waiters: init_waiters,
+        retry_base_ms: 2_000,
+        retry_max_ms: 3_600_000,
+        busy_timeout_ms: default_busy_ms,
+        litestream_mode,
+    }
+}
+
+pub fn Store.set_busy_timeout_ms(mut s: Store, ms: i64) {
+    let clamped = if ms < 0 { 0 } else { ms }
+    s.busy_timeout_ms = clamped
+    s.db.set_busy_timeout(std.time.millis(clamped))
+}
+
+pub fn Store.rollback_if_in_tx(mut s: Store) needs { std.sys.Fs } {
+    if s.db.is_in_transaction() {
+        let _ = try s.db.exec("ROLLBACK")
+    }
 }
 
 pub fn Store.set_retry_policy(mut s: Store, base_ms: i64, max_ms: i64) {
@@ -333,8 +530,6 @@ pub fn Store.requeue_orphaned_runs(mut s: Store, ts_now: i64) -> i64
 }
 
 /// Return the set of `(run_id, lease_token)` currently `RUNNING` for HTTP-dispatched runs.
-/// Used by the dispatcher to cancel any in-flight HTTP socket whose DB lease was reclaimed,
-/// cancelled, or timed out.
 pub fn Store.active_http_leases(mut s: Store) -> Map<str, i64>
     needs { std.sys.Fs }
     fails { bsqlite.Error }
@@ -373,7 +568,6 @@ pub fn Store.checkpoint_wal_truncate(mut s: Store)
 }
 
 /// Compute the earliest timestamp (ms) when the scheduler next needs to wake up.
-/// Returns `None` if there is no pending scheduled work, timer, cron, or active lease.
 pub fn Store.next_wakeup_ms(mut s: Store, stale_lease_ms: i64) -> Option<i64>
     needs { std.sys.Fs }
     fails { bsqlite.Error }
@@ -485,7 +679,7 @@ pub fn Store.next_wakeup_ms(mut s: Store, stale_lease_ms: i64) -> Option<i64>
 }
 
 pub fn Store.begin_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = s.db.exec("BEGIN")?
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
 }
 
 pub fn Store.commit_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -493,7 +687,7 @@ pub fn Store.commit_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error 
 }
 
 pub fn Store.rollback_tx(mut s: Store) needs { std.sys.Fs } {
-    let _ = try s.db.exec("ROLLBACK")
+    s.rollback_if_in_tx()
     let ep: Vec<bsqlite.OwnedVal> = []
     let rs_opt = try { Option.Some(s.db.query_params("SELECT COUNT(*) FROM event_waiters", ep.view_of())?) } catch { _ => .None }
     if rs_opt is .Some(rs) {
@@ -504,7 +698,6 @@ pub fn Store.rollback_tx(mut s: Store) needs { std.sys.Fs } {
 }
 
 /// Check whether a specific HTTP `(run_id, lease_token)` is still actively RUNNING in SQLite.
-/// Used before dispatching a run whose off-thread DNS lookup just completed so cancelled/replayed runs never execute.
 pub fn Store.is_http_lease_active(mut s: Store, run_id: str, lease_token: i64) -> bool
     needs { std.sys.Fs }
     fails { bsqlite.Error }
@@ -515,6 +708,51 @@ pub fn Store.is_http_lease_active(mut s: Store, run_id: str, lease_token: i64) -
         q.view_of(),
     )?
     rs.rows.len() > 0
+}
+
+/// Verify SQLite is healthy, not wedged in an open transaction, and able to acquire a write lock.
+pub fn Store.check_writable(mut s: Store, probe_timeout_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.db.is_poisoned() { fail bsqlite.Error.Io }
+    if s.db.is_in_transaction() { fail bsqlite.Error.Transaction }
+    let saved_ms = s.busy_timeout_ms
+    let probe_ms = if probe_timeout_ms < 0 { 0 } else { probe_timeout_ms }
+    s.db.set_busy_timeout(std.time.millis(probe_ms))
+    defer s.db.set_busy_timeout(std.time.millis(saved_ms))
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    defer s.rollback_if_in_tx()
+}
+
+/// Atomically ingest a validated batch of events in a single `BEGIN IMMEDIATE` WAL transaction,
+/// with clean rollback and `active_waiters` restoration on any failure.
+pub fn Store.ingest_events_batch(
+    mut s: Store,
+    items: [std.json.Value],
+    env_raw: str,
+    ts_now: i64,
+) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    let saved_waiters = s.active_waiters
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+            s.active_waiters = saved_waiters
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() {
+        let id = s.ingest_single_event_in_env(items[i].clone(), env_raw.clone(), ts_now)?
+        if is_blank_unicode(id.clone()) {
+            fail bsqlite.Error.Usage
+        }
+        out.push(id)
+    }
+    let _ = s.db.exec("COMMIT")?
+    committed = true
+    out
 }
 
 /// Emit an `inngest/function.cancelled` internal event (avoiding recursive storms).
@@ -532,24 +770,59 @@ priv fn Store.emit_cancelled_event(mut s: Store, env_name: str, fn_id: str, run_
     }
 }
 
+/// Run a passive WAL checkpoint outside any transaction (used as a safety valve when WAL grows large).
+pub fn Store.checkpoint_wal_passive(mut s: Store) needs { std.sys.Fs } {
+    if !s.db.is_in_transaction() {
+        let _ = try s.db.exec("PRAGMA wal_checkpoint(PASSIVE);")
+    }
+}
+
 /// Checkpoint WAL and prune terminal runs/events older than `retention_ms`.
 pub fn Store.maintain_wal_and_prune(mut s: Store, ts_now: i64, retention_ms: i64) -> i64
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
     let cutoff = ts_now - retention_ms
-    let p1: Vec<bsqlite.OwnedVal> = [num(cutoff)]
-    let pruned = s.db.exec_params(
-        "DELETE FROM runs WHERE status IN ('COMPLETED', 'CANCELLED') AND ended_at_ms > 0 AND ended_at_ms < ?",
-        p1.view_of(),
-    )?
-    let p2: Vec<bsqlite.OwnedVal> = [num(cutoff)]
-    let _ = s.db.exec_params("DELETE FROM events WHERE received_at_ms < ?", p2.view_of())?
-    let ep: Vec<bsqlite.OwnedVal> = []
-    let _ = s.db.exec_params("DELETE FROM event_waiters WHERE run_id NOT IN (SELECT id FROM runs WHERE status = 'WAITING')", ep.view_of())?
-    let wrs = s.db.query_params("SELECT COUNT(*) FROM event_waiters", ep.view_of())?
-    if wrs.rows.len() > 0 { s.active_waiters = cell_i64(wrs, 0, 0) }
-    let _ = try s.db.exec("PRAGMA wal_checkpoint(PASSIVE);")
+    let pruned: i64 = 0
+    let p_peek_r: Vec<bsqlite.OwnedVal> = [num(cutoff)]
+    let has_old_runs = s.db.query_params(
+        "SELECT 1 FROM runs WHERE status IN ('COMPLETED', 'CANCELLED') AND ended_at_ms > 0 AND ended_at_ms < ? LIMIT 1",
+        p_peek_r.view_of(),
+    )?.rows.len() > 0
+    let p_peek_e: Vec<bsqlite.OwnedVal> = [num(cutoff)]
+    let has_old_events = s.db.query_params(
+        "SELECT 1 FROM events WHERE received_at_ms < ? LIMIT 1",
+        p_peek_e.view_of(),
+    )?.rows.len() > 0
+    if has_old_runs || has_old_events {
+        let _ = s.db.exec("BEGIN IMMEDIATE")?
+        let committed = false
+        defer {
+            if !committed {
+                s.rollback_if_in_tx()
+            }
+        }
+        if has_old_runs {
+            let p1: Vec<bsqlite.OwnedVal> = [num(cutoff)]
+            pruned = s.db.exec_params(
+                "DELETE FROM runs WHERE status IN ('COMPLETED', 'CANCELLED') AND ended_at_ms > 0 AND ended_at_ms < ?",
+                p1.view_of(),
+            )?
+            let _ = s.db.exec("DELETE FROM event_waiters WHERE run_id NOT IN (SELECT id FROM runs WHERE status = 'WAITING')")?
+            let ep_w: Vec<bsqlite.OwnedVal> = []
+            let wrs = s.db.query_params("SELECT COUNT(*) FROM event_waiters", ep_w.view_of())?
+            if wrs.rows.len() > 0 { s.active_waiters = cell_i64(wrs, 0, 0) }
+        }
+        if has_old_events {
+            let p2: Vec<bsqlite.OwnedVal> = [num(cutoff)]
+            let _ = s.db.exec_params("DELETE FROM events WHERE received_at_ms < ?", p2.view_of())?
+        }
+        let _ = s.db.exec("COMMIT")?
+        committed = true
+    }
+    if !s.litestream_mode {
+        let _ = try s.db.exec("PRAGMA wal_checkpoint(PASSIVE);")
+    }
     pruned
 }
 
@@ -587,6 +860,14 @@ pub fn Store.register_app(mut s: Store, body_json: str, ts_ms: i64) -> u64
     let framework = match root.get_view("framework") {
         .Some(v) => v.as_str() ?? ""
         .None => ""
+    }
+
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+        }
     }
 
     let app_params: Vec<bsqlite.OwnedVal> = [
@@ -768,6 +1049,8 @@ pub fn Store.register_app(mut s: Store, body_json: str, ts_ms: i64) -> u64
             _ => {}
         }
     }
+    let _ = s.db.exec("COMMIT")?
+    committed = true
     fn_count
 }
 
@@ -794,7 +1077,7 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
     let ev_id = match ev_val.get_view("id") {
         .Some(v) => {
             let s_id = v.as_str() ?? ""
-            if s_id.is_empty() { new_id() } else { s_id }
+            if is_blank_unicode(s_id.clone()) { new_id() } else { s_id }
         }
         .None => new_id()
     }
@@ -811,9 +1094,9 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
         .None => "{}"
     }
 
-    // Deduplicate event IDs within 24h
-    let dup_p: Vec<bsqlite.OwnedVal> = [txt(ev_id.clone()), num(ts_now - 86_400_000)]
-    let dup_rs = s.db.query_params("SELECT id FROM events WHERE id = ? AND received_at_ms > ?", dup_p.view_of())?
+    // Deduplicate event IDs within 24h scoped to environment
+    let dup_p: Vec<bsqlite.OwnedVal> = [txt(env_name.clone()), txt(ev_id.clone()), num(ts_now - 86_400_000)]
+    let dup_rs = s.db.query_params("SELECT id FROM events WHERE env = ? AND id = ? AND received_at_ms > ?", dup_p.view_of())?
     if dup_rs.rows.len() > 0 {
         return ev_id
     }
@@ -911,12 +1194,14 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
                             }
                             let act_p: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone())]
                             let act_rs = s.db.query_params(
-                                "SELECT id, event_json FROM runs WHERE fn_id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING')",
+                                "SELECT id, event_json, parent_run_id, parent_step_id FROM runs WHERE fn_id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING')",
                                 act_p.view_of(),
                             )?
                             for ai in 0..act_rs.rows.len() {
                                 let act_run_id = cell_str(act_rs, ai, 0)
                                 let act_ev_json = cell_str(act_rs, ai, 1)
+                                let act_parent_id = cell_str(act_rs, ai, 2)
+                                let act_parent_step = cell_str(act_rs, ai, 3)
                                 let act_ev_val = try { std.json.decode<std.json.Value>(act_ev_json)? } catch { _ => canonical_val.clone() }
                                 let should_cancel = if !c_if.is_empty() {
                                     eval_expr_bool(c_if.clone(), act_ev_val, .Some(canonical_val.clone()))
@@ -927,9 +1212,10 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
                                 }
                                 if should_cancel {
                                     let cp: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(act_run_id.clone())]
-                                    let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END WHERE id = ?", cp.view_of())?
+                                    let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END, parent_run_id = '', parent_step_id = '' WHERE id = ?", cp.view_of())?
                                     let dw: Vec<bsqlite.OwnedVal> = [txt(act_run_id.clone())]
                                     let _ = s.db.exec_params("DELETE FROM event_waiters WHERE run_id = ?", dw.view_of())?
+                                    s.wake_waiting_parent(act_parent_id, act_parent_step, "{\"error\":{\"name\":\"CancelledError\",\"message\":\"Invoked child run was cancelled\"}}", ts_now)?
                                     if ev_name != "inngest/function.cancelled" {
                                         s.emit_cancelled_event(env_name.clone(), fn_id.clone(), act_run_id, act_ev_json, ts_now)?
                                     }
@@ -1045,11 +1331,26 @@ pub fn Store.ingest_single_event_in_env(mut s: Store, ev_val: std.json.Value, en
             )?
             if srs.rows.len() > 0 {
                 if smode == "cancel" {
+                    let sp_q: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone()), txt(sing_key.clone())]
+                    let sp_rs = s.db.query_params(
+                        "SELECT parent_run_id, parent_step_id FROM runs WHERE fn_id = ? AND singleton_key = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING') AND parent_run_id != ''",
+                        sp_q.view_of(),
+                    )?
                     let cp: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(fn_id.clone()), txt(sing_key.clone())]
                     let _ = s.db.exec_params(
-                        "UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END WHERE fn_id = ? AND singleton_key = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING')",
+                        "UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END, parent_run_id = '', parent_step_id = '' WHERE fn_id = ? AND singleton_key = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING')",
                         cp.view_of(),
                     )?
+                    for spi in 0..sp_rs.rows.len() {
+                        s.wake_waiting_parent(
+                            cell_str(sp_rs, spi, 0),
+                            cell_str(sp_rs, spi, 1),
+                            "{\"error\":{\"name\":\"CancelledError\",\"message\":\"Invoked child run was cancelled\"}}",
+                            ts_now,
+                        )?
+                    }
+                    let _ = s.db.exec("DELETE FROM run_claims WHERE run_id IN (SELECT id FROM runs WHERE status != 'RUNNING')")?
+                    let _ = s.db.exec("DELETE FROM event_waiters WHERE run_id IN (SELECT id FROM runs WHERE status != 'WAITING')")?
                 } else {
                     skipped_singleton = true
                 }
@@ -1228,13 +1529,27 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { bsqlite.Error }
 {
-    let tx_open = false
-    errdefer {
-        if tx_open { s.rollback_tx() }
+    // Read-only peek so idle ticks never acquire a SQLite write lock
+    let p_w: Vec<bsqlite.OwnedVal> = [num(ts_now)]
+    let has_exp_waiter = s.db.query_params("SELECT 1 FROM event_waiters WHERE expires_at_ms <= ? LIMIT 1", p_w.view_of())?.rows.len() > 0
+    let p_st: Vec<bsqlite.OwnedVal> = [num(ts_now)]
+    let has_start_to = s.db.query_params("SELECT 1 FROM runs WHERE status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ? LIMIT 1", p_st.view_of())?.rows.len() > 0
+    let p_ft: Vec<bsqlite.OwnedVal> = [num(ts_now)]
+    let has_fin_to = s.db.query_params("SELECT 1 FROM runs WHERE status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING') AND finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ? LIMIT 1", p_ft.view_of())?.rows.len() > 0
+    let p_cr: Vec<bsqlite.OwnedVal> = [num(ts_now)]
+    let has_cron = s.db.query_params("SELECT 1 FROM cron_state WHERE next_fire_ms <= ? LIMIT 1", p_cr.view_of())?.rows.len() > 0
+    if !has_exp_waiter && !has_start_to && !has_fin_to && !has_cron {
+        return
     }
-    let _ = s.db.exec("BEGIN")?
-    tx_open = true
-
+    let saved_waiters = s.active_waiters
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+            s.active_waiters = saved_waiters
+        }
+    }
     // 1. Expire timed-out waitForEvent waiters (resume with null)
     let exp_p: Vec<bsqlite.OwnedVal> = [num(ts_now)]
     let exp_rs = s.db.query_params(
@@ -1261,19 +1576,14 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
         st_p.view_of(),
     )?
     let ft_p: Vec<bsqlite.OwnedVal> = [num(ts_now), num(ts_now)]
-    let _ = s.db.exec_params(
+    let fin_cancelled = s.db.exec_params(
         "UPDATE runs SET status = 'CANCELLED', error_json = '{\"name\":\"TimeoutError\",\"message\":\"Exceeded timeouts.finish\"}', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END WHERE status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING') AND finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?",
         ft_p.view_of(),
     )?
-    // Clean up any orphaned event_waiters whose runs were cancelled/deleted
-    if s.active_waiters > 0 {
-        let ew_p: Vec<bsqlite.OwnedVal> = [num(ts_now)]
-        let deleted_orphans = s.db.exec_params(
-            "DELETE FROM event_waiters WHERE expires_at_ms <= ? AND run_id NOT IN (SELECT id FROM runs WHERE status = 'WAITING')",
-            ew_p.view_of(),
-        )?
+    if fin_cancelled > 0 || s.active_waiters > 0 {
+        let ep_cnt: Vec<bsqlite.OwnedVal> = []
+        let deleted_orphans = s.db.exec_params("DELETE FROM event_waiters WHERE run_id NOT IN (SELECT id FROM runs WHERE status = 'WAITING')", ep_cnt.view_of())?
         if deleted_orphans > 0 {
-            let ep_cnt: Vec<bsqlite.OwnedVal> = []
             let wrs = s.db.query_params("SELECT COUNT(*) FROM event_waiters", ep_cnt.view_of())?
             if wrs.rows.len() > 0 { s.active_waiters = cell_i64(wrs, 0, 0) }
         }
@@ -1282,7 +1592,7 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
     // 2. Fire due cron triggers
     let cr_p: Vec<bsqlite.OwnedVal> = [num(ts_now)]
     let cr_rs = s.db.query_params(
-        "SELECT c.fn_id, c.cron_expr, f.app_url, f.retries FROM cron_state c JOIN functions f ON f.id = c.fn_id WHERE c.next_fire_ms <= ?",
+        "SELECT c.fn_id, c.cron_expr, f.app_url, f.retries, f.env FROM cron_state c JOIN functions f ON f.id = c.fn_id WHERE c.next_fire_ms <= ?",
         cr_p.view_of(),
     )?
     for i in 0..cr_rs.rows.len() {
@@ -1290,6 +1600,8 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
         let cron_expr = cell_str(cr_rs, i, 1)
         let app_url = cell_str(cr_rs, i, 2)
         let retries = cell_i64(cr_rs, i, 3)
+        let fn_env_raw = cell_str(cr_rs, i, 4)
+        let fn_env = if fn_env_raw.is_empty() { "prod" } else { fn_env_raw }
 
         let next_ms = next_cron_ms(cron_expr.clone(), ts_now + 1000) ?? (ts_now + 60_000)
         let uc: Vec<bsqlite.OwnedVal> = [num(next_ms), num(ts_now), txt(fn_id.clone())]
@@ -1300,6 +1612,7 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
         let run_id = new_id()
         let rp: Vec<bsqlite.OwnedVal> = [
             txt(run_id),
+            txt(fn_env),
             txt(fn_id),
             txt(app_url),
             txt(ev_id),
@@ -1323,17 +1636,15 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
             num(ts_now),
         ]
         let _ = s.db.exec_params(
-            "INSERT INTO runs (id, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rp.view_of(),
         )?
     }
     let _ = s.db.exec("COMMIT")?
-    tx_open = false
+    committed = true
 }
 
 /// Compute concurrency key(s) from a function's `concurrency_json` and event payload.
-/// Single-rule keys are stored verbatim (safe even if the key contains newlines).
-/// Multi-rule keys (`len > 1`) are encoded as a JSON array of strings so delimiters never collide with key values.
 priv fn compute_concurrency_key(concurrency_json: str, ev_val: std.json.Value) -> str {
     if concurrency_json.is_empty() || concurrency_json == "[]" { return "" }
     let cval = try { std.json.decode<std.json.Value>(concurrency_json)? } catch { _ => std.json.Value.Null }
@@ -1378,7 +1689,6 @@ priv fn compute_concurrency_key(concurrency_json: str, ev_val: std.json.Value) -
     }
 }
 
-/// Decode a multi-rule concurrency key (JSON string array, with legacy newline fallback).
 priv fn decode_multi_conc_key(raw: str) -> Vec<str> {
     if raw.starts_with("[") {
         let parsed = try { std.json.decode<std.json.Value>(raw.clone())? } catch { _ => std.json.Value.Null }
@@ -1396,7 +1706,6 @@ priv fn decode_multi_conc_key(raw: str) -> Vec<str> {
     raw.split("\n")
 }
 
-/// Return true if `conc_val` contains at least one rule with an explicit `"key"`.
 priv fn has_keyed_conc_rule(conc_val: std.json.Value) -> bool {
     match conc_val {
         .List { items: ci } => {
@@ -1414,7 +1723,6 @@ priv fn has_keyed_conc_rule(conc_val: std.json.Value) -> bool {
     }
 }
 
-/// Index a running row's multi-rule concurrency key components into `running_by_rule_key` once per claim.
 priv fn index_running_rule_keys(
     mut running_by_rule_key: Map<str, i64>,
     fn_id: str,
@@ -1429,8 +1737,6 @@ priv fn index_running_rule_keys(
     }
 }
 
-/// Check if a candidate run's `conc_key_raw` is blocked by any rule in `conc_val` against the O(1)
-/// in-memory running-count maps. Returns `(blocked, unkeyed_exhausted)`.
 priv fn check_conc_blocked(
     fn_id: str,
     conc_key_raw: str,
@@ -1449,7 +1755,6 @@ priv fn check_conc_blocked(
                 let active_cnt: i64 = if !has_key {
                     running_by_fn.lookup(fn_id.clone()) ?? 0
                 } else if ci.len() == 1u64 {
-                    // Single rule in a list: match full `conc_key_raw` verbatim (safe for newlines!)
                     running_by_pair.lookup("${fn_id}\u{0}${conc_key_raw}") ?? 0
                 } else {
                     let r_key = if r_idx < key_lines.len() { key_lines[r_idx].clone() } else { "" }
@@ -1481,9 +1786,6 @@ priv fn check_conc_blocked(
 }
 
 /// Claim up to `limit` ready runs whose `run_after_ms <= ts_now`, respecting multi-rule concurrency and throttle limits.
-/// Uses `BEGIN IMMEDIATE` + post-lock wall clock (when `ts_now == 0`), an O(1) pre-indexed `GROUP BY` snapshot of
-/// currently RUNNING counts, priority-ordered per-function fair scanning, and per-key fair fetching so arbitrarily deep
-/// backlogs never starve unrelated functions, higher-priority functions, or idle keys under multi-rule concurrency.
 pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRecord>
     needs { std.sys.Fs, std.sys.Clock }
     fails { bsqlite.Error }
@@ -1647,7 +1949,7 @@ pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRec
                     let per_key_lim = std.num.min(rem_fn, 8)
                     let cp_q: Vec<bsqlite.OwnedVal> = [txt(target_fn.clone()), txt(ck), num(claim_ts), num(claim_ts), num(claim_ts), num(per_key_lim)]
                     s.db.query_params(
-                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, concurrency_key, parent_run_id, parent_step_id, lease_token, reclaimed, started_at_ms, finish_timeout_ms FROM runs WHERE fn_id = ? AND concurrency_key = ? AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND app_url != 'connect://' AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?",
+                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, concurrency_key, parent_run_id, parent_step_id, lease_token, reclaimed, started_at_ms, finish_timeout_ms, replay_count FROM runs WHERE fn_id = ? AND concurrency_key = ? AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND app_url != 'connect://' AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?",
                         cp_q.view_of(),
                     )?
                 }
@@ -1655,7 +1957,7 @@ pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRec
                     let q_limit = std.num.min(std.num.max(rem_fn * 2, 32), 256)
                     let cp_q: Vec<bsqlite.OwnedVal> = [txt(target_fn.clone()), num(claim_ts), num(claim_ts), num(claim_ts), num(q_limit)]
                     s.db.query_params(
-                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, concurrency_key, parent_run_id, parent_step_id, lease_token, reclaimed, started_at_ms, finish_timeout_ms FROM runs WHERE fn_id = ? AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND app_url != 'connect://' AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?",
+                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, concurrency_key, parent_run_id, parent_step_id, lease_token, reclaimed, started_at_ms, finish_timeout_ms, replay_count FROM runs WHERE fn_id = ? AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND app_url != 'connect://' AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?",
                         cp_q.view_of(),
                     )?
                 }
@@ -1681,6 +1983,7 @@ pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRec
                 let is_reclaimed = cell_i64(rs, i, 14) != 0
                 let started_at_ms = cell_i64(rs, i, 15)
                 let finish_timeout_ms = cell_i64(rs, i, 16)
+                let replay_count = cell_i64(rs, i, 17)
 
                 // Re-check concurrency rules in O(1) as earlier items in this batch increment counts
                 let blocked = false
@@ -1802,6 +2105,7 @@ pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRec
                     token_required: false,
                     retry_base_ms: fn_retry_base_ms,
                     retry_max_ms: fn_retry_max_ms,
+                    replay_count,
                 })
             }
         }
@@ -1824,15 +2128,7 @@ pub fn Store.complete_run_fast(mut s: Store, run_id: str, lease_token: i64, pare
     )?
     if changed == 0 { return false }
     if !parent_id.is_empty() && !parent_step.is_empty() {
-        let pq: Vec<bsqlite.OwnedVal> = [txt(parent_id.clone())]
-        let prs = s.db.query_params("SELECT steps_json FROM runs WHERE id = ? AND status = 'WAITING'", pq.view_of())?
-        if prs.rows.len() > 0 {
-            let psteps = cell_str(prs, 0, 0)
-            let wrapped = "{\"data\":$output_json}"
-            let next_steps = merge_step_json(psteps, parent_step, wrapped)
-            let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(ts_now), txt(parent_id)]
-            let _ = s.db.exec_params("UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING'", up.view_of())?
-        }
+        s.wake_waiting_parent(parent_id, parent_step, "{\"data\":$output_json}", ts_now)?
     }
     true
 }
@@ -1871,7 +2167,7 @@ pub fn Store.get_running_run_record(mut s: Store, run_id: str) -> Option<RunReco
 {
     let q: Vec<bsqlite.OwnedVal> = [txt(run_id)]
     let rs = s.db.query_params(
-        "SELECT r.id, r.fn_id, r.app_url, r.event_id, r.event_json, r.events_json, r.attempt, r.max_attempts, r.steps_json, r.is_failure_run, r.parent_run_id, r.parent_step_id, r.lease_token, f.config_json, r.reclaimed, r.leased_at_ms, r.started_at_ms, r.finish_timeout_ms, r.token_required FROM runs r LEFT JOIN functions f ON f.id = r.fn_id WHERE r.id = ? AND r.status = 'RUNNING' AND r.app_url = 'connect://'",
+        "SELECT r.id, r.fn_id, r.app_url, r.event_id, r.event_json, r.events_json, r.attempt, r.max_attempts, r.steps_json, r.is_failure_run, r.parent_run_id, r.parent_step_id, r.lease_token, f.config_json, r.reclaimed, r.leased_at_ms, r.started_at_ms, r.finish_timeout_ms, r.token_required, r.replay_count FROM runs r LEFT JOIN functions f ON f.id = r.fn_id WHERE r.id = ? AND r.status = 'RUNNING' AND r.app_url = 'connect://'",
         q.view_of(),
     )?
     if rs.rows.len() == 0 { return .None }
@@ -1910,6 +2206,7 @@ pub fn Store.get_running_run_record(mut s: Store, run_id: str) -> Option<RunReco
         token_required: cell_i64(rs, 0, 18) != 0,
         retry_base_ms: fn_retry_base_ms,
         retry_max_ms: fn_retry_max_ms,
+        replay_count: cell_i64(rs, 0, 19),
     })
 }
 
@@ -1931,17 +2228,9 @@ pub fn Store.complete_run(mut s: Store, run_id: str, lease_token: i64, output_js
         let parent_id = cell_str(rs, 0, 0)
         let parent_step = cell_str(rs, 0, 1)
         if !parent_id.is_empty() && !parent_step.is_empty() {
-            let pq: Vec<bsqlite.OwnedVal> = [txt(parent_id.clone())]
-            let prs = s.db.query_params("SELECT steps_json FROM runs WHERE id = ? AND status = 'WAITING'", pq.view_of())?
-            if prs.rows.len() > 0 {
-                let psteps = cell_str(prs, 0, 0)
-                let wrapped = "{\"data\":$output_json}"
-                let next_steps = merge_step_json(psteps, parent_step, wrapped)
-                let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(ts_now), txt(parent_id)]
-                let _ = s.db.exec_params("UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING'", up.view_of())?
-            }
-            let dp: Vec<bsqlite.OwnedVal> = [txt(run_id)]
-            let _ = s.db.exec_params("UPDATE runs SET parent_run_id = '', parent_step_id = '' WHERE id = ?", dp.view_of())?
+            s.wake_waiting_parent(parent_id, parent_step, "{\"data\":$output_json}", ts_now)?
+            let clr: Vec<bsqlite.OwnedVal> = [txt(run_id)]
+            let _ = s.db.exec_params("UPDATE runs SET parent_run_id = '', parent_step_id = '' WHERE id = ?", clr.view_of())?
         }
     }
     true
@@ -1963,20 +2252,6 @@ pub fn Store.save_step_and_requeue(mut s: Store, run_id: str, lease_token: i64, 
         up.view_of(),
     )?
     changed > 0
-}
-
-/// Wake a parent run that is WAITING on `step.invoke` with an error or result payload.
-priv fn Store.wake_waiting_parent(mut s: Store, parent_id: str, parent_step: str, step_val_json: str, ts_now: i64)
-    needs { std.sys.Fs }
-    fails { bsqlite.Error }
-{
-    let q: Vec<bsqlite.OwnedVal> = [txt(parent_id.clone())]
-    let rs = s.db.query_params("SELECT steps_json FROM runs WHERE id = ? AND status = 'WAITING'", q.view_of())?
-    if rs.rows.len() == 0 { return }
-    let steps_json = cell_str(rs, 0, 0)
-    let next_steps = merge_step_json(steps_json, parent_step, step_val_json)
-    let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(ts_now), txt(parent_id)]
-    let _ = s.db.exec_params("UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING'", up.view_of())?
 }
 
 /// Put a run to sleep until `wake_at_ms` for a `step.sleep` / `step.sleepUntil` opcode,
@@ -2029,7 +2304,7 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, lease_tok
     fails { bsqlite.Error }
 {
     let fq: Vec<bsqlite.OwnedVal> = [txt(target_fn_id.clone()), txt(target_fn_id.clone())]
-    let frs = s.db.query_params("SELECT id, app_url, retries, concurrency_json FROM functions WHERE id = ? OR slug = ? LIMIT 1", fq.view_of())?
+    let frs = s.db.query_params("SELECT id, app_url, retries, concurrency_json, env FROM functions WHERE id = ? OR slug = ? LIMIT 1", fq.view_of())?
     if frs.rows.len() == 0 {
         let err_val = "{\"error\":{\"name\":\"FunctionNotFound\",\"message\":\"Invoked function not registered\"}}"
         let next_steps = merge_step_json(cur_steps_json, step_id, err_val)
@@ -2046,6 +2321,8 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, lease_tok
     let app_url = cell_str(frs, 0, 1)
     let retries = cell_i64(frs, 0, 2)
     let child_conc_json = cell_str(frs, 0, 3)
+    let fn_env_raw = cell_str(frs, 0, 4)
+    let child_env = if fn_env_raw.is_empty() { "prod" } else { fn_env_raw }
 
     let ev_id = new_id()
     let ev_json = "{\"id\":${json_quote(ev_id.clone())},\"name\":\"inngest/function.invoked\",\"data\":$data_json,\"ts\":$ts_now}"
@@ -2054,6 +2331,7 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, lease_tok
     let child_run_id = new_id()
     let rp: Vec<bsqlite.OwnedVal> = [
         txt(child_run_id),
+        txt(child_env),
         txt(resolved_fn_id),
         txt(app_url),
         txt(ev_id),
@@ -2077,7 +2355,7 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, lease_tok
         num(ts_now),
     ]
     let _ = s.db.exec_params(
-        "INSERT INTO runs (id, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rp.view_of(),
     )?
     true
@@ -2148,27 +2426,29 @@ pub fn Store.retry_or_fail_run(mut s: Store, run: RunRecord, error_msg: str, no_
     )?
     if changed == 0 { return false }
 
-    // Wake parent if invoked via step.invoke, then detach parent pointers
+    // Wake parent if invoked via step.invoke (only if parent is still WAITING and step unpopulated; consume link)
     let q: Vec<bsqlite.OwnedVal> = [txt(run.id.clone())]
-    let rs = s.db.query_params("SELECT parent_run_id, parent_step_id FROM runs WHERE id = ?", q.view_of())?
+    let rs = s.db.query_params("SELECT parent_run_id, parent_step_id, env FROM runs WHERE id = ?", q.view_of())?
+    let run_env = "prod"
     if rs.rows.len() > 0 {
         let parent_id = cell_str(rs, 0, 0)
         let parent_step = cell_str(rs, 0, 1)
+        let db_env = cell_str(rs, 0, 2)
+        if !db_env.is_empty() { run_env = db_env }
         if !parent_id.is_empty() && !parent_step.is_empty() {
-            let wrapped = "{\"error\":$err_json}"
-            s.wake_waiting_parent(parent_id, parent_step, wrapped, ts_now)?
-            let dp: Vec<bsqlite.OwnedVal> = [txt(run.id.clone())]
-            let _ = s.db.exec_params("UPDATE runs SET parent_run_id = '', parent_step_id = '' WHERE id = ?", dp.view_of())?
+            s.wake_waiting_parent(parent_id, parent_step, "{\"error\":$err_json}", ts_now)?
+            let clr: Vec<bsqlite.OwnedVal> = [txt(run.id.clone())]
+            let _ = s.db.exec_params("UPDATE runs SET parent_run_id = '', parent_step_id = '' WHERE id = ?", clr.view_of())?
         }
     }
 
-    // Emit `inngest/function.failed` event (avoid recursive failure storms)
+    // Emit `inngest/function.failed` event in the run's environment (avoid recursive failure storms)
     if !run.is_failure_run {
         let fail_ev_str = "{\"name\":\"inngest/function.failed\",\"data\":{\"function_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"error\":$err_json,\"event\":${run.event_json}},\"ts\":$ts_now}"
         let fail_val = try { std.json.decode<std.json.Value>(fail_ev_str)? } catch { _ => std.json.Value.Null }
         match fail_val {
             .Object { .. } => {
-                let _ = s.ingest_single_event(fail_val, ts_now)?
+                let _ = s.ingest_single_event_in_env(fail_val, run_env, ts_now)?
             }
             _ => {}
         }
@@ -2176,34 +2456,49 @@ pub fn Store.retry_or_fail_run(mut s: Store, run: RunRecord, error_msg: str, no_
     true
 }
 
-/// Cancel a run by ID and emit `inngest/function.cancelled` atomically.
-pub fn Store.cancel_run(mut s: Store, run_id: str, ts_now: i64) -> bool
+/// Cancel an active run by ID and emit `inngest/function.cancelled`.
+/// Returns `1` if cancelled, `0` if not found, `2` if already in a terminal state.
+pub fn Store.cancel_run(mut s: Store, run_id: str, ts_now: i64) -> i64
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { bsqlite.Error }
 {
-    let tx_open = false
-    errdefer {
-        if tx_open { s.rollback_tx() }
+    let saved_waiters = s.active_waiters
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+            s.active_waiters = saved_waiters
+        }
     }
-    let _ = s.db.exec("BEGIN")?
-    tx_open = true
     let q: Vec<bsqlite.OwnedVal> = [txt(run_id.clone())]
-    let rs = s.db.query_params("SELECT env, fn_id, event_json FROM runs WHERE id = ?", q.view_of())?
+    let rs = s.db.query_params("SELECT env, fn_id, event_json, parent_run_id, parent_step_id, status FROM runs WHERE id = ?", q.view_of())?
+    if rs.rows.len() == 0 {
+        let _ = s.db.exec("COMMIT")?
+        committed = true
+        return 0
+    }
+    let cur_status = cell_str(rs, 0, 5)
+    let is_active = cur_status == "QUEUED" || cur_status == "RUNNING" || cur_status == "SLEEPING" || cur_status == "WAITING" || cur_status == "DEBOUNCING" || cur_status == "BATCHING"
+    if !is_active {
+        let _ = s.db.exec("COMMIT")?
+        committed = true
+        return 2
+    }
     let p: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(run_id.clone())]
-    let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END WHERE id = ?", p.view_of())?
+    let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END, parent_run_id = '', parent_step_id = '' WHERE id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING')", p.view_of())?
     let dw: Vec<bsqlite.OwnedVal> = [txt(run_id.clone())]
     let _ = s.db.exec_params("DELETE FROM event_waiters WHERE run_id = ?", dw.view_of())?
-    if rs.rows.len() > 0 {
-        s.emit_cancelled_event(cell_str(rs, 0, 0), cell_str(rs, 0, 1), run_id, cell_str(rs, 0, 2), ts_now)?
-    }
+    let parent_id = cell_str(rs, 0, 3)
+    let parent_step = cell_str(rs, 0, 4)
+    s.wake_waiting_parent(parent_id, parent_step, "{\"error\":{\"name\":\"CancelledError\",\"message\":\"Invoked child run was cancelled\"}}", ts_now)?
+    s.emit_cancelled_event(cell_str(rs, 0, 0), cell_str(rs, 0, 1), run_id, cell_str(rs, 0, 2), ts_now)?
     let _ = s.db.exec("COMMIT")?
-    tx_open = false
-    true
+    committed = true
+    1
 }
 
 /// Replay a run by ID with optional edited event payload override (atomic transaction).
-/// Cancels & detaches all existing child runs, recomputes `concurrency_key` for the edited payload,
-/// and removes stale event waiters so obsolete children can never wake the replayed parent.
 pub fn Store.replay_run_with_event(mut s: Store, run_id: str, override_event_json: str, ts_now: i64) -> bool
     needs { std.sys.Fs }
     fails { bsqlite.Error }
@@ -2211,18 +2506,24 @@ pub fn Store.replay_run_with_event(mut s: Store, run_id: str, override_event_jso
     if override_event_json.is_empty() {
         return s.replay_run(run_id, ts_now)?
     }
-    let tx_open = false
-    errdefer {
-        if tx_open { s.rollback_tx() }
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+        }
     }
-    let _ = s.db.exec("BEGIN")?
-    tx_open = true
     let fq: Vec<bsqlite.OwnedVal> = [txt(run_id.clone())]
     let frs = s.db.query_params(
         "SELECT f.concurrency_json FROM runs r LEFT JOIN functions f ON f.id = r.fn_id WHERE r.id = ? LIMIT 1",
         fq.view_of(),
     )?
-    let conc_json = if frs.rows.len() > 0 { cell_str(frs, 0, 0) } else { "" }
+    if frs.rows.len() == 0 {
+        let _ = s.db.exec("COMMIT")?
+        committed = true
+        return false
+    }
+    let conc_json = cell_str(frs, 0, 0)
     let ev_val = try { std.json.decode<std.json.Value>(override_event_json.clone())? } catch { _ => std.json.Value.Null }
     let next_conc_key = compute_concurrency_key(conc_json, ev_val)
 
@@ -2240,34 +2541,55 @@ pub fn Store.replay_run_with_event(mut s: Store, run_id: str, override_event_jso
         txt("[$override_event_json]"),
         txt(next_conc_key),
         num(ts_now),
-        txt(run_id),
+        txt(run_id.clone()),
     ]
-    let _ = s.db.exec_params(
-        "UPDATE runs SET event_json = ?, events_json = ?, concurrency_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = 1, ended_at_ms = 0 WHERE id = ?",
+    let updated = s.db.exec_params(
+        "UPDATE runs SET event_json = ?, events_json = ?, concurrency_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = 1, ended_at_ms = 0, replay_count = replay_count + 1 WHERE id = ?",
         p.view_of(),
     )?
     let _ = s.db.exec("COMMIT")?
-    tx_open = false
-    true
+    committed = true
+    updated > 0
 }
 
 /// Tear down a PR preview / branch environment cleanly.
-pub fn Store.delete_env(mut s: Store, env_name: str) -> i64
+pub fn Store.delete_env(mut s: Store, env_name: str, ts_now: i64) -> i64
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+        }
+    }
     let p_cron: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
     let _ = s.db.exec_params("DELETE FROM cron_state WHERE fn_id IN (SELECT id FROM functions WHERE env = ?)", p_cron.view_of())?
     let p_fe: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
     let _ = s.db.exec_params("DELETE FROM function_events WHERE env = ?", p_fe.view_of())?
-    let p_ew: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
-    let _ = s.db.exec_params("DELETE FROM event_waiters WHERE run_id IN (SELECT id FROM runs WHERE env = ?)", p_ew.view_of())?
     let p1: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
     let _ = s.db.exec_params("DELETE FROM apps WHERE env = ?", p1.view_of())?
     let p2: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
     let fns = s.db.exec_params("DELETE FROM functions WHERE env = ?", p2.view_of())?
-    let p3: Vec<bsqlite.OwnedVal> = [txt(env_name)]
-    let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END WHERE env = ? AND status IN ('QUEUED','RUNNING','SLEEPING','WAITING','DEBOUNCING','BATCHING')", p3.view_of())?
+    let pq: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
+    let prs = s.db.query_params(
+        "SELECT parent_run_id, parent_step_id FROM runs WHERE env = ? AND status IN ('QUEUED','RUNNING','SLEEPING','WAITING','DEBOUNCING','BATCHING') AND parent_run_id != ''",
+        pq.view_of(),
+    )?
+    let p3: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(env_name)]
+    let _ = s.db.exec_params("UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END, parent_run_id = '', parent_step_id = '' WHERE env = ? AND status IN ('QUEUED','RUNNING','SLEEPING','WAITING','DEBOUNCING','BATCHING')", p3.view_of())?
+    for i in 0..prs.rows.len() {
+        s.wake_waiting_parent(
+            cell_str(prs, i, 0),
+            cell_str(prs, i, 1),
+            "{\"error\":{\"name\":\"CancelledError\",\"message\":\"Invoked child run was cancelled\"}}",
+            ts_now,
+        )?
+    }
+    let _ = s.db.exec("DELETE FROM event_waiters WHERE run_id IN (SELECT id FROM runs WHERE status != 'WAITING')")?
+    let _ = s.db.exec("COMMIT")?
+    committed = true
     fns
 }
 
@@ -2417,9 +2739,9 @@ pub fn Store.claim_connect_runs(mut s: Store, app_id: str, ts_now: i64, limit: i
                     let per_key_lim = std.num.min(rem_fn, 8)
                     let cp_q: Vec<bsqlite.OwnedVal> = [txt(target_fn.clone()), txt(ck), num(claim_ts), num(claim_ts), num(claim_ts), num(per_key_lim)]
                     let q_sql = if require_token {
-                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms FROM runs WHERE fn_id = ? AND concurrency_key = ? AND app_url = 'connect://' AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
+                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms, replay_count FROM runs WHERE fn_id = ? AND concurrency_key = ? AND app_url = 'connect://' AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
                     } else {
-                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms FROM runs WHERE fn_id = ? AND concurrency_key = ? AND app_url = 'connect://' AND reclaimed = 0 AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
+                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms, replay_count FROM runs WHERE fn_id = ? AND concurrency_key = ? AND app_url = 'connect://' AND reclaimed = 0 AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
                     }
                     s.db.query_params(q_sql, cp_q.view_of())?
                 }
@@ -2427,9 +2749,9 @@ pub fn Store.claim_connect_runs(mut s: Store, app_id: str, ts_now: i64, limit: i
                     let q_limit = std.num.min(std.num.max(rem_fn * 2, 32), 256)
                     let cp_q: Vec<bsqlite.OwnedVal> = [txt(target_fn.clone()), num(claim_ts), num(claim_ts), num(claim_ts), num(q_limit)]
                     let q_sql = if require_token {
-                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms FROM runs WHERE fn_id = ? AND app_url = 'connect://' AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
+                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms, replay_count FROM runs WHERE fn_id = ? AND app_url = 'connect://' AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
                     } else {
-                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms FROM runs WHERE fn_id = ? AND app_url = 'connect://' AND reclaimed = 0 AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
+                        "SELECT id, fn_id, app_url, event_id, event_json, events_json, attempt, max_attempts, steps_json, is_failure_run, lease_token, reclaimed, concurrency_key, started_at_ms, finish_timeout_ms, replay_count FROM runs WHERE fn_id = ? AND app_url = 'connect://' AND reclaimed = 0 AND status IN ('QUEUED', 'SLEEPING', 'DEBOUNCING', 'BATCHING') AND run_after_ms <= ? AND NOT (status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ?) AND NOT (finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ?) ORDER BY priority DESC, run_after_ms ASC LIMIT ?"
                     }
                     s.db.query_params(q_sql, cp_q.view_of())?
                 }
@@ -2505,6 +2827,7 @@ pub fn Store.claim_connect_runs(mut s: Store, app_id: str, ts_now: i64, limit: i
                     token_required: require_token,
                     retry_base_ms: -1,
                     retry_max_ms: -1,
+                    replay_count: cell_i64(rs, i, 15),
                 })
             }
         }
@@ -2545,12 +2868,23 @@ pub fn Store.replay_run(mut s: Store, run_id: str, ts_now: i64) -> bool
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let tx_open = false
-    errdefer {
-        if tx_open { s.rollback_tx() }
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+        }
     }
-    let _ = s.db.exec("BEGIN")?
-    tx_open = true
+    let p: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(run_id.clone())]
+    let updated = s.db.exec_params(
+        "UPDATE runs SET status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = 1, ended_at_ms = 0, replay_count = replay_count + 1 WHERE id = ?",
+        p.view_of(),
+    )?
+    if updated == 0 {
+        let _ = s.db.exec("COMMIT")?
+        committed = true
+        return false
+    }
     let cp: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(run_id.clone())]
     let _ = s.db.exec_params(
         "UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END, parent_run_id = '', parent_step_id = '' WHERE parent_run_id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING')",
@@ -2558,15 +2892,10 @@ pub fn Store.replay_run(mut s: Store, run_id: str, ts_now: i64) -> bool
     )?
     let dp: Vec<bsqlite.OwnedVal> = [txt(run_id.clone())]
     let _ = s.db.exec_params("UPDATE runs SET parent_run_id = '', parent_step_id = '' WHERE parent_run_id = ?", dp.view_of())?
-    let dw: Vec<bsqlite.OwnedVal> = [txt(run_id.clone())]
+    let dw: Vec<bsqlite.OwnedVal> = [txt(run_id)]
     let _ = s.db.exec_params("DELETE FROM event_waiters WHERE run_id = ?", dw.view_of())?
-    let p: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(run_id)]
-    let _ = s.db.exec_params(
-        "UPDATE runs SET status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = 1, ended_at_ms = 0 WHERE id = ?",
-        p.view_of(),
-    )?
     let _ = s.db.exec("COMMIT")?
-    tx_open = false
+    committed = true
     true
 }
 
@@ -2597,6 +2926,12 @@ pub fn Store.reclaim_stale_runs(mut s: Store, ts_now: i64, stale_ms: i64) -> i64
     fails { bsqlite.Error }
 {
     let cutoff = ts_now - stale_ms
+    let peek_p: Vec<bsqlite.OwnedVal> = [num(cutoff)]
+    let peek_rs = s.db.query_params(
+        "SELECT 1 FROM runs WHERE status = 'RUNNING' AND leased_at_ms > 0 AND leased_at_ms < ? LIMIT 1",
+        peek_p.view_of(),
+    )?
+    if peek_rs.rows.len() == 0 { return 0 }
     let p: Vec<bsqlite.OwnedVal> = [num(ts_now), num(cutoff)]
     s.db.exec_params(
         "UPDATE runs SET status = 'QUEUED', run_after_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = 1 WHERE status = 'RUNNING' AND leased_at_ms > 0 AND leased_at_ms < ?",
@@ -2609,25 +2944,35 @@ pub fn Store.cancel_fn_runs(mut s: Store, fn_id: str, ts_now: i64) -> i64
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let tx_open = false
-    errdefer {
-        if tx_open { s.rollback_tx() }
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed {
+            s.rollback_if_in_tx()
+        }
     }
-    let _ = s.db.exec("BEGIN")?
-    tx_open = true
-    let dw: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone())]
-    let _ = s.db.exec_params(
-        "DELETE FROM event_waiters WHERE run_id IN (SELECT id FROM runs WHERE fn_id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING'))",
-        dw.view_of(),
+    let pq: Vec<bsqlite.OwnedVal> = [txt(fn_id.clone())]
+    let prs = s.db.query_params(
+        "SELECT parent_run_id, parent_step_id FROM runs WHERE fn_id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING') AND parent_run_id != ''",
+        pq.view_of(),
     )?
     let p: Vec<bsqlite.OwnedVal> = [num(ts_now), txt(fn_id)]
-    let n = s.db.exec_params(
-        "UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END WHERE fn_id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING')",
+    let cancelled = s.db.exec_params(
+        "UPDATE runs SET status = 'CANCELLED', ended_at_ms = ?, leased_at_ms = 0, lease_token = lease_token + 1, reclaimed = CASE WHEN status = 'RUNNING' THEN 1 ELSE reclaimed END, parent_run_id = '', parent_step_id = '' WHERE fn_id = ? AND status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING', 'DEBOUNCING', 'BATCHING')",
         p.view_of(),
     )?
+    for i in 0..prs.rows.len() {
+        s.wake_waiting_parent(
+            cell_str(prs, i, 0),
+            cell_str(prs, i, 1),
+            "{\"error\":{\"name\":\"CancelledError\",\"message\":\"Invoked child run was cancelled\"}}",
+            ts_now,
+        )?
+    }
+    let _ = s.db.exec("DELETE FROM event_waiters WHERE run_id IN (SELECT id FROM runs WHERE status != 'WAITING')")?
     let _ = s.db.exec("COMMIT")?
-    tx_open = false
-    n
+    committed = true
+    cancelled
 }
 
 /// Publish a realtime message to a channel/topic.
@@ -2859,30 +3204,24 @@ test "lease renewal after sleep > stale_lease_ms and stale token guard" {
         let ev = std.json.decode<std.json.Value>(r#"{"name":"go","data":{}}"#)?
         let _ = store.ingest_single_event(ev, 1000)?
 
-        // Claim Step 1 at t=1000, sleep for 5000ms (> 4500ms lease)
         let d1 = store.claim_due_runs(1000, 10)?
         assert d1.len() == 1
         assert d1[0].lease_token == 1
         assert store.sleep_run_with_steps(d1[0].id.clone(), d1[0].lease_token, d1[0].steps_json.clone(), "nap", 6000)?
 
-        // Claim Step 2 at t=6000 -> leased_at_ms updated to 6000, started_at_ms remains 1000
         let d2 = store.claim_due_runs(6000, 10)?
         assert d2.len() == 1
         assert d2[0].lease_token == 2
 
-        // At t=10000 (4000ms after claim < 4500ms lease, even though 9000ms after started_at_ms!), must NOT reclaim!
         let reclaimed_early = store.reclaim_stale_runs(10000, 4500)?
         assert reclaimed_early == 0
 
-        // At t=10600 (4600ms after claim > 4500ms lease), MUST reclaim and bump lease_token!
         let reclaimed_late = store.reclaim_stale_runs(10600, 4500)?
         assert reclaimed_late == 1
 
-        // Stale worker with old token (2) MUST fail to commit!
         let stale_ok = store.complete_run_fast(d2[0].id.clone(), d2[0].lease_token, "", "", "\"stale\"", 10650)?
         assert !stale_ok
 
-        // New worker claims with fresh token (> 2) and succeeds!
         let d3 = store.claim_due_runs(10700, 10)?
         assert d3.len() == 1
         assert d3[0].lease_token > d2[0].lease_token
@@ -2907,19 +3246,15 @@ test "boot orphan requeue and exponential backoff" {
         let d1 = store.claim_due_runs(1000, 10)?
         assert d1.len() == 1
 
-        // Simulate hard crash & reboot 50ms later (well below 900_000ms lease)
         let requeued = store.requeue_orphaned_runs(1050)?
         assert requeued == 1
 
-        // Old token cannot commit
         assert !(store.complete_run_fast(d1[0].id.clone(), d1[0].lease_token, "", "", "\"old\"", 1060)?)
 
-        // Re-claimable immediately!
         let d2 = store.claim_due_runs(1050, 10)?
         assert d2.len() == 1
         assert d2[0].lease_token > d1[0].lease_token
 
-        // Verify default backoff spans minutes across 3 retries
         let b1 = compute_retry_delay_ms(1, 2_000, 3_600_000)
         let b2 = compute_retry_delay_ms(2, 2_000, 3_600_000)
         let b3 = compute_retry_delay_ms(3, 2_000, 3_600_000)
@@ -2927,4 +3262,110 @@ test "boot orphan requeue and exponential backoff" {
         assert b2 >= 12_800 && b2 <= 19_200
         assert b3 >= 96_000 && b3 <= 144_000
     }
+}
+
+test "store rejects write-locked ingestion cleanly without wedging transaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-lock")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db_path = std.path.join(dir.path(), "vein.db")
+        let store = Store.open_with_sync(db_path.clone(), true)?
+        defer Store.close(move store)
+        store.set_busy_timeout_ms(50)
+
+        let seed_ev = std.json.decode<std.json.Value>(r#"{"id":"seed-1","name":"demo/seed","data":{}}"#)?
+        let seed_batch: Vec<std.json.Value> = [seed_ev]
+        let seed_ids = store.ingest_events_batch(seed_batch.view_of(), "prod", 1000)?
+        assert seed_ids.len() == 1
+        assert seed_ids[0] == "seed-1"
+
+        let locker = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move locker)
+        let _ = locker.exec("BEGIN IMMEDIATE")?
+
+        assert (try store.check_writable(25)) is .Err(.Busy)
+        assert !store.db.is_in_transaction()
+
+        let locked_ev = std.json.decode<std.json.Value>(r#"{"id":"ev-locked","name":"demo/locked","data":{}}"#)?
+        let locked_batch: Vec<std.json.Value> = [locked_ev]
+        assert (try store.ingest_events_batch(locked_batch.view_of(), "prod", 1001)) is .Err(.Busy)
+        assert !store.db.is_in_transaction()
+
+        let _ = locker.exec("ROLLBACK")?
+
+        store.check_writable(50)?
+        let after_ev = std.json.decode<std.json.Value>(r#"{"id":"ev-after","name":"demo/after","data":{}}"#)?
+        let after_batch: Vec<std.json.Value> = [after_ev]
+        let after_ids = store.ingest_events_batch(after_batch.view_of(), "prod", 1002)?
+        assert after_ids.len() == 1
+        assert after_ids[0] == "ev-after"
+        assert !store.db.is_in_transaction()
+    }
+}
+
+test "store batch ingestion rolls back atomically on invalid event" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-atomic")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db_path = std.path.join(dir.path(), "vein.db")
+        let store = Store.open(db_path)?
+        defer Store.close(move store)
+
+        let good_ev = std.json.decode<std.json.Value>(r#"{"id":"ev-1","name":"demo/ok","data":{}}"#)?
+        let bad_ev = std.json.decode<std.json.Value>(r#"{"data":{}}"#)?
+        let mixed: Vec<std.json.Value> = [good_ev, bad_ev]
+        assert (try store.ingest_events_batch(mixed.view_of(), "prod", 1000)) is .Err(.Usage)
+        assert !store.db.is_in_transaction()
+
+        let ep: Vec<bsqlite.OwnedVal> = []
+        let cnt = cell_i64(store.db.query_params("SELECT COUNT(*) FROM events", ep.view_of())?, 0, 0)
+        assert cnt == 0
+    }
+}
+
+test "store migrates legacy events primary key to composite (env, id) without losing rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-mig")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let db_path = std.path.join(dir.path(), "legacy.db")
+
+        {
+            let raw_db = bsqlite.Database.open_rw(db_path.clone())?
+            defer bsqlite.Database.close(move raw_db)
+            let _ = raw_db.exec(r#"
+CREATE TABLE events (
+    id TEXT PRIMARY KEY,
+    env TEXT NOT NULL DEFAULT 'prod',
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL DEFAULT '{}',
+    user_json TEXT NOT NULL DEFAULT '{}',
+    ts_ms INTEGER NOT NULL,
+    raw_json TEXT NOT NULL,
+    received_at_ms INTEGER NOT NULL
+);
+INSERT INTO events (id, env, name, data_json, user_json, ts_ms, raw_json, received_at_ms)
+VALUES ('shared-1', 'env-a', 'demo/ev', '{}', '{}', 1000, '{"id":"shared-1","name":"demo/ev"}', 1000);
+"#)?
+        }
+
+        let store = Store.open(db_path)?
+        defer Store.close(move store)
+
+        let ev_b = std.json.decode<std.json.Value>(r#"{"id":"shared-1","name":"demo/ev","data":{}}"#)?
+        let batch_b: Vec<std.json.Value> = [ev_b]
+        let ids_b = store.ingest_events_batch(batch_b.view_of(), "env-b", 2000)?
+        assert ids_b.len() == 1
+        assert ids_b[0] == "shared-1"
+
+        let ep: Vec<bsqlite.OwnedVal> = []
+        let cnt = cell_i64(store.db.query_params("SELECT COUNT(*) FROM events WHERE id = 'shared-1'", ep.view_of())?, 0, 0)
+        assert cnt == 2
+    }
+}
+
+test "steps_json_has_key checks top-level JSON keys only" {
+    assert !steps_json_has_key("{\"prepare\":{\"action\":\"charge\"}}", "charge")
+    assert !steps_json_has_key("{\"prepare\":{\"charge\":100}}", "charge")
+    assert steps_json_has_key("{\"prepare\":{\"action\":\"charge\"},\"charge\":{\"data\":true}}", "charge")
+    assert !steps_json_has_key("{}", "charge")
 }
