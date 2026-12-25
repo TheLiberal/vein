@@ -1,0 +1,9 @@
+dbs:
+  - path: ${DB_PATH}
+    replica:
+      type: s3
+      bucket: ${R2_BUCKET}
+      endpoint: ${R2_ENDPOINT}
+      region: auto
+      path: ${EPOCH_PREFIX}
+      sync-interval: 10s
