@@ -11,8 +11,9 @@ services:
       VEIN_SYNC_MODE: "full"
       VEIN_PROD: "true"
       VEIN_SIGNING_KEY: "${VEIN_SIGNING_KEY:?Set VEIN_SIGNING_KEY}"
-      VEIN_EVENT_KEY: "${VEIN_EVENT_KEY:-}"
-      VEIN_ADMIN_TOKEN: "${VEIN_ADMIN_TOKEN:-}"
+      VEIN_EVENT_KEY: "${VEIN_EVENT_KEY:?Set VEIN_EVENT_KEY}"
+      VEIN_ADMIN_TOKEN: "${VEIN_ADMIN_TOKEN:?Set VEIN_ADMIN_TOKEN}"
+      VEIN_OUTBOUND_PROXY: "${VEIN_OUTBOUND_PROXY:-}"
       VEIN_APP_URL: "${VEIN_APP_URL:-}"
     volumes:
       - vein_data:/data

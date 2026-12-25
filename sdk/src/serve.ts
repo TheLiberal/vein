@@ -9,6 +9,8 @@ import type { InngestFunction } from "./function.js";
 import { createStepTurn } from "./step.js";
 import type { EventPayload, MiddlewareRunHooks } from "./types.js";
 
+export const _INTERNAL_CONNECT_DISPATCH = Symbol("vein.internal.connectDispatch");
+
 export interface ServeHandlerOptions {
   client: Inngest.Any;
   functions: readonly InngestFunction.Any[];
@@ -17,6 +19,8 @@ export interface ServeHandlerOptions {
   signingKey?: string;
   streaming?: "allow" | "force" | false;
   logLevel?: "fatal" | "error" | "warn" | "info" | "debug" | "silent";
+  /** @internal */
+  [_INTERNAL_CONNECT_DISPATCH]?: boolean;
 }
 
 function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
@@ -39,16 +43,7 @@ function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
   return "60";
 }
 
-async function verifySignature(
-  signingKey: string,
-  bodyText: string,
-  sigHeader: string | null
-): Promise<boolean> {
-  if (!sigHeader) return false;
-  const parts = Object.fromEntries(sigHeader.split("&").map((kv) => kv.split("=")));
-  const ts = parts.t;
-  const sig = parts.s;
-  if (!ts || !sig) return false;
+async function computeHmacHex(signingKey: string, message: string): Promise<string> {
   const cleanKey = signingKey.replace(/^signkey-(prod|test)-/, "");
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
@@ -60,16 +55,58 @@ async function verifySignature(
   const macBuf = await crypto.subtle.sign(
     "HMAC",
     cryptoKey,
-    new TextEncoder().encode(`${bodyText}${ts}`)
+    new TextEncoder().encode(message)
   );
-  const expected = Array.from(new Uint8Array(macBuf))
+  return Array.from(new Uint8Array(macBuf))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-  return expected === sig.toLowerCase();
+}
+
+function constTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function verifySignature(
+  signingKey: string,
+  bodyText: string,
+  sigHeader: string | null
+): Promise<boolean> {
+  if (!sigHeader) return false;
+  const parts = Object.fromEntries(sigHeader.split("&").map((kv) => kv.split("=")));
+  const ts = parts.t;
+  const sig = parts.s;
+  if (!ts || !sig || !/^\d+$/.test(ts)) return false;
+  const tsNum = Number(ts);
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(tsNum) || Math.abs(nowSecs - tsNum) > 300) {
+    return false;
+  }
+  const expected = await computeHmacHex(signingKey, `${bodyText}${ts}`);
+  return constTimeEqual(expected, sig.toLowerCase());
+}
+
+function nonEmpty(v: string | undefined): string | undefined {
+  return v && v.length > 0 ? v : undefined;
 }
 
 export function createServeHandler(opts: ServeHandlerOptions) {
   const { client, functions } = opts;
+  const isInternalConnect = opts[_INTERNAL_CONNECT_DISPATCH] === true;
+
+  function resolveSigningKey(): string | undefined {
+    const procEnv: Record<string, string | undefined> | undefined = (globalThis as any).process?.env;
+    return nonEmpty(opts.signingKey) ?? nonEmpty(procEnv?.VEIN_SIGNING_KEY) ?? nonEmpty(procEnv?.INNGEST_SIGNING_KEY);
+  }
+
+  function resolveConfiguredHost(): string | undefined {
+    const procEnv: Record<string, string | undefined> | undefined = (globalThis as any).process?.env;
+    return nonEmpty(opts.serveHost) ?? nonEmpty(procEnv?.VEIN_SERVE_HOST) ?? nonEmpty(procEnv?.INNGEST_SERVE_HOST);
+  }
 
   // Build fast O(1) lookup table by full ID and raw slug
   const fnMap = new Map<string, InngestFunction.Any>();
@@ -80,9 +117,22 @@ export function createServeHandler(opts: ServeHandlerOptions) {
 
   function resolveAppUrl(req: Request): string {
     const u = new URL(req.url);
-    const host = opts.serveHost ?? `${u.protocol}//${u.host}`;
+    const host = resolveConfiguredHost() ?? `${u.protocol}//${u.host}`;
     const path = opts.servePath ?? u.pathname;
-    return `${host.replace(/\/$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
+    const rawQs = u.search.startsWith("?") ? u.search.slice(1) : "";
+    const kept = rawQs
+      ? rawQs.split("&").filter((part) => {
+          const eqIdx = part.indexOf("=");
+          const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+          let decodedKey = rawKey;
+          try {
+            decodedKey = decodeURIComponent(rawKey);
+          } catch {}
+          return decodedKey !== "fnId" && decodedKey !== "stepId";
+        })
+      : [];
+    const qs = kept.length > 0 ? `?${kept.join("&")}` : "";
+    return `${host.replace(/\/$/, "")}${path.startsWith("/") ? path : `/${path}`}${qs}`;
   }
 
   function buildRegistrationPayload(appUrl: string) {
@@ -104,9 +154,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       {
         function_count: functions.length,
         has_event_key: Boolean(client.getEventKey()),
-        has_signing_key: Boolean(
-          opts.signingKey ?? (globalThis as any).process?.env?.INNGEST_SIGNING_KEY
-        ),
+        has_signing_key: Boolean(resolveSigningKey()),
         mode: client.isDev ? "dev" : "cloud",
         schema_version: "2024-05-24",
         sdk_language: "ts",
@@ -125,38 +173,127 @@ export function createServeHandler(opts: ServeHandlerOptions) {
   }
 
   async function handlePut(req: Request): Promise<Response> {
+    const procEnv: Record<string, string | undefined> | undefined = (globalThis as any).process?.env;
+    const signingKey = resolveSigningKey();
+    const adminToken = procEnv?.VEIN_ADMIN_TOKEN;
+    const configuredHost = resolveConfiguredHost();
+    const isPullSync = req.headers.get("x-vein-pull-sync") === "1";
+    const challenge = req.headers.get("x-vein-ownership-challenge");
+
+    // In non-dev mode, never allow an unauthenticated caller to mint ownership proofs or
+    // trigger credentialed /fn/register pushes using an untrusted Host header.
+    let verifiedPullSyncSig = false;
+    if (!client.isDev) {
+      if (challenge && !isPullSync) {
+        return Response.json(
+          { error: "X-Vein-Ownership-Challenge requires X-Vein-Pull-Sync: 1" },
+          { status: 400 }
+        );
+      }
+      if (isPullSync) {
+        if (!signingKey) {
+          return Response.json(
+            { error: "Signing key required for pull-sync/ownership challenge" },
+            { status: 401 }
+          );
+        }
+        const valid = await verifySignature(
+          signingKey,
+          "",
+          req.headers.get("x-inngest-signature")
+        );
+        if (!valid) {
+          return Response.json(
+            { error: "Invalid X-Inngest-Signature" },
+            { status: 401 }
+          );
+        }
+        verifiedPullSyncSig = true;
+      } else {
+        // Non-pull-sync push registration in production requires caller auth (admin token,
+        // signing key bearer, or valid signature) AND a pinned serveHost.
+        const authHdr = req.headers.get("authorization") ?? "";
+        const okAdmin = Boolean(adminToken && constTimeEqual(authHdr.trim(), `Bearer ${adminToken}`));
+        const okKey = Boolean(signingKey && constTimeEqual(authHdr.trim(), `Bearer ${signingKey}`));
+        const okSig = Boolean(
+          signingKey && (await verifySignature(signingKey, "", req.headers.get("x-inngest-signature")))
+        );
+        if (!okAdmin && !okKey && !okSig) {
+          return Response.json(
+            { error: "Unauthorized PUT registration in non-dev mode" },
+            { status: 401 }
+          );
+        }
+        if (!configuredHost) {
+          return Response.json(
+            { error: "serveHost (or VEIN_SERVE_HOST) must be configured for non-dev push registration" },
+            { status: 400 }
+          );
+        }
+      }
+    }
+
     const appUrl = resolveAppUrl(req);
     const payload = buildRegistrationPayload(appUrl);
 
-    // Push registration to Vein engine unless Vein itself initiated this pull-sync
-    const isPullSync = req.headers.get("x-vein-pull-sync") === "1";
     const baseUrl = client.getBaseUrl();
     if (baseUrl && !isPullSync) {
-      try {
-        await globalThis.fetch(`${baseUrl}/fn/register`, {
-          method: "PUT",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Inngest-SDK": "vein:v0.1.0",
-          },
-          body: JSON.stringify(payload),
-        });
-      } catch {
-        // Non-fatal if Vein engine pulled via PUT and will read our response body directly
+      const bodyStr = JSON.stringify(payload);
+      const regHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Inngest-SDK": "vein:v0.1.0",
+      };
+      if (adminToken) {
+        regHeaders["Authorization"] = `Bearer ${adminToken}`;
+      } else if (signingKey) {
+        const tsSecs = Math.floor(Date.now() / 1000);
+        const sigHex = await computeHmacHex(signingKey, `${bodyStr}${tsSecs}`);
+        regHeaders["X-Inngest-Signature"] = `t=${tsSecs}&s=${sigHex}`;
+        regHeaders["Authorization"] = `Bearer ${signingKey}`;
       }
+      if (client.env) {
+        regHeaders["X-Inngest-Env"] = client.env;
+      }
+      try {
+        const res = await globalThis.fetch(`${baseUrl}/fn/register`, {
+          method: "PUT",
+          headers: regHeaders,
+          body: bodyStr,
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          return Response.json(
+            { error: `Vein registration failed (${res.status})`, detail: errText },
+            { status: res.status }
+          );
+        }
+      } catch {
+        // Non-fatal if Vein engine is unreachable during local pull-sync
+      }
+    }
+
+    const respHeaders: Record<string, string> = {
+      "X-Inngest-SDK": "vein:v0.1.0",
+    };
+    // Only emit X-Vein-Ownership-Proof on verified pull-sync requests (and in non-dev mode,
+    // only when serveHost is explicitly configured so untrusted Host headers can never be signed).
+    if (isPullSync && challenge && signingKey && (client.isDev || (verifiedPullSyncSig && Boolean(configuredHost)))) {
+      respHeaders["X-Vein-Ownership-Proof"] = await computeHmacHex(
+        signingKey,
+        `${challenge}:${appUrl}`
+      );
     }
 
     return Response.json(payload, {
       status: 200,
-      headers: {
-        "X-Inngest-SDK": "vein:v0.1.0",
-      },
+      headers: respHeaders,
     });
   }
 
   async function handlePost(req: Request): Promise<Response> {
     const url = new URL(req.url);
-    const fnId = url.searchParams.get("fnId") ?? "";
+    const fnIds = url.searchParams.getAll("fnId");
+    const fnId = fnIds.length > 0 ? fnIds[fnIds.length - 1] : "";
     const fn = fnMap.get(fnId);
 
     if (!fn) {
@@ -167,9 +304,14 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     }
 
     const rawText = await req.text();
-    const signingKey =
-      opts.signingKey ?? (globalThis as any).process?.env?.INNGEST_SIGNING_KEY;
-    if (signingKey && !client.isDev) {
+    const signingKey = resolveSigningKey();
+    if (!client.isDev && !isInternalConnect) {
+      if (!signingKey) {
+        return Response.json(
+          { error: "Signing key required in non-dev mode" },
+          { status: 401, headers: { "X-Inngest-No-Retry": "true" } }
+        );
+      }
       const valid = await verifySignature(
         signingKey,
         rawText,

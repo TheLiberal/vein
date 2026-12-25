@@ -43,7 +43,7 @@ open http://127.0.0.1:8288/
 
 - **Render (1-Click Blueprint):** [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/TheLiberal/vein)
 - **Fly.io:** `fly launch --config deploy/fly.toml` (pulls `ghcr.io/theliberal/vein:latest`, NVMe volume + auto-TLS)
-- **Docker Compose:** `VEIN_SIGNING_KEY=$(openssl rand -hex 32) docker compose -f deploy/docker-compose.yml up -d`
+- **Docker Compose:** `VEIN_SIGNING_KEY=$(openssl rand -hex 32) VEIN_EVENT_KEY=$(openssl rand -hex 24) VEIN_ADMIN_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker-compose.yml up -d`
 - **Ubuntu/Debian VPS (auto-HTTPS + systemd + random secrets):**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/deploy/vps-setup.sh | sudo sh -s -- vein.yourdomain.com

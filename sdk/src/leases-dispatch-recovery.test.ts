@@ -78,10 +78,13 @@ async function spawnVein(
   return proc;
 }
 
-async function registerApp(port: number, appName: string, url: string, functions: any[]) {
+async function registerApp(port: number, appName: string, url: string, functions: any[], token?: string) {
   const res = await fetch(`http://127.0.0.1:${port}/fn/register`, {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
     body: JSON.stringify({ appName, url, functions }),
   });
   expect(res.ok).toBe(true);
@@ -976,7 +979,7 @@ test("Connect requires admin auth and rejects missing, stale and duplicate gener
   await spawnVein(port, makeTempDb("vein-ack-"), [], { VEIN_ADMIN_TOKEN: token });
   await registerApp(port, "test-ack", "connect://", [
     { id: "ack", triggers: [{ event: "ack/start" }] },
-  ]);
+  ], token);
   await sendEvents(port, { name: "ack/start", data: {} });
   const post = (route: string, data: object, auth = true) =>
     fetch(`http://127.0.0.1:${port}/v1/connect/${route}`, {

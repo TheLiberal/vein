@@ -1,6 +1,6 @@
 import type { Inngest } from "./client.js";
 import type { InngestFunction } from "./function.js";
-import { createServeHandler } from "./serve.js";
+import { _INTERNAL_CONNECT_DISPATCH, createServeHandler } from "./serve.js";
 
 export interface ConnectAppConfig {
   client: Inngest.Any;
@@ -11,7 +11,9 @@ export interface ConnectOptions {
   apps: ConnectAppConfig[];
   /** Base URL of the Vein engine (defaults to client.getBaseUrl()). */
   baseUrl?: string;
-  /** Engine admin token for authenticated registration, polling and ACKs. */
+  /** Signing key for authenticating connect registration/poll/ack (env: VEIN_SIGNING_KEY / INNGEST_SIGNING_KEY). */
+  signingKey?: string;
+  /** Admin token for authenticating connect registration/poll/ack (env: VEIN_ADMIN_TOKEN). */
   adminToken?: string;
   /** Max concurrent executions pulled per poll (default 16). */
   maxWorkerConcurrency?: number;
@@ -35,25 +37,37 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
     throw new Error("connect() requires at least one app");
   }
   const baseUrl = (opts.baseUrl ?? opts.apps[0].client.getBaseUrl()).replace(/\/$/, "");
-  const engineHeaders = {
-    "Content-Type": "application/json",
-    ...(opts.adminToken ? { Authorization: `Bearer ${opts.adminToken}` } : {}),
-  };
   const limit = opts.maxWorkerConcurrency ?? 16;
   const pollMs = opts.pollIntervalMs ?? 50;
+  const procEnv: Record<string, string | undefined> | undefined = (globalThis as any).process?.env;
+  const nonEmpty = (v: string | undefined) => (v && v.length > 0 ? v : undefined);
+  const adminToken = nonEmpty(opts.adminToken) ?? nonEmpty(procEnv?.VEIN_ADMIN_TOKEN) ?? "";
+  const signingKey =
+    nonEmpty(opts.signingKey) ?? nonEmpty(procEnv?.VEIN_SIGNING_KEY) ?? nonEmpty(procEnv?.INNGEST_SIGNING_KEY) ?? "";
+  const authHeaders: Record<string, string> = {};
+  if (adminToken) {
+    authHeaders["Authorization"] = `Bearer ${adminToken}`;
+  } else if (signingKey) {
+    authHeaders["Authorization"] = `Bearer ${signingKey}`;
+  }
 
   // Register every app with url: "connect://"
   const appEntries = opts.apps.map((app) => ({
     app,
-    handler: createServeHandler({ client: app.client, functions: app.functions }),
+    env: app.client.env || "prod",
+    handler: createServeHandler({
+      client: app.client,
+      functions: app.functions,
+      [_INTERNAL_CONNECT_DISPATCH]: true,
+    }),
   }));
 
-  for (const { app } of appEntries) {
+  for (const { app, env } of appEntries) {
     const payload = {
       appName: app.client.id,
       url: "connect://",
       appVersion: app.client.appVersion ?? "",
-      env: app.client.env ?? "prod",
+      env,
       framework: "vein-connect",
       sdk: "vein:v0.3.0",
       deployType: "connect",
@@ -61,7 +75,11 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
     };
     const res = await globalThis.fetch(`${baseUrl}/fn/register`, {
       method: "PUT",
-      headers: engineHeaders,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Inngest-Env": env,
+        ...authHeaders,
+      },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -75,15 +93,21 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
   const loop = (async () => {
     while (!closed) {
       let ranAny = false;
-      for (const { app, handler } of appEntries) {
+      for (const { app, env, handler } of appEntries) {
         if (closed) break;
         try {
           const pollRes = await globalThis.fetch(`${baseUrl}/v1/connect/poll`, {
             method: "POST",
-            headers: engineHeaders,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Inngest-Env": env,
+              ...authHeaders,
+            },
             body: JSON.stringify({
               appId: app.client.id,
+              env,
               limit,
+              protocolVersion: 2,
               supportsLeaseToken: true,
               claimTokens: true,
             }),
@@ -130,8 +154,9 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               const ackBody = JSON.stringify({
                 runId: item.runId,
                 fnId: item.fnId,
-                claimGen: item.claimGen,
-                leaseToken: item.leaseToken,
+                env,
+                leaseToken: item.leaseToken ?? item.claimGen,
+                claimGen: item.claimGen ?? item.leaseToken ?? 0,
                 claimToken: item.claimToken ?? "",
                 status: resp.status,
                 body: respBody,
@@ -160,7 +185,11 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 try {
                   const ackRes = await globalThis.fetch(`${baseUrl}/v1/connect/ack`, {
                     method: "POST",
-                    headers: engineHeaders,
+                    headers: {
+                      "Content-Type": "application/json",
+                      "X-Inngest-Env": env,
+                      ...authHeaders,
+                    },
                     body: ackBody,
                     signal:
                       closeDeadline !== null

@@ -41,12 +41,17 @@ test "expression depth fails closed and memo merges preserve other keys" {
 }
 
 test "stub sync and reactor batch apply mixed sibling opcodes once" {
-    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host } {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, http.DnsLookup, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sim.TapeCtrl.seed(17)
         http.ClientStubCtrl.on_put("/run", 200u16, TEST_APP)
         let shared = std.sync.Shared.new_mutex<Store>(move Store.open_memory()?)
         defer std.sync.Shared.release_mutex_with<Store>(move shared, { move store => Store.close(move store) })
-        assert sync_app_url(shared, "http://demo.test/run", "") is .Ok(1)
+        let cell_state = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(CELL_STATE_ACTIVE))
+        defer std.sync.Shared.release<std.sync.Atomic<u64>>(move cell_state)
+        let lease_deadline = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release<std.sync.Atomic<u64>>(move lease_deadline)
+        assert sync_app_url(shared, "http://demo.test/run", "", false, "", 0u64, cell_state, lease_deadline, false, 0u64) is .Ok(1)
         http.ClientStubCtrl.on_post("/run", 206u16, r#"[{"op":"Sleep","id":"nap","opts":{"duration":"1s"}},{"op":"StepRun","id":"a","data":1},{"op":"Step","id":"b","data":2}]"#)
         let result: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex(shared, { mut st =>
             try {
@@ -54,7 +59,7 @@ test "stub sync and reactor batch apply mixed sibling opcodes once" {
                 let runs = st.claim_due_runs(1000, 1)?
                 assert runs.len() == 1
                 let run = runs[0].clone()
-                if build_run_request(run, "", 1000) is .Some(req) {
+                if build_run_request(run, "", 1000, false, "", 0u64) is .Some(req) {
                     let resp = try { http.Client.execute(req)? } catch { _ => fail bsqlite.Error.Usage }
                     execute_batch(mut st, [.Response { run, resp }], [], 1000)?
                 }
@@ -68,6 +73,7 @@ test "stub sync and reactor batch apply mixed sibling opcodes once" {
         })
         assert result.is_ok()
         assert http.ClientStubCtrl.request_count() == 2
+    }
     }
 }
 
@@ -97,9 +103,9 @@ test "child result, cancellation and finish timeout preserve parent steps and cl
         for mode in ["output", "timeout", "cancel", "bulk", "delete"] {
             let st = Store.open_memory()?
             defer Store.close(move st)
-            let _ = st.register_app(TEST_APP, 1000)?
-            let _ = st.register_app(r#"{"appName":"other","env":"other","url":"http://demo.test/run","functions":[{"id":"child","timeouts":{"finish":"50ms"},"triggers":[]}]}"#, 1000)?
-            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(START_EVENT)?, 1000)?
+            let env = if mode == "delete" { "other" } else { "prod" }
+            let _ = st.register_app("{\"appName\":\"demo\",\"env\":\"$env\",\"url\":\"http://demo.test/run\",\"functions\":[{\"id\":\"job\",\"triggers\":[{\"event\":\"start\"}],\"retries\":2},{\"id\":\"child\",\"timeouts\":{\"finish\":\"50ms\"},\"triggers\":[]}]}", 1000)?
+            let _ = st.ingest_single_event_in_env(std.json.decode<std.json.Value>(START_EVENT)?, env, 1000)?
             let root = st.claim_due_runs(1000, 1)?
             assert root.len() == 1
             let id = root[0].id.clone()
@@ -115,16 +121,20 @@ test "child result, cancellation and finish timeout preserve parent steps and cl
                 match mode {
                     "timeout" => st.tick_timers(1070)?
                     "cancel" => { assert st.cancel_run(run.id, 1070)? == 1 }
-                    "bulk" => { assert st.cancel_fn_runs("child", 1070)? == 1 }
-                    _ => { assert st.delete_env("other", 1070)? == 1 }
+                    "bulk" => { assert st.cancel_fn_runs("prod", "child", 1070)? == 1 }
+                    _ => { assert st.delete_env("other", 1070)? == 2 }
                 }
             }
             assert st.db.query_params("SELECT id FROM event_waiters", [])?.rows.len() == 0
             let resumed = st.claim_due_runs(1100, 1)?
-            assert resumed.len() == 1 && resumed[0].id == id
-            let steps = resumed[0].steps_json.clone()
-            assert steps_json_has_key(steps, "saved") && steps_json_has_key(steps, "call")
-            assert steps.contains(if mode == "output" { "plain text" } else { "CancelledError" })
+            if mode == "delete" {
+                assert resumed.len() == 0
+            } else {
+                assert resumed.len() == 1 && resumed[0].id == id
+                let steps = resumed[0].steps_json.clone()
+                assert steps_json_has_key(steps, "saved") && steps_json_has_key(steps, "call")
+                assert steps.contains(if mode == "output" { "plain text" } else { "CancelledError" })
+            }
             assert !st.complete_run_fast(run.id, run.claim_gen, id, "call", "null", 1200)?
         }
     }

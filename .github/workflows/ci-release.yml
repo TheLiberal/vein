@@ -54,15 +54,15 @@ jobs:
       - name: Install Litestream v0.3.13
         run: |
           LS_ARCH="${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}"
-          curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-${LS_ARCH}.tar.gz" -o /tmp/litestream.tar.gz
-          tar -xzf /tmp/litestream.tar.gz -C /tmp
-          sudo mv /tmp/litestream /usr/local/bin/litestream
+          curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-${LS_ARCH}.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin litestream
+          sudo chmod 755 /usr/local/bin/litestream
           litestream version
       - name: Run full SDK E2E, MCP, and kill -9 Chaos suites
         run: |
           cd sdk && bun install && bun test
           cd ../cli && bun install && bun test
-          cd .. && bun test --timeout 15000 bench/chaos-kill9.test.ts
+          cd .. && bun test --timeout 25000 bench/chaos-kill9.test.ts bench/fencing.test.ts bench/litestream-restore.test.ts
       - name: Smoke-test Docker runtime image (${{ matrix.docker_arch }})
         run: |
           set -euo pipefail
