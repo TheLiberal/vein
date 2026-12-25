@@ -102,9 +102,9 @@ process.on("SIGTERM", async () => {
 ### Protocol Lifecycle (`sdk/src/connect.ts` & `engine/main.blood`)
 
 1. **Registration:** On startup, `connect()` sends `PUT /fn/register` with `url: "connect://"`, `deployType: "connect"`, and your full function manifest.
-2. **Pull Loop:** The worker polls `POST /v1/connect/poll` with `{ appId, limit: maxWorkerConcurrency }`. Vein atomically leases ready runs for `"connect://"` apps and returns their execution payloads.
+2. **Pull Loop:** The worker polls `POST /v1/connect/poll` with `{ appId, limit: maxWorkerConcurrency, claimTokens: true }`. Vein atomically leases ready runs for `"connect://"` apps and returns their execution payloads along with a per-claim `claimToken` (workers without `claimTokens: true` receive `426 Upgrade Required`).
 3. **Local Execution:** Each run is dispatched through `createServeHandler().POST(req)` locally — running all `InngestMiddleware` hooks, `encryptionMiddleware`, `step.run`, parallel `Promise.all` batching, and error serialization identically to HTTP `serve()`.
-4. **Acknowledgement:** The worker submits the result (`status`, `body`, `noRetry`, `attempt`, `maxAttempts`) to `POST /v1/connect/ack`. Vein commits the `206` step opcodes, schedules retries, or marks the run `COMPLETED` / `FAILED`.
+4. **Acknowledgement:** The worker submits the result (`runId`, `fnId`, `claimToken`, `status`, `body`, `noRetry`, `attempt`, `maxAttempts`) to `POST /v1/connect/ack`, retrying transient `5xx`/`429`/network failures with backoff. Vein transactionally validates and consumes `claimToken` (making retries idempotent), commits `206` step opcodes, schedules retries, or marks the run `COMPLETED` / `FAILED`.
 5. **Backpressure:** If `poll` returns runs, the worker immediately polls again after completing the batch without sleeping; when idle, it sleeps `pollIntervalMs`.
 
 ### `ConnectOptions` Reference
