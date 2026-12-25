@@ -31,6 +31,15 @@ priv const R_CORS_1: u32 = 15
 priv const R_CORS_2: u32 = 18
 priv const R_CORS_3: u32 = 19
 
+pub const CELL_STATE_ACTIVE: u64 = 0u64
+pub const CELL_STATE_STANDBY: u64 = 1u64
+pub const CELL_STATE_FENCED: u64 = 2u64
+
+priv const LEASE_OK: u8 = 0u8
+priv const LEASE_TRANSIENT_ERR: u8 = 1u8
+priv const LEASE_REVOKED: u8 = 2u8
+priv const LEASE_HIGHER_EPOCH: u8 = 3u8
+
 @derive(cli.Command)
 priv struct Cli {
     @cli.Command(last_wins: true, default: "8288", value_name: "PORT", help: "HTTP port to listen on (default 8288)")
@@ -55,6 +64,18 @@ priv struct Cli {
     stale_lease_ms: i64,
     @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Monotonic split-brain fencing epoch; 0 disables fencing (env: VEIN_CELL_EPOCH)")
     cell_epoch: u64,
+    @cli.Command(help: "Start in passive/fenced mode until lease is acquired (env: VEIN_START_FENCED)")
+    start_fenced: bool,
+    @cli.Command(help: "Serve standby /healthz while waiting for VEIN_LEASE_URL without opening DB or workers, then exit 0 on lease grant or 4 on higher epoch")
+    wait_lease: bool,
+    @cli.Command(help: "Print persisted '<fenced_epoch> <observed_epoch>' from --db and exit 0")
+    inspect_fence: bool,
+    @cli.Command(last_wins: true, default: "", value_name: "URL", help: "Optional lease heartbeat URL; loss past TTL fences the cell (env: VEIN_LEASE_URL)")
+    lease_url: str,
+    @cli.Command(last_wins: true, default: "5000", value_name: "MS", help: "Lease heartbeat expiry TTL in milliseconds before fencing (env: VEIN_LEASE_TTL_MS)")
+    lease_ttl_ms: u64,
+    @cli.Command(last_wins: true, default: "0", value_name: "MS", help: "Lease heartbeat poll interval in milliseconds; 0 = auto (env: VEIN_LEASE_INTERVAL_MS)")
+    lease_interval_ms: u64,
     @cli.Command(help: "Production mode: enforce SSRF protection (block RFC1918 private IPs) and full fsync")
     prod: bool,
     @cli.Command(last_wins: true, value_name: "URL", help: "Optional app URL to sync on boot (e.g. http://localhost:3000/api/inngest)")
@@ -87,6 +108,21 @@ priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
     }
 }
 
+priv fn env_bool_strict(name: str) -> Option<bool> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .None => .Some(false)
+        .Some(v) => {
+            if v == "1" || v == "true" || v == "TRUE" || v == "True" || v == "yes" || v == "YES" || v == "Yes" {
+                .Some(true)
+            } else if v == "0" || v == "false" || v == "FALSE" || v == "False" || v == "no" || v == "NO" || v == "No" {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
 priv fn check_admin_auth(req: view http.Request, admin_token: str) -> bool {
     if admin_token.is_empty() { return true }
     let expected_bearer = "Bearer $admin_token"
@@ -95,6 +131,43 @@ priv fn check_admin_auth(req: view http.Request, admin_token: str) -> bool {
     if req.header("x-vein-admin-token") is .Some(h) && h == admin_token { return true }
     if req.header("X-Vein-Admin-Token") is .Some(h) && h == admin_token { return true }
     false
+}
+
+/// Strictly parse a canonical non-negative base-10 integer <= i64::MAX (9223372036854775807)
+/// with no signs and no leading zeros (except "0"), ensuring Blood, SQLite, and POSIX sh agree.
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.len() > 1 && trimmed.byte(0) == 48u8 { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(trimmed)?) } catch { _ => .None }
+    match parsed {
+        .Some(v) => if v <= 9223372036854775807u64 { .Some(v) } else { .None }
+        .None => .None
+    }
+}
+
+/// Returns true iff the cell is ACTIVE and (if a lease is configured) within its monotonic TTL deadline.
+/// If the monotonic lease deadline has passed, immediately flips `cell_state` to `CELL_STATE_FENCED`.
+pub fn cell_is_active(
+    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
+) -> bool needs { std.sys.Clock } {
+    let st = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+    if st != CELL_STATE_ACTIVE { return false }
+    if has_lease {
+        let deadline = std.sync.Shared.with(lease_deadline_ms, { a => a.load(std.sync.Ordering.Acquire) })
+        if deadline == 0u64 || monotonic_ms(boot_instant) >= deadline {
+            std.sync.Shared.with(cell_state, { a => a.store(CELL_STATE_FENCED, std.sync.Ordering.Release) })
+            return false
+        }
+    }
+    true
 }
 
 priv fn request_cell_epoch(req: view http.Request) -> Option<str> {
@@ -112,14 +185,162 @@ priv fn with_epoch_header(move resp: http.Response, cell_epoch: u64) -> http.Res
     }
 }
 
+priv fn fenced_response(
+    cell_epoch: u64,
+    observed_epoch: view std.sync.Shared<std.sync.Atomic<u64>>,
+) -> http.Response {
+    let obs = std.sync.Shared.with(observed_epoch, { a => a.load(std.sync.Ordering.Acquire) })
+    with_epoch_header(
+        move json_response(412u16, "{\"error\":\"Stale cell epoch — cell fenced\",\"fenced\":true,\"localEpoch\":$cell_epoch,\"observedEpoch\":$obs}"),
+        cell_epoch,
+    )
+}
+
+priv fn fence_cell(
+    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
+    observed_epoch: view std.sync.Shared<std.sync.Atomic<u64>>,
+    fence_persisted: view std.sync.Shared<std.sync.Atomic<bool>>,
+    cell_epoch: u64,
+    new_observed: u64,
+    reason: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if new_observed > 0u64 {
+        std.sync.Shared.with(observed_epoch, { a => a.store(new_observed, std.sync.Ordering.Release) })
+    }
+    let prev_state = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+    std.sync.Shared.with(cell_state, { a => a.store(CELL_STATE_FENCED, std.sync.Ordering.Release) })
+    if prev_state != CELL_STATE_FENCED {
+        std.sys.Stdio.eprintln("vein: FENCED! $reason; halting all workers and rejecting traffic.")
+    }
+    if std.sync.Shared.with(fence_persisted, { a => a.load(std.sync.Ordering.Acquire) }) {
+        return
+    }
+    let cur_obs = std.sync.Shared.with(observed_epoch, { a => a.load(std.sync.Ordering.Acquire) })
+    let persist_obs = if cur_obs > cell_epoch { cur_obs } else { cell_epoch }
+    // When epoch fencing is disabled (cell_epoch == 0 && persist_obs == 0), skip writing (0, 0)
+    // so we do not mutate SQLite WAL after lease revocation.
+    if cell_epoch == 0u64 && persist_obs == 0u64 {
+        std.sync.Shared.with(fence_persisted, { a => a.store(true, std.sync.Ordering.Release) })
+        return
+    }
+    // Retry persistence with bounded backoff in case another SQLite connection holds a transient write lock;
+    // only mark `fence_persisted = true` AFTER SQLite confirms the write so later calls retry if needed.
+    let attempt: u64 = 0u64
+    while attempt < 40u64 {
+        let ok = std.sync.Shared.with_mutex(store_lock, { mut st =>
+            try {
+                st.record_fence_state(cell_epoch, persist_obs, reason.clone())?
+                true
+            } catch {
+                _ => false
+            }
+        })
+        if ok {
+            std.sync.Shared.with(fence_persisted, { a => a.store(true, std.sync.Ordering.Release) })
+            return
+        }
+        attempt = attempt + 1u64
+        if attempt < 40u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+        }
+    }
+    std.sys.Stdio.eprintln("vein: WARNING: failed to persist fence state to SQLite after retries (will retry; cell remains fenced in memory)")
+}
+
+priv fn check_lease_once(
+    lease_url: str,
+    cell_epoch: u64,
+    timeout_ms: u64,
+    observed_epoch: view std.sync.Shared<std.sync.Atomic<u64>>,
+    boot_instant: u64,
+) -> (u8, u64) needs { http.Client, std.sys.Clock } {
+    let eff_timeout = if timeout_ms < 50u64 { 50u64 } else { timeout_ms }
+    let send_ms = monotonic_ms(boot_instant)
+    let req = try {
+        let r = http.ClientRequest.get(lease_url)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: eff_timeout,
+                headers_ms: eff_timeout,
+                idle_ms: eff_timeout,
+                total_ms: eff_timeout,
+            })
+        if cell_epoch > 0u64 {
+            r.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r
+        }
+    } catch {
+        _ => return (LEASE_TRANSIENT_ERR, send_ms)
+    }
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r
+        .Err(_) => return (LEASE_TRANSIENT_ERR, send_ms)
+    }
+    if cell_epoch > 0u64 {
+        let hdr_opt: Option<str> = match resp.headers.get("x-vein-cell-epoch") {
+            .Some(v) => .Some(v)
+            .None => resp.headers.get("X-Vein-Cell-Epoch")
+        }
+        if hdr_opt is .Some(raw_ep) {
+            if parse_u64_strict(raw_ep) is .Some(srv_ep) {
+                if srv_ep > cell_epoch {
+                    std.sync.Shared.with(observed_epoch, { a => a.store(srv_ep, std.sync.Ordering.Release) })
+                    return (LEASE_HIGHER_EPOCH, send_ms)
+                }
+            }
+        }
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return (LEASE_OK, send_ms)
+    }
+    if resp.status == 412u16 || resp.status == 409u16 || resp.status == 403u16 {
+        return (LEASE_REVOKED, send_ms)
+    }
+    (LEASE_TRANSIENT_ERR, send_ms)
+}
+
+priv layer StandbyProbeApp(cell_epoch: u64): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", R_HEALTH)?
+        b.add(.Get, "/healthz", R_HEALTHZ)?
+        b.add(.Get, "/readyz", R_READYZ)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == R_HEALTHZ {
+            return with_epoch_header(
+                move json_response(200u16, "{\"status\":\"standby\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
+                cell_epoch,
+            )
+        }
+        if req.route_id == R_HEALTH || req.route_id == R_READYZ {
+            return with_epoch_header(
+                move json_response(503u16, "{\"status\":\"standby\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
+                cell_epoch,
+            )
+        }
+        with_epoch_header(
+            move json_response(412u16, "{\"error\":\"Cell in standby (fenced) awaiting lease\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
+            cell_epoch,
+        )
+    }
+}
+
 priv layer VeinApp(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     work_gen: view std.sync.Shared<std.sync.Atomic<u64>>,
+    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
+    observed_epoch: view std.sync.Shared<std.sync.Atomic<u64>>,
+    fence_persisted: view std.sync.Shared<std.sync.Atomic<bool>>,
+    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
     signing_key: str,
     event_key: str,
     admin_token: str,
     cell_epoch: u64,
-): http.App needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+): http.App needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_UI)?
         b.add(.Get, "/health", R_HEALTH)?
@@ -151,47 +372,120 @@ priv layer VeinApp(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) {
-            return with_epoch_header(move answer, cell_epoch)
+        // Enforce monotonic lease TTL deadline immediately on ingress too
+        let _ = cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant)
+        let cur_state = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+        if cur_state == CELL_STATE_FENCED {
+            // If an earlier SQLite lock prevented fence persistence, retry opportunistically
+            if !std.sync.Shared.with(fence_persisted, { a => a.load(std.sync.Ordering.Acquire) }) {
+                fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Retrying persisted fence write")
+            }
+            let obs = std.sync.Shared.with(observed_epoch, { a => a.load(std.sync.Ordering.Acquire) })
+            // Keep Kubernetes liveness (/healthz) at 200 so k8s does not restart-loop a fenced cell;
+            // /readyz, /health, and all API/ingest routes return 412.
+            if req.route_id == R_HEALTHZ {
+                return with_epoch_header(
+                    move json_response(200u16, "{\"status\":\"fenced\",\"fenced\":true,\"localEpoch\":$cell_epoch,\"observedEpoch\":$obs}"),
+                    cell_epoch,
+                )
+            }
+            return fenced_response(cell_epoch, observed_epoch)
         }
+
+        let is_probe_or_cors = match req.route_id {
+            R_HEALTH | R_HEALTHZ | R_READYZ | R_CORS_1 | R_CORS_2 | R_CORS_3 => true
+            _ => false
+        }
+        let is_epoch_exempt = is_probe_or_cors || req.route_id == R_METRICS
+        let is_admin_route = match req.route_id {
+            R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+            _ => false
+        }
+
+        // Authenticate BEFORE trusting X-Vein-Cell-Epoch to permanently fence the cell
+        // (prevents unauthenticated DoS from killing a cell via spoofed epoch headers).
+        let is_unmatched = http.unmatched_response(req).is_some()
+        if !is_unmatched && is_admin_route && !check_admin_auth(req, admin_token.clone()) {
+            return with_epoch_header(
+                move json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN>\",\"status\":401}"),
+                cell_epoch,
+            )
+        }
+        if !is_unmatched && req.route_id == R_EVENT_INGEST && !event_key.is_empty() {
+            let provided = req.param(0) ?? ""
+            if provided != event_key {
+                return with_epoch_header(move json_response(401u16, "{\"error\":\"Invalid event key\",\"status\":401}"), cell_epoch)
+            }
+        }
+
         if cell_epoch > 0u64 {
-            if request_cell_epoch(req) is .Some(raw_epoch) {
-                let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(raw_epoch.trim())?) } catch { _ => .None }
-                match parsed_opt {
-                    .Some(req_epoch) => {
-                        if req_epoch > cell_epoch {
-                            return with_epoch_header(
-                                move json_response(412u16, "{\"error\":\"Stale cell epoch — cell fenced\",\"localEpoch\":$cell_epoch,\"requestEpoch\":$req_epoch}"),
-                                cell_epoch,
-                            )
+            match request_cell_epoch(req) {
+                .Some(raw_epoch) => {
+                    match parse_u64_strict(raw_epoch) {
+                        .Some(req_epoch) => {
+                            if req_epoch > cell_epoch {
+                                // Only permanently fence when authentication succeeded (if any credential is configured)
+                                // and the request targets a matched non-probe route. Unauthenticated callers on
+                                // non-auth routes (e.g. /, /fn/register, /v1/connect/*, /v1/realtime/*, /health)
+                                // only have their single request rejected with 412.
+                                let auth_configured = !admin_token.is_empty() || !event_key.is_empty()
+                                let auth_verified = (!admin_token.is_empty() && check_admin_auth(req, admin_token.clone()))
+                                    || (req.route_id == R_EVENT_INGEST && !event_key.is_empty() && (req.param(0) ?? "") == event_key)
+                                if !is_probe_or_cors && !is_unmatched && (!auth_configured || auth_verified) {
+                                    fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, req_epoch, "Observed higher epoch $req_epoch > local epoch $cell_epoch")
+                                }
+                                return with_epoch_header(
+                                    move json_response(412u16, "{\"error\":\"Stale cell epoch — cell fenced\",\"fenced\":true,\"localEpoch\":$cell_epoch,\"requestEpoch\":$req_epoch}"),
+                                    cell_epoch,
+                                )
+                            }
+                            if req_epoch < cell_epoch {
+                                return with_epoch_header(
+                                    move json_response(409u16, "{\"error\":\"Outdated router epoch\",\"localEpoch\":$cell_epoch,\"requestEpoch\":$req_epoch}"),
+                                    cell_epoch,
+                                )
+                            }
                         }
-                        if req_epoch < cell_epoch {
+                        .None => {
                             return with_epoch_header(
-                                move json_response(409u16, "{\"error\":\"Outdated router epoch\",\"localEpoch\":$cell_epoch,\"requestEpoch\":$req_epoch}"),
+                                move json_response(400u16, "{\"error\":\"Invalid X-Vein-Cell-Epoch header\"}"),
                                 cell_epoch,
                             )
                         }
                     }
-                    .None => {
+                }
+                .None => {
+                    if !is_epoch_exempt {
                         return with_epoch_header(
-                            move json_response(400u16, "{\"error\":\"Invalid X-Vein-Cell-Epoch header\"}"),
+                            move json_response(412u16, "{\"error\":\"Missing required X-Vein-Cell-Epoch header\",\"localEpoch\":$cell_epoch}"),
                             cell_epoch,
                         )
                     }
                 }
             }
         }
-        let ts_now = now_ms()
-        let is_admin_route = match req.route_id {
-            R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
-            _ => false
-        }
-        if is_admin_route && !check_admin_auth(req, admin_token.clone()) {
+        if cur_state == CELL_STATE_STANDBY {
+            if req.route_id == R_HEALTHZ {
+                return with_epoch_header(
+                    move json_response(200u16, "{\"status\":\"standby\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
+                    cell_epoch,
+                )
+            }
+            if req.route_id == R_HEALTH || req.route_id == R_READYZ {
+                return with_epoch_header(
+                    move json_response(503u16, "{\"status\":\"standby\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
+                    cell_epoch,
+                )
+            }
             return with_epoch_header(
-                move json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN>\",\"status\":401}"),
+                move json_response(412u16, "{\"error\":\"Cell in standby (fenced) awaiting lease\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
                 cell_epoch,
             )
         }
+        if http.unmatched_response(req) is .Some(answer) {
+            return with_epoch_header(move answer, cell_epoch)
+        }
+        let ts_now = now_ms()
 
         let resp = match req.route_id {
             R_CORS_1 | R_CORS_2 | R_CORS_3 => {
@@ -218,37 +512,91 @@ priv layer VeinApp(
                     .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             }
             R_EVENT_INGEST => {
-                if !event_key.is_empty() {
-                    let provided = req.param(0) ?? ""
-                    if provided != event_key {
-                        return with_epoch_header(move json_response(401u16, "{\"error\":\"Invalid event key\",\"status\":401}"), cell_epoch)
-                    }
-                }
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
                 let env_hdr = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
                     _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON event payload\",\"status\":400}"), cell_epoch)
                 }
-                let ids: Vec<str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let out: Vec<str> = []
-                    match parsed {
-                        .List { items } => {
-                            // Group-commit batch event ingestion in a single WAL transaction!
-                            let _ = try st.begin_tx()
-                            for i in 0..items.len() {
-                                let id = try { st.ingest_single_event_in_env(items[i].clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
-                                if !id.is_empty() { out.push(id) }
+                // Result status: 0 = ok, 1 = fenced, 2 = commit error
+                let (ing_status, ids): (u8, Vec<str>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        (1u8, [])
+                    } else {
+                        let out: Vec<str> = []
+                        let aborted = false
+                        let commit_err = false
+                        match parsed {
+                            .List { items } => {
+                                // Group-commit batch event ingestion in a single WAL transaction!
+                                if (try st.begin_tx()).is_err() {
+                                    commit_err = true
+                                } else {
+                                    for i in 0..items.len() {
+                                        if (i & 63u64) == 0u64 && !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                            aborted = true
+                                            break
+                                        }
+                                        match (try st.ingest_single_event_in_env(items[i].clone(), env_hdr.clone(), ts_now)) {
+                                            .Ok(id) => if !id.is_empty() { out.push(id) }
+                                            .Err(_) => {
+                                                commit_err = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if aborted || !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                        let _ = try st.rollback_tx()
+                                        aborted = true
+                                    } else if commit_err {
+                                        let _ = try st.rollback_tx()
+                                    } else {
+                                        match (try st.commit_tx()) {
+                                            .Ok(_) => {}
+                                            .Err(_) => {
+                                                let _ = try st.rollback_tx()
+                                                commit_err = true
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            let _ = try st.commit_tx()
+                            .Object { .. } => {
+                                if (try st.begin_tx()).is_err() {
+                                    commit_err = true
+                                } else {
+                                    match (try st.ingest_single_event_in_env(parsed.clone(), env_hdr.clone(), ts_now)) {
+                                        .Ok(id) => {
+                                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                                let _ = try st.rollback_tx()
+                                                aborted = true
+                                            } else {
+                                                match (try st.commit_tx()) {
+                                                    .Ok(_) => {
+                                                        if !id.is_empty() { out.push(id) }
+                                                    }
+                                                    .Err(_) => {
+                                                        let _ = try st.rollback_tx()
+                                                        commit_err = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .Err(_) => {
+                                            let _ = try st.rollback_tx()
+                                            commit_err = true
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        .Object { .. } => {
-                            let id = try { st.ingest_single_event_in_env(parsed.clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
-                            if !id.is_empty() { out.push(id) }
-                        }
-                        _ => {}
+                        if aborted { (1u8, []) } else if commit_err { (2u8, []) } else { (0u8, move out) }
                     }
-                    out
                 })
+                if ing_status == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if ing_status == 2u8 {
+                    return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit event transaction\",\"status\":500}"), cell_epoch)
+                }
                 if ids.len() > 0 {
                     std.sync.Shared.with(work_gen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
                 }
@@ -264,9 +612,39 @@ priv layer VeinApp(
             }
             R_FN_REGISTER | R_FN_REGISTER_POST => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
-                let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.register_app(raw.clone(), ts_now)? } catch { _ => 0u64 }
+                let (reg_status, count): (u8, u64) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        (1u8, 0u64)
+                    } else if (try st.begin_tx()).is_err() {
+                        (2u8, 0u64)
+                    } else {
+                        let reg_opt: Option<u64> = try { .Some(st.register_app(raw.clone(), ts_now)?) } catch { _ => .None }
+                        match reg_opt {
+                            .Some(n) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    (1u8, 0u64)
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => (0u8, n)
+                                        .Err(_) => {
+                                            let _ = try st.rollback_tx()
+                                            (2u8, 0u64)
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {
+                                let _ = try st.rollback_tx()
+                                (2u8, 0u64)
+                            }
+                        }
+                    }
                 })
+                if reg_status == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if reg_status == 2u8 {
+                    return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit registration\"}"), cell_epoch)
+                }
                 json_response(200u16, "{\"status\":200,\"registered\":$count}")
             }
             R_APP_SYNC => {
@@ -281,7 +659,9 @@ priv layer VeinApp(
                 if url.is_empty() {
                     return with_epoch_header(move json_response(400u16, "{\"error\":\"Missing url\"}"), cell_epoch)
                 }
-                let count = sync_app_url(store_lock, url, signing_key.clone())
+                let (sync_st, count) = sync_app_url(store_lock, url, signing_key.clone(), cell_epoch, cell_state, lease_deadline_ms, has_lease, boot_instant)
+                if sync_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if sync_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit app sync\"}"), cell_epoch) }
                 json_response(200u16, "{\"status\":200,\"synced\":$count}")
             }
             R_LIST_APPS => {
@@ -320,9 +700,30 @@ priv layer VeinApp(
             }
             R_CANCEL_RUN => {
                 let id = req.param(0) ?? ""
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.cancel_run(id.clone(), ts_now)
+                let tx_st: u8 = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        1u8
+                    } else if (try st.begin_tx()).is_err() {
+                        2u8
+                    } else {
+                        match (try st.cancel_run(id.clone(), ts_now)) {
+                            .Ok(_) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    1u8
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => 0u8
+                                        .Err(_) => { let _ = try st.rollback_tx(); 2u8 }
+                                    }
+                                }
+                            }
+                            .Err(_) => { let _ = try st.rollback_tx(); 2u8 }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit cancel\"}"), cell_epoch) }
                 json_response(200u16, "{\"status\":\"cancelled\"}")
             }
             R_REPLAY_RUN => {
@@ -336,16 +737,58 @@ priv layer VeinApp(
                         .None => ""
                     }
                 }
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.replay_run_with_event(id.clone(), ev_override.clone(), ts_now)
+                let tx_st: u8 = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        1u8
+                    } else if (try st.begin_tx()).is_err() {
+                        2u8
+                    } else {
+                        match (try st.replay_run_with_event(id.clone(), ev_override.clone(), ts_now)) {
+                            .Ok(_) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    1u8
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => 0u8
+                                        .Err(_) => { let _ = try st.rollback_tx(); 2u8 }
+                                    }
+                                }
+                            }
+                            .Err(_) => { let _ = try st.rollback_tx(); 2u8 }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit replay\"}"), cell_epoch) }
                 json_response(200u16, "{\"status\":\"replayed\"}")
             }
             R_DELETE_ENV => {
                 let env_name = req.param(0) ?? ""
-                let removed = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.delete_env(env_name.clone())? } catch { _ => 0 }
+                let (tx_st, removed): (u8, i64) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        (1u8, 0)
+                    } else if (try st.begin_tx()).is_err() {
+                        (2u8, 0)
+                    } else {
+                        match (try st.delete_env(env_name.clone())) {
+                            .Ok(n) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    (1u8, 0)
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => (0u8, n)
+                                        .Err(_) => { let _ = try st.rollback_tx(); (2u8, 0) }
+                                    }
+                                }
+                            }
+                            .Err(_) => { let _ = try st.rollback_tx(); (2u8, 0) }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit delete_env\"}"), cell_epoch) }
                 json_response(200u16, "{\"status\":\"deleted\",\"env\":${json_quote(env_name)},\"functionsRemoved\":$removed}")
             }
             R_SEARCH_RUNS => {
@@ -360,9 +803,30 @@ priv layer VeinApp(
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
                 let app_id = match parsed.get_view("appId") { .Some(v) => v.as_str() ?? "", .None => "" }
                 let limit = match parsed.get_view("limit") { .Some(v) => v.as_i64() ?? 16, .None => 16 }
-                let runs = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.claim_connect_runs(app_id.clone(), ts_now, limit)? } catch { _ => [] }
+                let (tx_st, runs): (u8, Vec<RunRecord>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        (1u8, [])
+                    } else if (try st.begin_tx()).is_err() {
+                        (2u8, [])
+                    } else {
+                        match (try st.claim_connect_runs(app_id.clone(), ts_now, limit)) {
+                            .Ok(claimed) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    (1u8, [])
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => (0u8, move claimed)
+                                        .Err(_) => { let _ = try st.rollback_tx(); (2u8, []) }
+                                    }
+                                }
+                            }
+                            .Err(_) => { let _ = try st.rollback_tx(); (2u8, []) }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit connect poll\"}"), cell_epoch) }
                 let out = std.bytes.Bytes.new()
                 out.push_str("{\"runs\":[")
                 for i in 0..runs.len() {
@@ -407,9 +871,28 @@ priv layer VeinApp(
                     parent_run_id: "",
                     parent_step_id: "",
                 }
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    apply_run_response(mut st, run_rec, synthetic_resp, ts_now)
+                let tx_st: u8 = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        1u8
+                    } else if (try st.begin_tx()).is_err() {
+                        2u8
+                    } else {
+                        if !apply_run_response(mut st, run_rec, synthetic_resp, ts_now) {
+                            let _ = try st.rollback_tx()
+                            2u8
+                        } else if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            let _ = try st.rollback_tx()
+                            1u8
+                        } else {
+                            match (try st.commit_tx()) {
+                                .Ok(_) => 0u8
+                                .Err(_) => { let _ = try st.rollback_tx(); 2u8 }
+                            }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit connect ack\"}"), cell_epoch) }
                 json_response(200u16, "{\"ok\":true}")
             }
             R_REPLAY_FAILED => {
@@ -418,9 +901,30 @@ priv layer VeinApp(
                     .Some(v) => v.as_str() ?? ""
                     .None => ""
                 }
-                let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.replay_failed_runs(fn_filter.clone(), ts_now)? } catch { _ => 0 }
+                let (tx_st, count): (u8, i64) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        (1u8, 0)
+                    } else if (try st.begin_tx()).is_err() {
+                        (2u8, 0)
+                    } else {
+                        match (try st.replay_failed_runs(fn_filter.clone(), ts_now)) {
+                            .Ok(n) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    (1u8, 0)
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => (0u8, n)
+                                        .Err(_) => { let _ = try st.rollback_tx(); (2u8, 0) }
+                                    }
+                                }
+                            }
+                            .Err(_) => { let _ = try st.rollback_tx(); (2u8, 0) }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit replay_failed\"}"), cell_epoch) }
                 json_response(200u16, "{\"status\":\"replayed\",\"count\":$count}")
             }
             R_BULK_CANCEL => {
@@ -429,9 +933,30 @@ priv layer VeinApp(
                     .Some(v) => v.as_str() ?? ""
                     .None => ""
                 }
-                let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.cancel_fn_runs(fn_id.clone(), ts_now)? } catch { _ => 0 }
+                let (tx_st, count): (u8, i64) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        (1u8, 0)
+                    } else if (try st.begin_tx()).is_err() {
+                        (2u8, 0)
+                    } else {
+                        match (try st.cancel_fn_runs(fn_id.clone(), ts_now)) {
+                            .Ok(n) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    (1u8, 0)
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => (0u8, n)
+                                        .Err(_) => { let _ = try st.rollback_tx(); (2u8, 0) }
+                                    }
+                                }
+                            }
+                            .Err(_) => { let _ = try st.rollback_tx(); (2u8, 0) }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit bulk_cancel\"}"), cell_epoch) }
                 json_response(200u16, "{\"status\":\"cancelled\",\"count\":$count}")
             }
             R_RT_PUBLISH => {
@@ -451,9 +976,30 @@ priv layer VeinApp(
                     .Some(v) => { let own = v.to_owned(); "$own" }
                     .None => "null"
                 }
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.publish_realtime(channel.clone(), topic.clone(), data_json.clone(), ts_now)
+                let tx_st: u8 = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        1u8
+                    } else if (try st.begin_tx()).is_err() {
+                        2u8
+                    } else {
+                        match (try st.publish_realtime(channel.clone(), topic.clone(), data_json.clone(), ts_now)) {
+                            .Ok(_) => {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    let _ = try st.rollback_tx()
+                                    1u8
+                                } else {
+                                    match (try st.commit_tx()) {
+                                        .Ok(_) => 0u8
+                                        .Err(_) => { let _ = try st.rollback_tx(); 2u8 }
+                                    }
+                                }
+                            }
+                            .Err(_) => { let _ = try st.rollback_tx(); 2u8 }
+                        }
+                    }
                 })
+                if tx_st == 1u8 { return fenced_response(cell_epoch, observed_epoch) }
+                if tx_st == 2u8 { return with_epoch_header(move json_response(500u16, "{\"error\":\"Failed to commit realtime publish\"}"), cell_epoch) }
                 json_response(200u16, "{\"ok\":true}")
             }
             R_RT_LIST => {
@@ -469,44 +1015,223 @@ priv layer VeinApp(
     }
 }
 
-priv fn worker_loop(
+priv fn lease_heartbeat_loop(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
-    signing_key: str,
+    lease_url: str,
+    cell_epoch: u64,
+    lease_ttl_ms: u64,
+    lease_interval_ms: u64,
+    boot_instant: u64,
+    cell_state: std.sync.Shared<std.sync.Atomic<u64>>,
+    observed_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    fence_persisted: std.sync.Shared<std.sync.Atomic<bool>>,
+    lease_deadline_ms: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    while !std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
+        let st = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+        if st == CELL_STATE_FENCED {
+            fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Lease heartbeat expired (>${lease_ttl_ms}ms) for '${lease_url}'")
+            break
+        }
+
+        // Compute bounded sleep duration so we never sleep past the monotonic TTL deadline
+        let sleep_ms: u64 = if st == CELL_STATE_ACTIVE {
+            let deadline = std.sync.Shared.with(lease_deadline_ms, { a => a.load(std.sync.Ordering.Acquire) })
+            let now_mono = monotonic_ms(boot_instant)
+            if deadline == 0u64 || now_mono >= deadline {
+                fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Lease heartbeat expired (>${lease_ttl_ms}ms) for '${lease_url}'")
+                break
+            }
+            let remaining = deadline - now_mono
+            std.num.min(lease_interval_ms, remaining)
+        } else {
+            lease_interval_ms
+        }
+
+        if sleep_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (sleep_ms * 1_000_000u64).to_i64() })
+        }
+        if std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) { break }
+
+        let st2 = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+        if st2 == CELL_STATE_FENCED {
+            fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Lease heartbeat expired (>${lease_ttl_ms}ms) for '${lease_url}'")
+            break
+        }
+
+        // Clamp HTTP timeout to remaining TTL when ACTIVE so a hanging lease server cannot overshoot TTL
+        let req_timeout_ms: u64 = if st2 == CELL_STATE_ACTIVE {
+            let deadline = std.sync.Shared.with(lease_deadline_ms, { a => a.load(std.sync.Ordering.Acquire) })
+            let now_mono = monotonic_ms(boot_instant)
+            if deadline == 0u64 || now_mono >= deadline {
+                fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Lease heartbeat expired (>${lease_ttl_ms}ms) for '${lease_url}'")
+                break
+            }
+            let remaining = deadline - now_mono
+            std.num.min(std.num.max(lease_interval_ms * 2u64, 50u64), remaining)
+        } else {
+            std.num.min(lease_ttl_ms, std.num.max(lease_interval_ms * 2u64, 200u64))
+        }
+
+        let (res, send_ms) = check_lease_once(lease_url.clone(), cell_epoch, req_timeout_ms, observed_epoch, boot_instant)
+        let after_mono = monotonic_ms(boot_instant)
+
+        if res == LEASE_HIGHER_EPOCH {
+            let obs = std.sync.Shared.with(observed_epoch, { a => a.load(std.sync.Ordering.Acquire) })
+            fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, obs, "Lease server reported higher epoch $obs > $cell_epoch")
+            break
+        } else if res == LEASE_OK {
+            if st2 == CELL_STATE_ACTIVE {
+                let cur_deadline = std.sync.Shared.with(lease_deadline_ms, { a => a.load(std.sync.Ordering.Acquire) })
+                // Do NOT renew an already-expired lease if a delayed response arrived after TTL expiry!
+                if cur_deadline == 0u64 || after_mono >= cur_deadline {
+                    fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Lease heartbeat expired before renewal completed (>${lease_ttl_ms}ms) for '${lease_url}'")
+                    break
+                }
+                std.sync.Shared.with(lease_deadline_ms, { a => a.store(send_ms + lease_ttl_ms, std.sync.Ordering.Release) })
+            } else if st2 == CELL_STATE_STANDBY {
+                let new_deadline = send_ms + lease_ttl_ms
+                if after_mono < new_deadline {
+                    // Durably record observed_epoch BEFORE promoting STANDBY -> ACTIVE
+                    let ep_recorded = if cell_epoch > 0u64 {
+                        std.sync.Shared.with_mutex(store_lock, { mut st =>
+                            try {
+                                st.record_fence_state(0u64, cell_epoch, "")?
+                                true
+                            } catch {
+                                _ => false
+                            }
+                        })
+                    } else {
+                        true
+                    }
+                    if ep_recorded && monotonic_ms(boot_instant) < new_deadline {
+                        std.sync.Shared.with(lease_deadline_ms, { a => a.store(new_deadline, std.sync.Ordering.Release) })
+                        let (_, swapped) = std.sync.Shared.with(cell_state, { a =>
+                            a.compare_exchange(CELL_STATE_STANDBY, CELL_STATE_ACTIVE, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+                        })
+                        if swapped {
+                            std.sys.Stdio.eprintln("vein: lease acquired from '${lease_url}'; transitioning from STANDBY to ACTIVE")
+                        }
+                    } else if !ep_recorded {
+                        std.sys.Stdio.eprintln("vein: WARNING: failed to record epoch $cell_epoch in SQLite during standby promotion; remaining in STANDBY")
+                    }
+                }
+            }
+        } else if res == LEASE_REVOKED {
+            // In STANDBY, 409/412/403 without a higher epoch means another cell holds the lease; keep waiting.
+            // In ACTIVE, it means our lease was explicitly revoked -> permanently fence!
+            if st2 == CELL_STATE_ACTIVE {
+                fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Lease revoked by '${lease_url}'")
+                break
+            }
+        } else {
+            if st2 == CELL_STATE_ACTIVE {
+                let cur_deadline = std.sync.Shared.with(lease_deadline_ms, { a => a.load(std.sync.Ordering.Acquire) })
+                if cur_deadline == 0u64 || after_mono >= cur_deadline {
+                    fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Lease heartbeat expired (>${lease_ttl_ms}ms) for '${lease_url}'")
+                    break
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct WorkerCfg {
     poll_ms: u64,
     batch_limit: u64,
     stale_lease_ms: i64,
     retention_ms: i64,
+    cell_epoch: u64,
+    has_lease: bool,
+    boot_instant: u64,
+}
+
+priv fn worker_loop(
+    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+    signing_key: str,
+    app_url: str,
+    cfg: WorkerCfg,
     do_maintenance: bool,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     work_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let idle_dur = std.time.Duration { ns: (poll_ms * 1_000_000).to_i64() }
+    cell_state: std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let idle_dur = std.time.Duration { ns: (cfg.poll_ms * 1_000_000).to_i64() }
     let hot_dur = std.time.Duration { ns: 1_000_000 }
-    let claim_cap = std.num.max(batch_limit, 1u64).to_i64()
+    let claim_cap = std.num.max(cfg.batch_limit, 1u64).to_i64()
     let last_timer_ms: i64 = 0
     let last_reclaim_ms: i64 = 0
     let last_maint_ms: i64 = 0
     let idle_streak: u64 = 0u64
     let seen_gen: u64 = 0u64
+    let app_synced: bool = app_url.is_empty() || !do_maintenance
     while !std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
+        let cur_state = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+        if cur_state == CELL_STATE_FENCED { break }
+        if cur_state == CELL_STATE_STANDBY {
+            std.sys.Clock.sleep(idle_dur)
+            continue
+        }
+        if !cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) { break }
+        if !app_synced {
+            app_synced = true
+            let (sst, n) = sync_app_url(store_lock, app_url.clone(), signing_key.clone(), cfg.cell_epoch, cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant)
+            if sst == 0u8 {
+                std.sys.Stdio.eprintln("vein: synced $n function(s) from $app_url")
+            }
+            if !cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) { break }
+        }
         let ts = now_ms()
         let due: Vec<RunRecord> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-            if do_maintenance {
-                if ts - last_timer_ms >= 50 {
-                    let _ = try st.tick_timers(ts)
-                    last_timer_ms = ts
+            if !cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+                []
+            } else {
+                if do_maintenance {
+                    if ts - last_timer_ms >= 50 && cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+                        if (try st.begin_tx()).is_ok() {
+                            let ok_t = (try st.tick_timers(ts)).is_ok()
+                            if ok_t && cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+                                match (try st.commit_tx()) {
+                                    .Ok(_) => { last_timer_ms = ts }
+                                    .Err(_) => { let _ = try st.rollback_tx() }
+                                }
+                            } else {
+                                let _ = try st.rollback_tx()
+                            }
+                        }
+                    }
+                    if ts - last_reclaim_ms >= 200 && cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+                        if (try st.begin_tx()).is_ok() {
+                            let ok_r = (try st.reclaim_stale_runs(ts, cfg.stale_lease_ms)).is_ok()
+                            if ok_r && cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+                                match (try st.commit_tx()) {
+                                    .Ok(_) => { last_reclaim_ms = ts }
+                                    .Err(_) => { let _ = try st.rollback_tx() }
+                                }
+                            } else {
+                                let _ = try st.rollback_tx()
+                            }
+                        }
+                    }
+                    if ts - last_maint_ms > 60_000 && cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+                        let _ = try st.maintain_wal_and_prune(ts, cfg.retention_ms)
+                        last_maint_ms = ts
+                    }
                 }
-                if ts - last_reclaim_ms >= 200 {
-                    let _ = try st.reclaim_stale_runs(ts, stale_lease_ms)
-                    last_reclaim_ms = ts
-                }
-                if ts - last_maint_ms > 60_000 {
-                    let _ = try st.maintain_wal_and_prune(ts, retention_ms)
-                    last_maint_ms = ts
+                if !cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+                    []
+                } else {
+                    try { st.claim_due_runs(ts, claim_cap)? } catch { _ => [] }
                 }
             }
-            try { st.claim_due_runs(ts, claim_cap)? } catch { _ => [] }
         })
+        if !cell_is_active(cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant) {
+            break
+        }
         if due.len() == 0 {
             let cur_gen = std.sync.Shared.with(work_gen, { a => a.load(std.sync.Ordering.Relaxed) })
             if cur_gen != seen_gen {
@@ -520,10 +1245,77 @@ priv fn worker_loop(
             }
         } else {
             idle_streak = 0u64
-            execute_batch(store_lock, move due, signing_key.clone(), batch_limit)
+            execute_batch(store_lock, move due, signing_key.clone(), cfg.batch_limit, cfg.cell_epoch, cell_state, lease_deadline_ms, cfg.has_lease, cfg.boot_instant)
             std.sync.Shared.with(work_gen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
         }
     }
+}
+
+priv fn run_wait_lease(
+    port: u16,
+    lease_url: str,
+    cell_epoch: u64,
+    lease_ttl_ms: u64,
+    lease_interval_ms: u64,
+    boot_instant: u64,
+) -> u8 needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Net, std.sys.Poll } {
+    let observed_epoch_shared = std.sync.Shared.new_atomic<u64>(0u64)
+    let wait_result_shared = std.sync.Shared.new_atomic<u64>(0u64)
+    let wait_stop_shared = std.sync.Shared.new_atomic<bool>(false)
+    scope {
+        let poller = fork {
+            let wr = wait_result_shared.share()
+            let ws = wait_stop_shared.share()
+            let oe = observed_epoch_shared.share()
+            let sleep_d = std.time.Duration { ns: (lease_interval_ms * 1_000_000u64).to_i64() }
+            let req_to = std.num.min(lease_ttl_ms, std.num.max(lease_interval_ms * 2u64, 200u64))
+            while !std.sync.Shared.with(ws, { a => a.load(std.sync.Ordering.Relaxed) }) {
+                let (res, _) = check_lease_once(lease_url.clone(), cell_epoch, req_to, oe, boot_instant)
+                if res == LEASE_OK {
+                    std.sync.Shared.with(wr, { a => a.store(1u64, std.sync.Ordering.Release) })
+                    break
+                } else if res == LEASE_HIGHER_EPOCH {
+                    std.sync.Shared.with(wr, { a => a.store(2u64, std.sync.Ordering.Release) })
+                    break
+                }
+                std.sys.Clock.sleep(sleep_d)
+            }
+            std.sync.Shared.release_atomic<u64>(move wr)
+            std.sync.Shared.release_atomic<bool>(move ws)
+            std.sync.Shared.release_atomic<u64>(move oe)
+        }
+        provide { StandbyProbeApp(cell_epoch) } {
+            let tick = std.num.max(std.num.min(lease_interval_ms, 50u64), 10u64)
+            let opts = http.ServeOptions { addr: http.ANY_ADDR, tick_ms: Option.Some(tick) }
+            let bind_attempts: u64 = 0u64
+            while bind_attempts < 20u64 {
+                let retry = false
+                try {
+                    http.serve_with(port, opts, { _ =>
+                        let cur = std.sync.Shared.with(wait_result_shared, { a => a.load(std.sync.Ordering.Acquire) })
+                        if cur != 0u64 { http.TickAction.Stop } else { http.TickAction.Continue }
+                    })?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        bind_attempts += 1u64
+                        if bind_attempts < 20u64 { retry = true }
+                    }
+                    _ => {}
+                }
+                if !retry { break }
+                let _ = try std.tasks.sleep(std.time.millis(50i64))
+            }
+        }
+        std.sync.Shared.with(wait_stop_shared, { a => a.store(true, std.sync.Ordering.Relaxed) })
+        std.tasks.Task.join_ok(move poller)
+    }
+    let final_res = std.sync.Shared.with(wait_result_shared, { a => a.load(std.sync.Ordering.Acquire) })
+    std.sync.Shared.release_atomic<u64>(move wait_result_shared)
+    std.sync.Shared.release_atomic<bool>(move wait_stop_shared)
+    std.sync.Shared.release_atomic<u64>(move observed_epoch_shared)
+    if final_res == 1u64 { return 0u8 }
+    if final_res == 2u64 { return 4u8 }
+    1u8
 }
 
 pub fn main() -> u8 {
@@ -607,12 +1399,83 @@ pub fn main() -> u8 {
                 .None => args.stale_lease_ms,
             }
         }
-        let cell_epoch = if args.cell_epoch != 0u64 {
-            args.cell_epoch
+        let env_epoch: u64 = match std.sys.Env.var("VEIN_CELL_EPOCH") {
+            .Some(raw) => match parse_u64_strict(raw.clone()) {
+                .Some(v) => v
+                .None => {
+                    std.sys.Stdio.eprintln("vein: invalid VEIN_CELL_EPOCH='${raw}' (expected canonical non-negative integer)")
+                    return 2u8
+                }
+            }
+            .None => 0u64
+        }
+        let cell_epoch = if args.cell_epoch != 0u64 { args.cell_epoch } else { env_epoch }
+        if cell_epoch > 9223372036854775807u64 {
+            std.sys.Stdio.eprintln("vein: invalid cell epoch '${cell_epoch}' (exceeds max 9223372036854775807)")
+            return 2u8
+        }
+        let env_start_fenced = match env_bool_strict("VEIN_START_FENCED") {
+            .Some(b) => b
+            .None => {
+                let raw_sf = std.sys.Env.var("VEIN_START_FENCED") ?? ""
+                std.sys.Stdio.eprintln("vein: invalid VEIN_START_FENCED='${raw_sf}' (expected 1/true/yes or 0/false/no)")
+                return 2u8
+            }
+        }
+        let start_fenced = args.start_fenced || env_start_fenced
+        let lease_url = if !args.lease_url.is_empty() {
+            args.lease_url.clone()
         } else {
-            match env_nonempty("VEIN_CELL_EPOCH") {
-                .Some(v) => std.num.parse_u64(v) ?? 0u64,
-                .None => 0u64,
+            env_nonempty("VEIN_LEASE_URL") ?? ""
+        }
+        let has_lease = !lease_url.is_empty()
+        let lease_ttl_ms: u64 = if args.lease_ttl_ms != 5000u64 {
+            if args.lease_ttl_ms == 0u64 {
+                std.sys.Stdio.eprintln("vein: invalid --lease-ttl-ms=0 (must be > 0)")
+                return 2u8
+            }
+            args.lease_ttl_ms
+        } else {
+            match std.sys.Env.var("VEIN_LEASE_TTL_MS") {
+                .Some(raw) => match parse_u64_strict(raw.clone()) {
+                    .Some(v) => if v > 0u64 { v } else {
+                        std.sys.Stdio.eprintln("vein: invalid VEIN_LEASE_TTL_MS='${raw}' (must be > 0)")
+                        return 2u8
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("vein: invalid VEIN_LEASE_TTL_MS='${raw}' (expected positive integer)")
+                        return 2u8
+                    }
+                }
+                .None => args.lease_ttl_ms
+            }
+        }
+        let lease_interval_raw: u64 = if args.lease_interval_ms != 0u64 {
+            args.lease_interval_ms
+        } else {
+            match std.sys.Env.var("VEIN_LEASE_INTERVAL_MS") {
+                .Some(raw) => match parse_u64_strict(raw.clone()) {
+                    .Some(v) => v
+                    .None => {
+                        std.sys.Stdio.eprintln("vein: invalid VEIN_LEASE_INTERVAL_MS='${raw}' (expected non-negative integer)")
+                        return 2u8
+                    }
+                }
+                .None => 0u64
+            }
+        }
+        if lease_interval_raw > 0u64 && lease_interval_raw >= lease_ttl_ms {
+            std.sys.Stdio.eprintln("vein: invalid lease interval ${lease_interval_raw}ms (must be strictly less than lease TTL ${lease_ttl_ms}ms)")
+            return 2u8
+        }
+        let lease_interval_ms: u64 = if lease_interval_raw > 0u64 {
+            lease_interval_raw
+        } else {
+            let auto_iv = std.num.max(std.num.min(lease_ttl_ms / 3u64, 1000u64), 10u64)
+            if auto_iv >= lease_ttl_ms {
+                std.num.max(lease_ttl_ms / 2u64, 1u64)
+            } else {
+                auto_iv
             }
         }
         let app_url_opt: Option<str> = match args.app_url {
@@ -632,21 +1495,122 @@ pub fn main() -> u8 {
             }
         }
 
+        // --inspect-fence mode: print '<fenced_epoch> <observed_epoch>' from --db and exit 0 (exit 1 on any read error!)
+        if args.inspect_fence {
+            let st_ins = try { Store.open_with_sync(db_path.clone(), false)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("vein: failed to inspect database '${db_path}': $e")
+                    return 1u8
+                }
+            }
+            let (f_ep, o_ep) = try { st_ins.get_fence_state()? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("vein: failed to read fence state from '${db_path}': $e")
+                    Store.close(move st_ins)
+                    return 1u8
+                }
+            }
+            Store.close(move st_ins)
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$f_ep $o_ep\n").view_of())
+            return 0u8
+        }
+
+        let boot_instant = std.sys.Clock.now()
+
+        // --wait-lease mode: serve standby /healthz while waiting for lease grant without opening DB or workers
+        if args.wait_lease {
+            if !has_lease {
+                std.sys.Stdio.eprintln("vein: --wait-lease requires VEIN_LEASE_URL / --lease-url")
+                return 2u8
+            }
+            return run_wait_lease(port, lease_url, cell_epoch, lease_ttl_ms, lease_interval_ms, boot_instant)
+        }
+
+        let observed_epoch_shared = std.sync.Shared.new_atomic<u64>(0u64)
+
+        let lease_deadline_shared = std.sync.Shared.new_atomic<u64>(0u64)
+
         let full_sync = prod_mode || sync_mode_val == "full"
         let store = try { Store.open_with_sync(db_path.clone(), full_sync)? } catch {
             e => {
                 std.sys.Stdio.eprintln("vein: failed to open database '${db_path}': $e")
+                std.sync.Shared.release_atomic<u64>(move observed_epoch_shared)
+                std.sync.Shared.release_atomic<u64>(move lease_deadline_shared)
                 return 1u8
             }
         }
+
+        // Check persisted split-brain fence state so restarts cannot resurrect a fenced/stale cell,
+        // while allowing a legitimately higher successor epoch (`cell_epoch > fenced_ep && cell_epoch >= observed_ep`) to take over!
+        let (persisted_fenced_ep, persisted_observed_ep) = try { store.get_fence_state()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("vein: failed to read persisted fence state from '${db_path}': $e")
+                Store.close(move store)
+                std.sync.Shared.release_atomic<u64>(move observed_epoch_shared)
+                std.sync.Shared.release_atomic<u64>(move lease_deadline_shared)
+                return 1u8
+            }
+        }
+        if cell_epoch == 0u64 && (persisted_fenced_ep > 0u64 || persisted_observed_ep > 0u64) {
+            std.sys.Stdio.eprintln("vein: refusing to start with epoch=0 on an epoch-fenced database (fenced_epoch=$persisted_fenced_ep, observed_epoch=$persisted_observed_ep)")
+            Store.close(move store)
+            std.sync.Shared.release_atomic<u64>(move observed_epoch_shared)
+            std.sync.Shared.release_atomic<u64>(move lease_deadline_shared)
+            return 2u8
+        }
+        let already_fenced_on_disk = if cell_epoch > 0u64 {
+            persisted_fenced_ep >= cell_epoch || persisted_observed_ep > cell_epoch
+        } else {
+            false
+        }
+
+        let initial_state: u64 = if already_fenced_on_disk {
+            let obs_init = if persisted_observed_ep > persisted_fenced_ep { persisted_observed_ep } else { persisted_fenced_ep }
+            std.sync.Shared.with(observed_epoch_shared, { a => a.store(obs_init, std.sync.Ordering.Release) })
+            std.sys.Stdio.eprintln("vein: FENCED on startup! Persisted fence state (fenced_epoch=$persisted_fenced_ep, observed_epoch=$persisted_observed_ep) blocks local epoch $cell_epoch.")
+            CELL_STATE_FENCED
+        } else if has_lease {
+            if start_fenced {
+                CELL_STATE_STANDBY
+            } else {
+                let init_timeout = std.num.min(lease_ttl_ms, 5000u64)
+                let (init_res, init_send_ms) = check_lease_once(lease_url.clone(), cell_epoch, init_timeout, observed_epoch_shared, boot_instant)
+                if init_res != LEASE_OK || monotonic_ms(boot_instant) >= init_send_ms + lease_ttl_ms {
+                    std.sys.Stdio.eprintln("vein: failed to acquire initial lease from '${lease_url}'; refusing to start")
+                    Store.close(move store)
+                    std.sync.Shared.release_atomic<u64>(move observed_epoch_shared)
+                    std.sync.Shared.release_atomic<u64>(move lease_deadline_shared)
+                    return 1u8
+                }
+                std.sync.Shared.with(lease_deadline_shared, { a => a.store(init_send_ms + lease_ttl_ms, std.sync.Ordering.Release) })
+                CELL_STATE_ACTIVE
+            }
+        } else if start_fenced {
+            CELL_STATE_FENCED
+        } else {
+            CELL_STATE_ACTIVE
+        }
+
+        if initial_state == CELL_STATE_ACTIVE && cell_epoch > 0u64 {
+            try {
+                store.record_fence_state(0u64, cell_epoch, "")?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("vein: failed to record active epoch $cell_epoch in '${db_path}': $e")
+                    Store.close(move store)
+                    std.sync.Shared.release_atomic<u64>(move observed_epoch_shared)
+                    std.sync.Shared.release_atomic<u64>(move lease_deadline_shared)
+                    return 1u8
+                }
+            }
+        }
+
         let store_shared = std.sync.Shared.new_mutex<Store>(move store)
         let stop_shared = std.sync.Shared.new_atomic<bool>(false)
         let work_shared = std.sync.Shared.new_atomic<u64>(0u64)
-
-        if app_url_opt is .Some(url) {
-            let n = sync_app_url(store_shared, url.clone(), signing_key.clone())
-            std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
-        }
+        let cell_state_shared = std.sync.Shared.new_atomic<u64>(initial_state)
+        // Passive VEIN_START_FENCED=1 (without lease) must NOT persist fenced_epoch on probes!
+        let fence_persisted_shared = std.sync.Shared.new_atomic<bool>(already_fenced_on_disk || initial_state == CELL_STATE_FENCED)
 
         // Cap per-reactor batch at 160 so all 4 kqueue/epoll reactors share large bursts simultaneously (4x160 = 640 in-flight!)
         let per_dispatcher = std.num.min(std.num.max(max_conc / 4u64, 16u64), 160u64)
@@ -654,7 +1618,14 @@ pub fn main() -> u8 {
         let sync_label = if full_sync { "FULL" } else { "NORMAL" }
         let auth_label = if !admin_token.is_empty() { "auth=ON" } else { "auth=OFF" }
         let epoch_label = if cell_epoch > 0u64 { " · epoch=$cell_epoch" } else { "" }
-        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+        let state_label = if initial_state == CELL_STATE_FENCED {
+            " · FENCED"
+        } else if initial_state == CELL_STATE_STANDBY {
+            " · STANDBY"
+        } else {
+            ""
+        }
+        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$state_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
         let key_worker = signing_key.clone()
         let poll_worker = poll_ms
@@ -666,18 +1637,67 @@ pub fn main() -> u8 {
             max_idle_per_host: 256u64,
             max_idle_total: 1024u64,
         }
+        let wcfg = WorkerCfg {
+            poll_ms: poll_worker,
+            batch_limit: per_dispatcher,
+            stale_lease_ms: stale_ms,
+            retention_ms,
+            cell_epoch,
+            has_lease,
+            boot_instant,
+        }
+        let exit_on_fence = env_bool("VEIN_EXIT_ON_FENCE")
+        let app_url_str = match app_url_opt {
+            .Some(u) => u,
+            .None => "",
+        }
 
         scope {
-            // 4 concurrent kqueue/epoll reactor dispatchers (w1 also runs periodic timers, lease reclaim & WAL maintenance)
+            // Optional lease heartbeat monitor (runs on outer ClientFetch with private IP access)
+            let lease_task = fork {
+                let sw = store_shared.share()
+                let csl = cell_state_shared.share()
+                let oel = observed_epoch_shared.share()
+                let fpl = fence_persisted_shared.share()
+                let ldl = lease_deadline_shared.share()
+                let stl = stop_shared.share()
+                if has_lease {
+                    lease_heartbeat_loop(
+                        sw,
+                        lease_url.clone(),
+                        cell_epoch,
+                        lease_ttl_ms,
+                        lease_interval_ms,
+                        boot_instant,
+                        csl,
+                        oel,
+                        fpl,
+                        ldl,
+                        stl,
+                    )
+                }
+                std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                std.sync.Shared.release_atomic<u64>(move csl)
+                std.sync.Shared.release_atomic<u64>(move oel)
+                std.sync.Shared.release_atomic<bool>(move fpl)
+                std.sync.Shared.release_atomic<u64>(move ldl)
+                std.sync.Shared.release_atomic<bool>(move stl)
+            }
+
+            // 4 concurrent kqueue/epoll reactor dispatchers (w1 also runs app sync on activation, periodic timers, lease reclaim & WAL maintenance)
             let w1 = fork {
                 provide { http.Client.Reactor(reactor_cfg) } {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
                     let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, true, stw, whw)
+                    let csw = cell_state_shared.share()
+                    let ldw = lease_deadline_shared.share()
+                    worker_loop(sw, key_worker.clone(), app_url_str.clone(), wcfg, true, stw, whw, csw, ldw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                     std.sync.Shared.release_atomic<u64>(move whw)
+                    std.sync.Shared.release_atomic<u64>(move csw)
+                    std.sync.Shared.release_atomic<u64>(move ldw)
                 }
             }
             let w2 = fork {
@@ -685,10 +1705,14 @@ pub fn main() -> u8 {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
                     let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw, whw)
+                    let csw = cell_state_shared.share()
+                    let ldw = lease_deadline_shared.share()
+                    worker_loop(sw, key_worker.clone(), "", wcfg, false, stw, whw, csw, ldw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                     std.sync.Shared.release_atomic<u64>(move whw)
+                    std.sync.Shared.release_atomic<u64>(move csw)
+                    std.sync.Shared.release_atomic<u64>(move ldw)
                 }
             }
             let w3 = fork {
@@ -696,10 +1720,14 @@ pub fn main() -> u8 {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
                     let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw, whw)
+                    let csw = cell_state_shared.share()
+                    let ldw = lease_deadline_shared.share()
+                    worker_loop(sw, key_worker.clone(), "", wcfg, false, stw, whw, csw, ldw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                     std.sync.Shared.release_atomic<u64>(move whw)
+                    std.sync.Shared.release_atomic<u64>(move csw)
+                    std.sync.Shared.release_atomic<u64>(move ldw)
                 }
             }
             let w4 = fork {
@@ -707,20 +1735,36 @@ pub fn main() -> u8 {
                     let sw = store_shared.share()
                     let stw = stop_shared.share()
                     let whw = work_shared.share()
-                    worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, stw, whw)
+                    let csw = cell_state_shared.share()
+                    let ldw = lease_deadline_shared.share()
+                    worker_loop(sw, key_worker.clone(), "", wcfg, false, stw, whw, csw, ldw)
                     std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
                     std.sync.Shared.release_atomic<bool>(move stw)
                     std.sync.Shared.release_atomic<u64>(move whw)
+                    std.sync.Shared.release_atomic<u64>(move csw)
+                    std.sync.Shared.release_atomic<u64>(move ldw)
                 }
             }
 
-            provide { VeinApp(store_shared, work_shared, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch) } {
-                let opts = http.ServeOptions { addr: http.ANY_ADDR }
+            provide { VeinApp(store_shared, work_shared, cell_state_shared, observed_epoch_shared, fence_persisted_shared, lease_deadline_shared, has_lease, boot_instant, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch) } {
+                let opts = if exit_on_fence {
+                    http.ServeOptions { addr: http.ANY_ADDR, tick_ms: Option.Some(50u64) }
+                } else {
+                    http.ServeOptions { addr: http.ANY_ADDR }
+                }
                 let bind_attempts: u64 = 0u64
                 while bind_attempts < 20u64 {
                     let retry = false
                     try {
-                        http.serve_with(port, opts, { _ => http.TickAction.Continue })?
+                        http.serve_with(port, opts, { _ =>
+                            if exit_on_fence && !cell_is_active(cell_state_shared, lease_deadline_shared, has_lease, boot_instant) {
+                                let cs = std.sync.Shared.with(cell_state_shared, { a => a.load(std.sync.Ordering.Acquire) })
+                                if cs == CELL_STATE_FENCED {
+                                    return http.TickAction.Stop
+                                }
+                            }
+                            http.TickAction.Continue
+                        })?
                     } catch {
                         std.sys.IoError { .. } => {
                             bind_attempts += 1u64
@@ -737,16 +1781,46 @@ pub fn main() -> u8 {
                 }
             }
 
+            let fenced_exit = std.sync.Shared.with(cell_state_shared, { a => a.load(std.sync.Ordering.Acquire) }) == CELL_STATE_FENCED
             std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Relaxed) })
-            std.tasks.Task.join_ok(move w1)
-            std.tasks.Task.join_ok(move w2)
-            std.tasks.Task.join_ok(move w3)
-            std.tasks.Task.join_ok(move w4)
+            if fenced_exit && exit_on_fence {
+                // Cancel worker tasks immediately so hung outbound webhooks cannot keep Litestream alive
+                std.tasks.Task.cancel(move lease_task)
+                std.tasks.Task.cancel(move w1)
+                std.tasks.Task.cancel(move w2)
+                std.tasks.Task.cancel(move w3)
+                std.tasks.Task.cancel(move w4)
+                // Persist fence after workers are cancelled; retry up to 5 rounds if SQLite was briefly locked
+                let p_round: u64 = 0u64
+                while p_round < 5u64 && !std.sync.Shared.with(fence_persisted_shared, { a => a.load(std.sync.Ordering.Acquire) }) {
+                    fence_cell(store_shared, cell_state_shared, observed_epoch_shared, fence_persisted_shared, cell_epoch, 0u64, "Cell fenced; exiting to halt replication")
+                    p_round = p_round + 1u64
+                }
+            } else {
+                if fenced_exit {
+                    fence_cell(store_shared, cell_state_shared, observed_epoch_shared, fence_persisted_shared, cell_epoch, 0u64, "Cell fenced; exiting to halt replication")
+                }
+                std.tasks.Task.join_ok(move lease_task)
+                std.tasks.Task.join_ok(move w1)
+                std.tasks.Task.join_ok(move w2)
+                std.tasks.Task.join_ok(move w3)
+                std.tasks.Task.join_ok(move w4)
+            }
+        }
+
+        let exit_code: u8 = if exit_on_fence && std.sync.Shared.with(cell_state_shared, { a => a.load(std.sync.Ordering.Acquire) }) == CELL_STATE_FENCED {
+            4u8
+        } else {
+            0u8
         }
 
         std.sync.Shared.release_mutex_with<Store>(move store_shared, { move st => Store.close(move st) })
         std.sync.Shared.release_atomic<bool>(move stop_shared)
         std.sync.Shared.release_atomic<u64>(move work_shared)
-        0u8
+        std.sync.Shared.release_atomic<u64>(move cell_state_shared)
+        std.sync.Shared.release_atomic<u64>(move observed_epoch_shared)
+        std.sync.Shared.release_atomic<bool>(move fence_persisted_shared)
+        std.sync.Shared.release_atomic<u64>(move lease_deadline_shared)
+        exit_code
     }
 }

@@ -30,34 +30,33 @@ priv fn parse_retry_after_ms(raw: str) -> i64 {
 }
 
 /// Apply a single HTTP response for a run to `st` (called while holding `store_lock`).
+/// Returns `true` if all SQLite writes succeeded, or `false` if any store write failed.
 pub fn apply_run_response(
     mut st: Store,
     run: RunRecord,
     resp: http.ClientResponse,
     finish_ms: i64,
-) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
     let trimmed = body_str.trim()
 
     // 200 OK -> Run completed! (0 extra SELECTs via complete_run_fast!)
     if resp.status == 200u16 {
         let out_json = if trimmed.is_empty() { "null" } else { trimmed }
-        let _ = try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), out_json, finish_ms)
-        return
+        return (try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), out_json, finish_ms)).is_ok()
     }
 
     // 206 Partial Content -> Step generator opcodes!
     if resp.status == 206u16 {
         let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch {
             _ => {
-                let _ = try st.retry_or_fail_run(run, "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)
-                return
+                return (try st.retry_or_fail_run(run, "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)).is_ok()
             }
         }
         match parsed {
             .List { items } => {
                 if items.len() == 0 {
-                    let _ = try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), "null", finish_ms)
+                    return (try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), "null", finish_ms)).is_ok()
                 } else {
                     let cur_steps = run.steps_json.clone()
                     for i in 0..items.len() {
@@ -76,7 +75,10 @@ pub fn apply_run_response(
                                 .Some(v) => { let own = v.to_owned(); "$own" }
                                 .None => "null"
                             }
-                            cur_steps = try { st.save_step_fast(run.id.clone(), cur_steps.clone(), step_id, data_val, finish_ms)? } catch { _ => cur_steps }
+                            match (try st.save_step_fast(run.id.clone(), cur_steps.clone(), step_id, data_val, finish_ms)) {
+                                .Ok(next_steps) => { cur_steps = next_steps }
+                                .Err(_) => return false
+                            }
                         } else if op_kind == "Sleep" {
                             let dur_str = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("duration") {
@@ -91,8 +93,7 @@ pub fn apply_run_response(
                                 let delta = try { parse_duration_ms(dur_str)? } catch { _ => 0 }
                                 finish_ms + delta
                             }
-                            let _ = try st.sleep_run(run.id.clone(), step_id, wake_ms)
-                            break
+                            return (try st.sleep_run(run.id.clone(), step_id, wake_ms)).is_ok()
                         } else if op_kind == "WaitForEvent" {
                             let ev_name = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("event") {
@@ -116,8 +117,7 @@ pub fn apply_run_response(
                                 .None => "1h"
                             }
                             let timeout_ms = try { parse_duration_ms(timeout_str)? } catch { _ => 3_600_000 }
-                            let _ = try st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)
-                            break
+                            return (try st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)).is_ok()
                         } else if op_kind == "InvokeFunction" {
                             let target_fn = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("function_id") {
@@ -136,8 +136,7 @@ pub fn apply_run_response(
                                 }
                                 .None => "{}"
                             }
-                            let _ = try st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)
-                            break
+                            return (try st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)).is_ok()
                         } else if op_kind == "StepError" {
                             let err_msg = match op_obj.get_view("error") {
                                 .Some(ev) => match ev.get_view("message") {
@@ -150,17 +149,16 @@ pub fn apply_run_response(
                                 .Some(v) => v == "true"
                                 .None => false
                             }
-                            let _ = try st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)
-                            break
+                            return (try st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)).is_ok()
                         }
                     }
+                    return true
                 }
             }
             _ => {
-                let _ = try st.complete_run(run.id.clone(), trimmed, finish_ms)
+                return (try st.complete_run(run.id.clone(), trimmed, finish_ms)).is_ok()
             }
         }
-        return
     }
 
     // 4xx / 5xx -> Failure or Retry
@@ -177,7 +175,7 @@ pub fn apply_run_response(
     } else {
         trimmed
     }
-    let _ = try st.retry_or_fail_run(run, err_msg, no_retry, retry_after_ms, finish_ms)
+    (try st.retry_or_fail_run(run, err_msg, no_retry, retry_after_ms, finish_ms)).is_ok()
 }
 
 /// Execute a batch of claimed runs concurrently on Blood's non-blocking `http.Client.Reactor`.
@@ -186,8 +184,16 @@ pub fn execute_batch(
     move runs: Vec<RunRecord>,
     signing_key: str,
     max_in_flight: u64,
+    cell_epoch: u64,
+    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
 ) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if runs.len() == 0 { return }
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return
+    }
     let ts_now = now_ms()
     let reqs: Vec<http.ClientRequest> = Vec.with_capacity<http.ClientRequest>(runs.len())
     let valid_runs: Vec<RunRecord> = Vec.with_capacity<RunRecord>(runs.len())
@@ -207,7 +213,12 @@ pub fn execute_batch(
                 .with_header("X-Inngest-Attempt", "${run.attempt}")?
                 .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
                 .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 800_000 })
-            Option.Some(move r)
+            let r_final = if cell_epoch > 0u64 {
+                r.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+            } else {
+                move r
+            }
+            Option.Some(move r_final)
         } catch {
             _ => Option.None
         }
@@ -218,7 +229,13 @@ pub fn execute_batch(
                 valid_runs.push(move run)
             }
             .None => {
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    return
+                }
                 std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        return
+                    }
                     let _ = try st.retry_or_fail_run(run.clone(), "Failed to build HTTP request", false, 0, ts_now)
                 })
             }
@@ -226,57 +243,150 @@ pub fn execute_batch(
     }
 
     if reqs.len() == 0 { return }
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return
+    }
 
     // Multiplex ALL requests concurrently on the non-blocking kqueue/epoll reactor (ZERO locks held!)
     let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
     let finish_ms = now_ms()
 
-    // Commit all results back to SQLite WAL in ONE Group-Commit transaction!
-    std.sync.Shared.with_mutex(store_lock, { mut st =>
-        let _ = try st.begin_tx()
-        for i in 0..results.len() {
-            if i >= valid_runs.len() { break }
-            let run = valid_runs[i].clone()
-            match results[i].clone() {
-                .Ok(resp) => apply_run_response(mut st, run, resp, finish_ms)
-                .Err(_) => {
-                    let _ = try st.retry_or_fail_run(run, "Failed to connect to app endpoint", false, 0, finish_ms)
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return
+    }
+
+    // Commit all results back to SQLite WAL in ONE Group-Commit transaction, retrying briefly on transient SQLITE_BUSY!
+    let commit_attempt: u64 = 0u64
+    while commit_attempt < 6u64 {
+        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+            return
+        }
+        let committed = std.sync.Shared.with_mutex(store_lock, { mut st =>
+            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                true
+            } else if (try st.begin_tx()).is_err() {
+                false
+            } else {
+                let aborted = false
+                let write_err = false
+                for i in 0..results.len() {
+                    if i >= valid_runs.len() { break }
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        aborted = true
+                        break
+                    }
+                    let run = valid_runs[i].clone()
+                    match results[i].clone() {
+                        .Ok(resp) => {
+                            if !apply_run_response(mut st, run, resp, finish_ms) {
+                                write_err = true
+                                break
+                            }
+                        }
+                        .Err(_) => {
+                            if (try st.retry_or_fail_run(run, "Failed to connect to app endpoint", false, 0, finish_ms)).is_err() {
+                                write_err = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if aborted || !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    let _ = try st.rollback_tx()
+                    true
+                } else if write_err {
+                    let _ = try st.rollback_tx()
+                    false
+                } else {
+                    match (try st.commit_tx()) {
+                        .Ok(_) => true
+                        .Err(_) => {
+                            let _ = try st.rollback_tx()
+                            false
+                        }
+                    }
                 }
             }
+        })
+        if committed { return }
+        commit_attempt = commit_attempt + 1u64
+        if commit_attempt < 6u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
         }
-        let _ = try st.commit_tx()
-    })
+    }
 }
 
 /// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
-/// Returns number of functions registered if the app responded with a registration payload.
+/// Returns `(status, count)` where status is `0` = ok, `1` = fenced, `2` = SQLite write error.
 pub fn sync_app_url(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     app_url: str,
     signing_key: str,
-) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    cell_epoch: u64,
+    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
+) -> (u8, u64) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return (1u8, 0u64)
+    }
     let ts_now = now_ms()
     let sig = sign_request(signing_key, "", ts_now / 1_000)
     let req = try {
-        http.ClientRequest.put(app_url.clone())
+        let r = http.ClientRequest.put(app_url.clone())
             .with_header("X-Inngest-Signature", sig)?
             .with_header("X-Inngest-Server-Kind", "dev")?
             .with_header("X-Vein-Pull-Sync", "1")?
             .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
+        if cell_epoch > 0u64 {
+            r.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r
+        }
     } catch {
-        _ => return 0
+        _ => return (0u8, 0u64)
     }
     let resp = match (try http.Client.execute(req)) {
         .Ok(r) => r
-        .Err(_) => return 0
+        .Err(_) => return (0u8, 0u64)
+    }
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return (1u8, 0u64)
     }
     if resp.status >= 200u16 && resp.status < 300u16 {
         let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
         if body.contains("functions") {
             return std.sync.Shared.with_mutex(store_lock, { mut st =>
-                try { st.register_app(body.clone(), ts_now)? } catch { _ => 0 }
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    (1u8, 0u64)
+                } else if (try st.begin_tx()).is_err() {
+                    (2u8, 0u64)
+                } else {
+                    let reg_opt: Option<u64> = try { .Some(st.register_app(body.clone(), ts_now)?) } catch { _ => .None }
+                    match reg_opt {
+                        .Some(n) => {
+                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                let _ = try st.rollback_tx()
+                                (1u8, 0u64)
+                            } else {
+                                match (try st.commit_tx()) {
+                                    .Ok(_) => (0u8, n)
+                                    .Err(_) => {
+                                        let _ = try st.rollback_tx()
+                                        (2u8, 0u64)
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            let _ = try st.rollback_tx()
+                            (2u8, 0u64)
+                        }
+                    }
+                }
             })
         }
     }
-    0
+    (0u8, 0u64)
 }

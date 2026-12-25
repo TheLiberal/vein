@@ -82,6 +82,12 @@ pub fn now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000
 }
 
+/// Monotonic milliseconds elapsed since `boot_ns` (+1 so valid timestamps are always >= 1).
+pub fn monotonic_ms(boot_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns <= boot_ns { 1u64 } else { ((now_ns - boot_ns) / 1_000_000u64) + 1u64 }
+}
+
 /// Strip optional `TZ=Zone/Name ` prefix from an Inngest cron string before parsing.
 priv fn strip_cron_tz(raw: str) -> str {
     let s = raw.trim()
@@ -286,6 +292,12 @@ CREATE TABLE IF NOT EXISTS realtime_messages (
     created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_rt_channel ON realtime_messages(channel, id);
+CREATE TABLE IF NOT EXISTS cell_fence (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    fenced_epoch INTEGER NOT NULL DEFAULT 0,
+    observed_epoch INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT ''
+);
 "#
     let _ = db.exec(schema)?
     let ep_init: Vec<bsqlite.OwnedVal> = []
@@ -299,6 +311,53 @@ pub fn Store.begin_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error }
 
 pub fn Store.commit_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = s.db.exec("COMMIT")?
+}
+
+pub fn Store.rollback_tx(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("ROLLBACK")?
+    // Resync in-memory waiter count after rollback so rolled-back waiter mutations cannot desync it
+    let ep: Vec<bsqlite.OwnedVal> = []
+    if (try s.db.query_params("SELECT COUNT(*) FROM event_waiters", ep.view_of())) is .Ok(rs) {
+        s.active_waiters = cell_i64(rs, 0, 0)
+    }
+}
+
+/// Read persisted split-brain fence state: `(fenced_epoch, observed_epoch)`.
+/// `fenced_epoch` is the highest local epoch that was itself fenced;
+/// `observed_epoch` is the highest epoch ever observed (active or from a peer/router).
+pub fn Store.get_fence_state(mut s: Store) -> (u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = []
+    let rows = s.db.query_params("SELECT fenced_epoch, observed_epoch FROM cell_fence WHERE id = 1", params.view_of())?
+    if rows.rows.len() == 0 {
+        return (0u64, 0u64)
+    }
+    let f_ep = cell_i64(rows.clone(), 0, 0)
+    let o_ep = cell_i64(rows, 0, 1)
+    let f_u64 = if f_ep > 0 { f_ep.to_u64() } else { 0u64 }
+    let o_u64 = if o_ep > 0 { o_ep.to_u64() } else { 0u64 }
+    (f_u64, o_u64)
+}
+
+/// Persist split-brain fence state so restarts cannot resurrect a fenced cell,
+/// while allowing a legitimately higher successor epoch (`cell_epoch > fenced_epoch && cell_epoch >= observed_epoch`) to take over.
+pub fn Store.record_fence_state(mut s: Store, fenced_epoch: u64, observed_epoch: u64, reason: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Clear any leaked open transaction so this fence write always autocommits durably.
+    let _ = try s.db.exec("ROLLBACK")
+    let max_i64 = 9223372036854775807u64
+    let safe_f = if fenced_epoch > max_i64 { max_i64 } else { fenced_epoch }
+    let safe_o = if observed_epoch > max_i64 { max_i64 } else { observed_epoch }
+    let (cur_f, cur_o) = s.get_fence_state()?
+    let next_f = if safe_f > cur_f { safe_f } else { cur_f }
+    let next_o = if safe_o > cur_o { safe_o } else { cur_o }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(next_f.to_i64()),
+        bsqlite.OwnedVal.Int(next_o.to_i64()),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(reason)),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO cell_fence (id, fenced_epoch, observed_epoch, reason) VALUES (1, ?1, ?2, ?3)",
+        params.view_of(),
+    )?
 }
 
 /// Emit an `inngest/function.cancelled` internal event (avoiding recursive storms).
@@ -1124,6 +1183,7 @@ pub fn Store.claim_due_runs(mut s: Store, ts_now: i64, limit: i64) -> Vec<RunRec
     if rs.rows.len() == 0 { return out }
     // Group-commit all run lease updates in a single SQLite WAL transaction (1 fsync instead of N!)
     let _ = s.db.exec("BEGIN")?
+    errdefer { let _ = try s.db.exec("ROLLBACK") }
     for i in 0..rs.rows.len() {
         if out.len().to_i64() >= limit { break }
         let run_id = cell_str(rs, i, 0)

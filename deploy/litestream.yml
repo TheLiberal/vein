@@ -14,6 +14,10 @@ dbs:
         region: auto
         access-key-id: ${R2_ACCESS_KEY_ID}
         secret-access-key: ${R2_SECRET_ACCESS_KEY}
-        sync-interval: 1s
+        # 10s sync-interval avoids 1s PUT-bomb costs (~10x fewer S3/R2 PUTs).
+        # Note: S3 Object Lock (WORM) conflicts with Litestream DeleteObject retention;
+        # set `retention: 0s` (omitting `retention` defaults to 24h in Litestream v0.3.13)
+        # and use bucket lifecycle rules if using WORM buckets.
+        sync-interval: 10s
         retention: 720h
         snapshot-interval: 6h
