@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
-const storage = new AsyncLocalStorage<Record<string, any>>();
+// Both module loaders must observe the same async scope.
+const storageKey = Symbol.for("@vein-dev/sdk/experimental/v1");
+const registry = globalThis as typeof globalThis & { [storageKey]?: AsyncLocalStorage<Record<string, any>> };
+const storage = registry[storageKey] ??= new AsyncLocalStorage<Record<string, any>>();
 
 export function _setCurrentAsyncCtx<T>(ctx: Record<string, any>, fn: () => Promise<T>) {
   return storage.run(ctx, fn);

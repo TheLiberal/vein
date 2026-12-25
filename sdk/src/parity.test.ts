@@ -648,3 +648,35 @@ test("a completed short sleep can deliver a reminder before a parallel long slee
     expect(sent.map(e => e.name)).toEqual(["start", "reminder"]);
   }
 });
+
+test("caught child failures resume in control order before repeated step IDs", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const calls: string[] = [];
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => {
+    const effect = (key: string) => step.run("dup", () => { calls.push(key); return key; });
+    const child = (key: string) => step.invoke("child", { function: key }).catch(error => error.message);
+    return Promise.all([
+      (async () => [await effect("a1"), await child("A"), await effect("a2")])(),
+      (async () => [await child("B"), await effect("b1"), await effect("b2")])(),
+      step.waitForEvent("wait", { event: "done", timeout: "1m" }),
+    ]);
+  });
+  const { POST } = serve({ client, functions: [fn] });
+  const steps: Record<string, unknown> = {};
+  for (let turn = 0; turn < 12; turn++) {
+    const res = await POST(post({ name: "start", data: {} }, steps));
+    const output = await res.json();
+    if (res.status === 200) {
+      expect(output).toEqual([["a1", "A", "a2"], ["B", "b1", "b2"], null]);
+      expect(calls.sort()).toEqual(["a1", "a2", "b1", "b2"]);
+      return;
+    }
+    expect(res.status).toBe(206);
+    for (const op of output) {
+      steps[op.id] = op.op === "InvokeFunction"
+        ? { error: { name: "Error", message: op.opts.function_id } }
+        : { data: op.data ?? null };
+    }
+  }
+  throw new Error("Child failures did not settle");
+});

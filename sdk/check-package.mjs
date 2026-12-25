@@ -86,3 +86,28 @@ for (const adapter of [require(pkg.name + "/next"), await import(pkg.name + "/ne
   assert.equal(await result.json(), "mixed");
 }
 assert.equal(initCount, 1);
+
+// A bundled ESM application cannot use require() for Node built-ins.
+const { build } = await import("esbuild");
+const bundle = await build({
+  stdin: {
+    resolveDir: process.cwd(),
+    contents: `
+      import { Inngest } from "@vein-dev/sdk";
+      import { serve } from "@vein-dev/sdk/edge";
+      export { createServer } from "@vein-dev/sdk/node";
+      export { serve as lambda } from "@vein-dev/sdk/lambda";
+      export { serve as fastify } from "@vein-dev/sdk/fastify";
+      const client = new Inngest({ id: "bundled", isDev: true });
+      const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ event }) => event.data);
+      export const handler = serve({ client, functions: [fn] });
+    `,
+  },
+  bundle: true, platform: "node", format: "esm", write: false,
+});
+const bundled = await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+const response = await bundled.handler(new Request("http://localhost/?fnId=task", {
+  method: "POST", body: JSON.stringify({ event: { name: "go", data: 5 } }),
+}));
+assert.equal(response.status, 200);
+assert.equal(await response.json(), 5);

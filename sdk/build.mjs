@@ -4,6 +4,7 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 const compile = (...args) => execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json", ...args], { stdio: "inherit" });
 rmSync("dist", { recursive: true, force: true });
+compile("--declaration", "false", "--declarationMap", "false", "--sourceMap", "false");
 compile("--module", "CommonJS", "--moduleResolution", "node", "--outDir", "dist/cjs",
   "--sourceMap", "false", "--declarationMap", "false");
 // Keep the module graph intact so subpaths share error classes and async context.
@@ -24,15 +25,11 @@ for (const name of readdirSync("dist/cjs").filter(name => name.endsWith(".cjs"))
   const declarations = [`export * from "${moduleName}";`];
   if (exports.includes("default")) declarations.push(`export { default } from "${moduleName}";`);
   writeFileSync("dist/" + name.replace(/\.cjs$/, ".d.ts"), declarations.join("\n") + "\n");
-  // Rollup may unwrap a CommonJS default import to the plugin itself.
-  // Read named exports independently of that interop choice.
-  const bindings = [`import runtime from "${moduleName}";`];
-  if (exports.includes("default")) {
-    const named = exports.filter(key => key !== "default");
-    bindings.push(`export { ${named.join(", ")} } from "${moduleName}";`,
-      "export default runtime.default ?? runtime;");
-  } else {
-    bindings.push(...exports.map(key => `export const ${key} = runtime.${key};`));
+  // Share class identity and the middleware cache. Keep modules importing Node
+  // built-ins as native ESM so bundlers never synthesize a dynamic require.
+  if (["errors.cjs", "client.cjs", "function.cjs", "middleware.cjs"].includes(name)) {
+    const bindings = exports.map(key => `export const ${key} = runtime.${key};`);
+    writeFileSync("dist/" + name.replace(/\.cjs$/, ".js"),
+      [`import runtime from "${moduleName}";`, ...bindings, ""].join("\n"));
   }
-  writeFileSync("dist/" + name.replace(/\.cjs$/, ".js"), bindings.join("\n") + "\n");
 }

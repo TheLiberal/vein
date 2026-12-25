@@ -19,7 +19,10 @@ import type {
 } from "./types.js";
 
 const fetchStep = { id: "fetch", name: "fetch" };
-const activeStep = new AsyncLocalStorage<StepRunnerContext>();
+// Both module loaders must observe the same async scope.
+const storageKey = Symbol.for("@vein-dev/sdk/step/v1");
+const registry = globalThis as typeof globalThis & { [storageKey]?: AsyncLocalStorage<StepRunnerContext> };
+const activeStep = registry[storageKey] ??= new AsyncLocalStorage<StepRunnerContext>();
 
 function normalizeStepId(idOrOptions: StepIdOrOptions): { id: string; name: string } {
   if (typeof idOrOptions === "string") {
@@ -109,10 +112,12 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
         // Earlier completed controls can produce ready work alongside a later
         // sleep. Only continuations behind the unresolved control must wait.
         if (controlContinuations.length) {
-          for (const resume of controlContinuations.splice(0)) resume();
+          // Drain the resumed branch before releasing the next control. Otherwise
+          // a newly completed child can steal a prior branch's duplicate ID.
+          controlContinuations.shift()!();
         } else if (laterContinuations.length) {
           batchClosed = true;
-          for (const resume of laterContinuations.splice(0)) resume();
+          laterContinuations.shift()!();
         } else break;
       }
       if (disposed) return;
@@ -136,14 +141,18 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     scheduleFlush();
   }
 
-  function resumeControl<T>(value: T | Promise<T>): Promise<T> {
-    // Capture registration order before WebCrypto settles.
+  function resumeControl<T>(read: () => T | Promise<T>): Promise<T> {
+    // Capture registration order before decoding. A caught child failure must
+    // resume in the same position as a successful child result.
     const queue = pendingControl ? laterContinuations : controlContinuations;
     return new Promise<T>((resolve, reject) => {
-      Promise.resolve(value).then(result => {
-        queue.push(() => resolve(result));
-        scheduleFlush();
-      }, reject);
+      // Reserve the slot synchronously even when reading an error envelope.
+      const outcome = (async () => read())().then(
+        value => () => resolve(value),
+        error => () => reject(error)
+      );
+      queue.push(() => { void outcome.then(complete => complete()); });
+      scheduleFlush();
     });
   }
 
@@ -237,7 +246,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     const validate = () => {
       if (unwrapMemoized(id) !== null) throw new NonRetriableError("Invalid sleep result");
     };
-    return resumeControl(codec ? replay(async () => validate()) : validate());
+    return resumeControl(() => codec ? replay(async () => validate()) : validate());
   }
 
   const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
@@ -313,8 +322,8 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (hasMemoized(id)) {
-        if (!codec) return resumeControl(unwrapMemoized(id));
-        return resumeControl(replay(async () => {
+        if (!codec) return resumeControl(() => unwrapMemoized(id));
+        return resumeControl(() => replay(async () => {
           const event = unwrapMemoized(id);
           if (event === null) return null;
           if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
@@ -383,7 +392,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (codec) throw new NonRetriableError("Encrypted step.invoke is unsupported");
-      if (hasMemoized(id)) return resumeControl(unwrapMemoized(id));
+      if (hasMemoized(id)) return resumeControl(() => unwrapMemoized(id));
 
       const targetFn = opts.function as any;
       const fnId =
