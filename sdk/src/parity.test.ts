@@ -590,3 +590,28 @@ test("TestEngine isolates middleware mutations between deliveries and from calle
   expect(events.data.n).toBe(0);
   expect(steps.cached.data.n).toBe(0);
 });
+
+test("failed batch authentication never releases a valid sibling continuation", async () => {
+  let event: any;
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await client.send({ name: "start", data: {} });
+  const released: string[] = [];
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+    Promise.all(["a", "b"].map(async key => {
+      const value = await step.run(key, () => key);
+      released.push(value);
+    })));
+  const { POST } = serve({ client, functions: [fn] });
+  const ops = await (await POST(post(event))).json();
+  const a = ops.find((op: any) => op.id === "a").data;
+  const res = await POST(post(event, { a: { data: a }, b: { data: a } }));
+  expect(res.status).toBe(400);
+  await Bun.sleep(10);
+  expect(released).toEqual([]);
+});

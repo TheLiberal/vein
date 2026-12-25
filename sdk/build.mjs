@@ -24,9 +24,15 @@ for (const name of readdirSync("dist/cjs").filter(name => name.endsWith(".cjs"))
   const declarations = [`export * from "${moduleName}";`];
   if (exports.includes("default")) declarations.push(`export { default } from "${moduleName}";`);
   writeFileSync("dist/" + name.replace(/\.cjs$/, ".d.ts"), declarations.join("\n") + "\n");
-  const bindings = exports.map(key => key === "default"
-    ? "export default runtime.default;"
-    : `export const ${key} = runtime.${key};`);
-  writeFileSync("dist/" + name.replace(/\.cjs$/, ".js"),
-    [`import runtime from "./cjs/${name}";`, ...bindings, ""].join("\n"));
+  // Rollup may unwrap a CommonJS default import to the plugin itself.
+  // Read named exports independently of that interop choice.
+  const bindings = [`import runtime from "${moduleName}";`];
+  if (exports.includes("default")) {
+    const named = exports.filter(key => key !== "default");
+    bindings.push(`export { ${named.join(", ")} } from "${moduleName}";`,
+      "export default runtime.default ?? runtime;");
+  } else {
+    bindings.push(...exports.map(key => `export const ${key} = runtime.${key};`));
+  }
+  writeFileSync("dist/" + name.replace(/\.cjs$/, ".js"), bindings.join("\n") + "\n");
 }

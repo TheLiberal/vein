@@ -194,6 +194,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       if (decoders.length === 1) {
         replayQueue = replayQueue.then(async () => {
           const release = await Promise.all(decoders.splice(0).map(run => run()));
+          if (disposed) return;
           for (const complete of release) complete();
         });
       }

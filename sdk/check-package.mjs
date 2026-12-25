@@ -53,6 +53,10 @@ for (const load of [require, path => import(path)]) {
   assert.equal((await gateway({ ...empty, httpMethod: "HEAD", body: "" })).statusCode, 405);
   assert.equal((await gateway({ ...empty, httpMethod: "POST", queryStringParameters: { fnId: "task" }, body: null })).statusCode, 400);
   const fastify = await load(pkg.name + "/fastify");
+  assert.equal(fastify.frameworkName, "fastify");
+  assert.equal(typeof fastify.serve, "function");
+  assert.equal(typeof fastify.default, "function");
+  assert.equal(fastify.default, fastify.fastifyPlugin);
   let sent;
   await fastify.serve(opts)({ url: path, headers: {}, ...init }, {
     code() {}, header() {}, send(value) { sent = value; },
