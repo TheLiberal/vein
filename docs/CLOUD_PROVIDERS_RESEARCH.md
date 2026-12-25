@@ -10,10 +10,10 @@
 
 After evaluating 13 cloud providers across 2023–2026 outage histories, developer/founder production sentiment, local NVMe economics, provisioning latencies, and API ergonomics, the data strongly validates the user's instinct:
 
-* **#1 Primary Runtime: Fly.io (Machines API + Local NVMe Volumes)** — Unmatched for per-tenant cell economics ($0 idle compute, $2.19–$6.70/mo shared cells, $33/mo dedicated `performance-1x`), **250–600 ms** Firecracker microVM boot times, native local NVMe volumes, **$0.02/GB** egress, 30+ global regions, and 100% physical/network independence from AWS.
-* **#2 Secondary / HA Standby & Enterprise Tier: AWS EC2 Nitro Graviton (`c7gd.medium` / `c8gd.medium` / `m7gd.medium`)** — The only hyperscaler that offers **right-sized, single-tenant local NVMe VMs** at ~$33–$39/mo (`59 GB` local NVMe) with **4–10 second** cold-start provisioning (Nitro + lean AMI) and zero supply-crunch risk. Beats GCP by **5×** on minimum local-NVMe cell cost ($33/mo vs. $176/mo).
-* **Optional #3 (EU Sovereign / Zero-AWS Overflow): Vultr (Optimized Cloud Compute `VX1`)** for global 33-region local NVMe reach, or **UpCloud** for EU-heavy zero-egress workloads (both trade <15s boot for 45–90s VM provisioning, making them suited for warm standbys or async cell creation rather than interactive cold starts).
-* **Explicitly Avoid for Automated Cell Provisioning:** **Hetzner** (chronic ARM64 `CAX` stockouts, dedicated provisioning waits, aggressive automated account bans), **GCP** (375 GiB Local SSD minimum forces ~$176/mo entry on `c4a-standard-4-lssd`), **Azure** (persistent regional `AllocationFailed` capacity crunches + Front Door/DNS outages), **Oracle Cloud** (notorious `"Out of host capacity"` lottery + coarse DenseIO NVMe increments), and **Cloudflare Containers** (ephemeral disks by default + September 2026 cross-tenant SQLite block-reuse security disclosure; keep Cloudflare strictly for **R2 object storage + DNS/edge routing**).
+* **#1 Primary Runtime: Fly.io (Machines API + Local NVMe Volumes)** — Unmatched for per-tenant cell economics ($0 idle compute when stopped, pooled `performance-2x/4x` NVMe hosts packing Free/Pro tenants with ~84% gross margin on $29/mo Pro, $33/mo dedicated `performance-1x` for $149+/mo tiers), **250–600 ms** Firecracker microVM boot times, native local NVMe volumes, **$0.02/GB** egress, 30+ global regions, and 100% physical/network independence from AWS.
+* **#2 Secondary / Warm Standby & Enterprise Tier: AWS EC2 Nitro Graviton (`c7gd.medium` / `c8gd.medium` / `m7gd.medium`)** — The only hyperscaler that offers **right-sized, single-tenant local NVMe VMs** at ~$33–$36/mo (`59 GB` local NVMe) with **4–10 second** cold-start provisioning (Nitro + lean AMI) and zero supply-crunch risk. Place AWS cells, warm `c8gd` standby pools, failover orchestration, and PlanetScale Postgres **outside `us-east-1`** (specifically **`us-east-2` Ohio + Fly `ord`**). Beats GCP by **5×** on minimum local-NVMe cell cost ($33/mo vs. $176/mo).
+* **#3 Provider (Required for 3-Domain Enterprise HA Quorum / EU Sovereign): Vultr (`VX1`) or UpCloud** — Optional for async-DR cold restore, **mandatory** as the third independent voting/data domain for **$299+/mo** 3-domain synchronous/consensus Enterprise HA (two of three votes in one cloud cannot survive losing that cloud). Both trade <15s boot for 45–90s VM provisioning, making them suited for pre-provisioned quorum nodes or warm standbys rather than interactive cold starts.
+* **Explicitly Avoid for Automated Cell Provisioning:** **Hetzner** (chronic ARM64 `CAX` stockouts, dedicated provisioning waits, aggressive automated account bans), **GCP** (375 GiB Local SSD minimum forces ~$176/mo entry on `c4a-standard-4-lssd`), **Azure** (persistent regional `AllocationFailed` capacity crunches + Front Door/DNS outages), **Oracle Cloud** (notorious `"Out of host capacity"` lottery + coarse DenseIO NVMe increments), and **Cloudflare Containers** (ephemeral disks by default + September 2026 cross-tenant SQLite block-reuse security disclosure; keep Cloudflare for **R2 object storage + Anycast edge**, while accounting for Cloudflare's 2025 outages, KV 60s eventual consistency, and Queues limits).
 
 ---
 
@@ -49,10 +49,14 @@ After evaluating 13 cloud providers across 2023–2026 outage histories, develop
 * **Automated Account Bans:** Aggressive, opaque anti-fraud/KYC filters routinely terminate new accounts minutes after signup (especially on VPNs, non-EU billing, or automated provisioning patterns) with slow human appeals.
 * **Operational Verdict:** Best price/perf on earth for static, pre-provisioned EU bare metal — **dangerous** for automated, on-demand per-tenant SaaS cell provisioning.
 
-### Cloudflare Containers
-* **GA Status:** Reached General Availability in **April 2026** (paired 1:1 with SQLite-backed Durable Objects).
-* **Sept 2026 — Cross-Tenant Storage & SQLite Exposure Disclosure:** Security researcher Oren Yomtov (Accomplish) disclosed via bug bounty that Cloudflare's thin-provisioned multi-tenant storage pools **skipped zeroing reused 64 KiB blocks** when container disks were deleted and recycled. Subsequent tenants could recover residual **SQLite databases**, `.env` files, and directory structures belonging to other customers across regions. Cloudflare promptly patched the flaw and found no evidence of in-the-wild exploitation, but the incident highlights the immaturity of Cloudflare Containers' multi-tenant block storage layer.
-* **Storage Architecture Limit:** Container disks are **ephemeral by default** (wiped on sleep/eviction). Persisting SQLite requires either Durable Object snapshot scheduling, FUSE-to-R2 mounts, or Litestream restore on every wake — undermining the local-NVMe durability model.
+### Cloudflare (Edge, KV, Queues, R2 & Containers)
+* **2025 Platform Outages (Do Not Treat Cloudflare as Infallible):**
+  * **June 2025 — Workers KV Outage:** Storage/control-plane disruption impacted global Workers KV availability, breaking apps that relied on KV as a synchronous routing/auth dependency.
+  * **Nov 18, 2025 — Major Global Edge/Proxy Outage:** Wide-impact global routing and proxy disruption affecting customer traffic across PoPs.
+  * **Dec 5, 2025 — Global Routing/Edge Disruption:** Another global control/edge plane incident reinforcing the need for a secondary non-Cloudflare ingress path (Fly Anycast / AWS NLB) for paid HA tiers.
+* **Workers KV Eventual Consistency (60s+):** KV caches both hits and misses for **60 seconds or longer**, which breaks immediate post-signup routing and emergency key revocation. Edge gateways must use **signed versioned route snapshots (with bounded TTL) + self-healing epoch-retry routing** (falling back to the live directory on unknown keys or stale epochs), and emergency revocations must immediately update the authoritative cell's `credential_version`/key set plus push edge invalidations rather than relying on KV expiration.
+* **Cloudflare Queues Limits:** **128 KB max message size**, **at-least-once (duplicate) delivery**, **no ordering guarantee (reordering)** (e.g., queued create vs. direct cancel can invert), and 5,000 msg/s per queue. Never use Queues on the normal hot path (at 500 events/s, marginal ops cost ~$1,555/mo); restrict to bounded outage buffering/replay with idempotent consumers.
+* **Cloudflare Containers GA & Sept 2026 Storage Disclosure:** Reached General Availability in **April 2026** (paired 1:1 with SQLite-backed Durable Objects). In **Sept 2026**, security researcher Oren Yomtov (Accomplish) disclosed via bug bounty that Cloudflare's thin-provisioned multi-tenant storage pools **skipped zeroing reused 64 KiB blocks** when container disks were deleted and recycled, allowing subsequent tenants to recover residual **SQLite databases**, `.env` files, and directory structures across regions. Cloudflare promptly patched the flaw, but container disks remain **ephemeral by default** (wiped on sleep/eviction), undermining the local-NVMe durability model.
 
 ### Mid-Tier & Neoclouds
 * **DigitalOcean:** Isolated regional network/storage switch degradations (e.g., multi-hour `AMS3` packet loss events). Very clean API (`doctl`) and predictable operations, though historically stronger on network block storage than raw local NVMe.
@@ -80,8 +84,8 @@ After evaluating 13 cloud providers across 2023–2026 outage histories, develop
 | **Cloudflare Containers** | Exciting edge-native 10ms billing + scale-to-zero + R2 zero egress. | Ephemeral disk model fights traditional stateful apps; Sept 2026 cross-tenant SQLite block-leak spooked security-conscious founders. |
 
 **Key Consensus on SQLite + Litestream in Production (2024–2026):**
-* **What works:** Single-writer SQLite on **local NVMe** + **Litestream v0.5.x** streaming WAL continuously to S3/R2. Teams report sub-millisecond reads/writes and 10× lower ops burden than managed Postgres.
-* **What breaks:** Running SQLite on network filesystems (AWS EFS, Ceph/NFS), allowing concurrent multi-node writers without a strict lease/coordinator, or failing to use `BEGIN IMMEDIATE` transactions.
+* **What works:** Single-writer SQLite on **local NVMe** + **Litestream v0.5.x** streaming compacted LTX segments (5–10s cadence) to a single primary object store (**Cloudflare R2**), paired with an async **bundled 60s R2→S3 Object Lock (WORM)** mirror (**~$1.40/mo/cell** requests-only at 10s R2 + 1 consolidated S3 PUT/min, or ~$2.55/mo/cell at 5s, before storage/compactions — versus ~$24.62/mo/cell for 1s dual-replica PUTs) and an Edge/Regional Event Journal for RPO=0 event ingest replay. Note that **Litestream v0.5 enforces single-replica behavior** (one replica destination per DB), which naturally aligns with R2-first + out-of-band S3 WORM mirroring.
+* **What breaks:** Running SQLite on network filesystems (AWS EFS, Ceph/NFS), packing multiple tenants into one shared SQLite DB (`X-Inngest-Env`), allowing concurrent multi-node writers without **active lease-based self-fencing + per-epoch backup prefixes + fail-closed highest-`txid` restore**, or running 1s dual-replica PUTs on low-ARPU plans.
 
 ---
 
@@ -108,28 +112,29 @@ After evaluating 13 cloud providers across 2023–2026 outage histories, develop
 
 ## 5. Principal-Engineer Judgement & Multi-Cloud Architecture for Vein Cloud
 
-### The Winning Pairing: **Fly.io (Primary) + AWS EC2 Nitro Graviton (Secondary)**
+### The Winning Pairing: **Fly.io (Primary) + AWS EC2 Nitro Graviton `us-east-2` (Standby/Dedicated) + Optional #3 for 3-Domain HA**
 
-For a PlanetScale-style HA cell runtime running 15 MB `vein` Linux binaries with local NVMe SQLite WAL + Litestream, **no other two-cloud combination satisfies all five hard constraints simultaneously**:
+Incorporating our 3-model architecture review (see [CLOUD_ARCHITECTURE.md](CLOUD_ARCHITECTURE.md) for the full design), **Fly.io + AWS EC2 Nitro Graviton (outside `us-east-1`)** satisfies isolation, unit economics, and operational realism:
 
-1. **Zero Fixed Idle Cost & 75%+ Gross Margins:**
-   * On **Fly.io**, free/starter/dev cells run on `shared-cpu-1x` ($2.19–$6.70/mo when active, **$0 compute when stopped**) with a $0.15/GB/mo local NVMe volume. A $29/mo paid Pro cell on `shared-cpu-2x` or `performance-1x` ($33/mo for a $99–$149/mo dedicated tier) easily clears **75–85% gross margin**.
-   * On **AWS**, `c7gd.medium` ($33.14/mo) and `c8gd.medium` ($35.77/mo) give each HA/Enterprise cell **1 dedicated Graviton3/4 core + 2 GiB RAM + 59 GB physical local NVMe** with per-second billing and zero idle cost when terminated.
-2. **Sub-15-Second Automated Provisioning:**
-   * **Fly.io Machines API:** **250–600 ms** cold start (and instant volume creation via REST).
-   * **AWS EC2 Nitro:** **4–10 seconds** cold start using a pre-baked minimal ARM64 AMI with the 15 MB `vein` binary + Litestream pre-installed (zero `apt-get` in `user_data`).
-   * *Contrast:* Vultr (60–90s), DigitalOcean/Linode (30–60s), Azure (45–180s + `AllocationFailed`), and Hetzner (stockout roulette) all miss the <15s interactive cell-creation bar.
-3. **True Local NVMe Durability + Outage Independence:**
-   * **Primary cell (Fly.io)** writes SQLite WAL directly to host-local NVMe at microsecond latency and streams WAL continuously via **Litestream** to **two independent object stores** (primary: **Cloudflare R2** for $0 egress; secondary mirror: **AWS S3** in `us-east-2` / `eu-central-1`).
-   * **HA Failover / Standby (AWS EC2 Graviton `c7gd`/`c8gd`):**
-     * *Warm HA tier (Enterprise):* A lightweight standby `vein` cell runs on AWS in a non-`us-east-1` region (`us-east-2` / `eu-central-1`), tailing Litestream WAL. If Fly.io suffers a host NVMe failure or a Consul-style control-plane outage, Vein's control plane flips DNS/routing to AWS in seconds.
-     * *Cold-Failover tier (Pro):* Zero idle AWS cost — on Fly host failure, Vein's orchestrator calls AWS `RunInstances` (`c8gd.medium`, 4–10s boot), hydrates SQLite from R2/S3 via Litestream, and resumes traffic within ~15–30 seconds.
-   * **Reverse Independence:** If AWS `us-east-1` (or even an entire AWS region) goes down, Fly.io cells backed by Cloudflare R2 continue operating completely unaffected.
-4. **Egress Cost Control:**
-   * Serve everyday tenant traffic from **Fly.io ($0.02/GB)** and restore/replicate Litestream snapshots via **Cloudflare R2 ($0.00/GB egress)**. Avoid paying AWS's $0.09/GB egress tax except during rare failover windows or enterprise AWS PrivateLink peering (where customer-side AWS traffic stays inside AWS).
+1. **Per-Tenant Isolation & ~84% Gross Margin on Pro ($29/mo):**
+   * Never share a single SQLite DB across unrelated customers (`X-Inngest-Env` packing is rejected). Every tenant gets **1 process + 1 SQLite DB + 1 unique `signing_key`**.
+   * **Free / Pro ($29/mo):** Pack isolated tenant processes onto pooled NVMe hosts (**Fly.io `performance-2x/4x`** + a **warm AWS `c8gd` standby** pool in `us-east-2`) with cgroup limits, achieving **~84% gross margin on Pro** (while Free sandboxes are $0 capped acquisition at ~$0.40–$0.80/mo COGS).
+   * **Dedicated Cell ($149+/mo):** Single-tenant `performance-1x` ($33/mo) or AWS `c8gd.medium` ($35.77/mo, 1 Graviton4 vCPU / 2 GiB / 59 GB NVMe) with async-DR failover.
+   * **Enterprise HA ($299+/mo):** True **3-domain synchronous/consensus HA** across Fly.io + AWS `us-east-2` + a 3rd independent provider (Vultr/UpCloud). Never promise provider-independent synchronous HA on $29 or $149 single-writer plans; launch the **isolated async-DR design-partner tier** first.
+2. **Backup Economics & Litestream v0.5 Alignment (~$1.40/mo/cell requests at 10s/60s):**
+   * Continuous 1s dual-replica PUTs to R2 + S3 cost **~$24.62/mo/cell** in request fees alone and conflict with **Litestream v0.5's single-replica design**.
+   * Instead, run **5–10s LTX compaction to Cloudflare R2** ($0 egress; $1.17/mo at 10s or $2.33/mo at 5s for continuously active DBs) + an **async bundled 60s R2→S3 Object Lock (WORM) mirror** (1 consolidated S3 PUT/min = $0.22/mo) in a separate vault account (**~$1.40/mo/cell** requests-only at 10s/60s, or ~$2.55/mo at 5s/60s, before storage/snapshots/compactions), backed by an **Edge/Regional Event Journal** for RPO=0 event ingest replay.
+3. **Active Fencing, Control-Plane Placement & Outage Independence:**
+   * Place **failover orchestration and PlanetScale Postgres** **outside `us-east-1`** — in **AWS `us-east-2` + Fly `ord`** — so `us-east-1` outages cannot impair orchestration or catalog operations.
+   * Enforce **active lease-based self-fencing**, **per-epoch backup prefixes**, and **fail-closed highest-`txid` restore** so a partitioned Fly host can never split-brain against a promoted AWS standby.
+   * Guard every host with an **Envoy/Caddy outbound TLS + SSRF egress proxy** and require a **signed `PUT` app-URL ownership handshake** before syncing or dispatching to customer URLs.
+   * Mitigate Cloudflare's 2025 outages (June KV, Nov 18, Dec 5), **KV 60s eventual consistency**, and **Queues 128 KB / duplicate / reorder limits** with signed route snapshots, **self-healing epoch-retry routing**, and a non-Cloudflare secondary ingress path.
+4. **Billing & Egress Cost Control:**
+   * Start with **Stripe + prepaid credits** (atomic spend reservation) before adding **x402** settlement.
+   * Serve everyday tenant traffic from **Fly.io ($0.02/GB)** and restore LTX snapshots from **Cloudflare R2 ($0.00/GB egress)**, avoiding AWS's $0.09/GB egress tax except during failover windows or AWS PrivateLink peering.
 
-### Optional #3 Provider: **Vultr (`VX1`)** or **UpCloud** (Not Hetzner, Not GCP)
-* **When to add #3:** Only when EU data-sovereignty customers demand a non-US-hyperscaler secondary, or if you want a third warm-standby pool outside both Fly.io and AWS.
+### #3 Provider: **Vultr (`VX1`)** or **UpCloud** (Not Hetzner, Not GCP)
+* **When to add #3:** Required when launching the **$299+/mo 3-domain synchronous/consensus Enterprise HA** tier (providing the 3rd independent voting/data domain outside both Fly.io and AWS), or when EU data-sovereignty customers demand a non-US-hyperscaler region.
 * **Pick Vultr** if you need **33+ global regions** with local NVMe and $0.01/GB egress.
 * **Pick UpCloud** if your #3 demand is **EU-centric** and you want **zero-cost egress** + redundant MaxIOPS NVMe storage.
-* **Revisit Cloudflare Containers in late 2027:** Once Cloudflare ships durable, non-ephemeral local NVMe volumes and proves multi-tenant block-hygiene maturity post-Sept 2026, it could become a compelling zero-idle-cost edge tier. Today, keep Cloudflare strictly as Vein's **R2 WAL replication backbone + Anycast DNS/WAF**.
+* **Revisit Cloudflare Containers in late 2027:** Once Cloudflare ships durable, non-ephemeral local NVMe volumes and proves multi-tenant block-hygiene maturity post-Sept 2026, it could become a compelling zero-idle-cost edge tier. Today, keep Cloudflare for **R2 LTX storage + Anycast edge** (paired with an independent secondary ingress path).
