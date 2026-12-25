@@ -75,11 +75,22 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
           const pollRes = await globalThis.fetch(`${baseUrl}/v1/connect/poll`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ appId: app.client.id, limit, claimTokens: true }),
+            body: JSON.stringify({
+              appId: app.client.id,
+              limit,
+              supportsLeaseToken: true,
+              claimTokens: true,
+            }),
           });
           if (!pollRes.ok) continue;
           const { runs } = (await pollRes.json()) as {
-            runs: Array<{ runId: string; fnId: string; claimToken?: string; payload: any }>;
+            runs: Array<{
+              runId: string;
+              fnId: string;
+              leaseToken?: number;
+              claimToken?: string;
+              payload: any;
+            }>;
           };
           if (!runs || runs.length === 0) continue;
           ranAny = true;
@@ -101,18 +112,29 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               );
               const resp = await handler.POST(req);
               const respBody = await resp.text();
+              const noRetryHdr = resp.headers.get("x-inngest-no-retry");
+              const noRetry =
+                noRetryHdr === "true"
+                  ? true
+                  : noRetryHdr === "false"
+                    ? false
+                    : undefined;
+              const retryAfter = resp.headers.get("retry-after") ?? undefined;
               const ackBody = JSON.stringify({
                 runId: item.runId,
                 fnId: item.fnId,
+                leaseToken: item.leaseToken,
                 claimToken: item.claimToken ?? "",
                 status: resp.status,
                 body: respBody,
-                noRetry: resp.headers.get("x-inngest-no-retry") === "true",
+                noRetry,
+                retryAfter,
                 attempt: item.payload?.ctx?.attempt ?? 0,
                 maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
               });
               const canRetryAck =
-                typeof item.claimToken === "string" && item.claimToken.length > 0;
+                item.leaseToken !== undefined ||
+                (typeof item.claimToken === "string" && item.claimToken.length > 0);
               let ackDeadline = Date.now() + 60_000;
               let ackBackoffMs = 50;
               while (true) {
@@ -136,7 +158,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                         ? AbortSignal.timeout(Math.max(1, remainingMs))
                         : undefined,
                   });
-                  if (ackRes.ok) break;
+                  if (ackRes.ok || ackRes.status === 409) break;
                   if (!canRetryAck || (ackRes.status < 500 && ackRes.status !== 429)) {
                     app.client.logger.error(
                       `Vein connect() ack rejected (${ackRes.status}) for run ${item.runId}`
@@ -146,7 +168,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 } catch {
                   if (!canRetryAck) {
                     app.client.logger.error(
-                      `Vein connect() ack failed (no claimToken for safe retry) for run ${item.runId}`
+                      `Vein connect() ack failed (no lease/claim token for safe retry) for run ${item.runId}`
                     );
                     break;
                   }
