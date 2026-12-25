@@ -74,11 +74,11 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
           const pollRes = await globalThis.fetch(`${baseUrl}/v1/connect/poll`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ appId: app.client.id, limit }),
+            body: JSON.stringify({ appId: app.client.id, limit, supportsLeaseToken: true }),
           });
           if (!pollRes.ok) continue;
           const { runs } = (await pollRes.json()) as {
-            runs: Array<{ runId: string; fnId: string; payload: any }>;
+            runs: Array<{ runId: string; fnId: string; leaseToken?: number; payload: any }>;
           };
           if (!runs || runs.length === 0) continue;
           ranAny = true;
@@ -100,19 +100,40 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               );
               const resp = await handler.POST(req);
               const respBody = await resp.text();
-              await globalThis.fetch(`${baseUrl}/v1/connect/ack`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  runId: item.runId,
-                  fnId: item.fnId,
-                  status: resp.status,
-                  body: respBody,
-                  noRetry: resp.headers.get("x-inngest-no-retry") === "true",
-                  attempt: item.payload?.ctx?.attempt ?? 0,
-                  maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
-                }),
+              const noRetryHdr = resp.headers.get("x-inngest-no-retry");
+              const noRetry =
+                noRetryHdr === "true"
+                  ? true
+                  : noRetryHdr === "false"
+                    ? false
+                    : undefined;
+              const retryAfter = resp.headers.get("retry-after") ?? undefined;
+              const ackBody = JSON.stringify({
+                runId: item.runId,
+                fnId: item.fnId,
+                leaseToken: item.leaseToken,
+                status: resp.status,
+                body: respBody,
+                noRetry,
+                retryAfter,
+                attempt: item.payload?.ctx?.attempt ?? 0,
+                maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
               });
+              for (let ackAttempt = 0; ackAttempt < 5; ackAttempt++) {
+                try {
+                  const ackRes = await globalThis.fetch(`${baseUrl}/v1/connect/ack`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: ackBody,
+                  });
+                  if (ackRes.ok || ackRes.status === 409) break;
+                } catch {
+                  // Engine may be restarting; retry ack briefly before giving up
+                }
+                if (ackAttempt < 4) {
+                  await new Promise((r) => setTimeout(r, 200 * (ackAttempt + 1)));
+                }
+              }
             })
           );
         } catch {
