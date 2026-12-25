@@ -197,7 +197,7 @@ test("nested fetch uses its enclosing step while a parallel standalone fetch sta
     const run = await new TestEngine({ function: fn }).execute();
     expect(run.result).toEqual([201, 201, 201]);
     expect(calls).toBe(3);
-    expect(Object.keys(run.steps).sort()).toEqual(["fetch", "next", "outer", "wrapped"]);
+    expect(Object.keys(run.steps).sort()).toEqual(["__vein:fetch:0", "next", "outer", "wrapped"]);
   } finally { server.stop(true); }
 });
 
@@ -222,4 +222,86 @@ test("encrypted events must match the declared trigger, batch and wait types", a
     method: "POST", body: JSON.stringify({ event: start, events: [start, other], steps: wait(approved) }),
   }))).status).toBe(400);
   expect((await POST(post(start, wait(approved)))).status).toBe(200);
+});
+
+test("encrypted replay assigns duplicate IDs in registration order across parallel branches", async () => {
+  let event: any;
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await client.send({ name: "start", data: {} });
+  const keys = Array.from({ length: 8 }, (_, i) => String(i));
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+    Promise.all(keys.map(async key => {
+      await step.run(key, () => key);
+      return step.run("effect", () => key);
+    })));
+  const { POST } = serve({ client, functions: [fn] });
+  const steps: Record<string, unknown> = {};
+  for (let turn = 0; turn < 12; turn++) {
+    const response = await POST(post(event, steps));
+    if (response.status === 200) {
+      expect(await response.json()).toEqual(keys);
+      return;
+    }
+    expect(response.status).toBe(206);
+    for (const op of await response.json()) steps[op.id] = { data: op.data };
+  }
+  throw new Error("Parallel steps did not finish");
+});
+
+test("explicit IDs cannot alias duplicate or fetch keys", async () => {
+  let calls = 0;
+  const server = Bun.serve({ port: 0, fetch: () => new Response(String(++calls)) });
+  try {
+    const client = new Inngest({ id: "app" });
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+      const results: string[] = [];
+      for (const id of ["fetch:1", "__vein:fetch:0", "fetch", "fetch", "__vein:step:1:fetch"]) {
+        results.push(await step.run(id, () => id + results.length));
+      }
+      results.push(await (await step.fetch(server.url)).text());
+      results.push(await (await step.fetch(server.url)).text());
+      return results;
+    });
+    const run = await new TestEngine({ function: fn }).execute();
+    expect(run.result).toEqual(["fetch:10", "__vein:fetch:01", "fetch2", "fetch3", "__vein:step:1:fetch4", "1", "2"]);
+    expect(calls).toBe(2);
+  } finally { server.stop(true); }
+});
+
+test("handler and step retry delays use milliseconds for numbers and accept weeks", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step, event }) => {
+    const fail = () => { throw new RetryAfterError("later", event.data.delay); };
+    return event.data.step ? step.run("fail", fail) : fail();
+  });
+  const { POST } = serve({ client, functions: [fn] });
+  for (const step of [true, false]) {
+    for (const [delay, expected] of [[1500, "2"], ["1500ms", "2"], ["1w", "604800"], ["120", "120"]]) {
+      const response = await POST(post({ name: "start", data: { step, delay } }));
+      expect(response.headers.get("retry-after")).toBe(expected);
+    }
+  }
+});
+
+test("TestEngine shares retry budget between middleware and handler failures", async () => {
+  let init = 0;
+  const client = new Inngest({ id: "app", middleware: [
+    new InngestMiddleware({ name: "flaky", init: () => {
+      if (++init === 1) throw new Error("transient");
+      return {};
+    } }),
+  ] });
+  const fn = client.createFunction({ id: "task", retries: 2 }, { event: "start" }, ({ attempt }) => {
+    if (attempt === 1) throw new RetryAfterError("later", 1500);
+    return attempt;
+  });
+  const run = await new TestEngine({ function: fn }).execute();
+  expect(run.result).toBe(2);
+  expect(run.turns).toBe(3);
 });

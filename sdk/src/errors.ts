@@ -82,22 +82,25 @@ export const internalEvents = {
   ScheduledTimer: "inngest/scheduled.timer",
 } as const;
 
+export function isTerminalError(error: unknown): boolean {
+  return error instanceof NonRetriableError || (error instanceof Error && "noRetry" in error && error.noRetry === true);
+}
+
+const secondsPerUnit: Record<string, number> = {
+  ms: 0.001, s: 1, m: 60, h: 3600, d: 86400, w: 604800,
+};
+
 export function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
+  let seconds: number;
   if (retryAfter instanceof Date) {
-    return String(Math.max(1, Math.ceil((retryAfter.getTime() - Date.now()) / 1000)));
+    seconds = (retryAfter.getTime() - Date.now()) / 1000;
+  } else if (typeof retryAfter === "number") {
+    seconds = retryAfter / 1000;
+  } else {
+    // Unitless strings come from upstream HTTP Retry-After headers (seconds).
+    const match = retryAfter.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)?$/);
+    if (!match) return "60";
+    seconds = Number(match[1]) * secondsPerUnit[match[2] ?? "s"];
   }
-  if (typeof retryAfter === "number") {
-    return String(Math.max(1, Math.ceil(retryAfter)));
-  }
-  const m = String(retryAfter).trim().match(/^(\d+)(ms|s|m|h|d)?$/);
-  if (m) {
-    const n = Number(m[1]);
-    const unit = m[2] ?? "s";
-    if (unit === "ms") return String(Math.max(1, Math.ceil(n / 1000)));
-    if (unit === "s") return String(n);
-    if (unit === "m") return String(n * 60);
-    if (unit === "h") return String(n * 3600);
-    if (unit === "d") return String(n * 86400);
-  }
-  return "60";
+  return Number.isFinite(seconds) ? String(Math.max(1, Math.ceil(seconds))) : "60";
 }

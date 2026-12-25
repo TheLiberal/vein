@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
   formatRetryAfterSeconds,
+  isTerminalError,
   RetryAfterError,
   StepError,
   StepInterrupt,
@@ -17,6 +18,7 @@ import type {
   WaitForEventOpts,
 } from "./types.js";
 
+const fetchStep = { id: "fetch", name: "fetch" };
 const activeStep = new AsyncLocalStorage<StepRunnerContext>();
 
 function normalizeStepId(idOrOptions: StepIdOrOptions): { id: string; name: string } {
@@ -100,11 +102,11 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   }
 
   function recordFailure(id: string, name: string, err: unknown) {
-    if (err instanceof NonRetriableError || (err instanceof Error && (err as any).noRetry === true)) {
+    if (isTerminalError(err)) {
       noRetry = true;
     }
     if (err instanceof RetryAfterError || (err instanceof Error && err.name === "RetryAfterError")) {
-      const delay = formatRetryAfterSeconds((err as RetryAfterError).retryAfter ?? 60);
+      const delay = formatRetryAfterSeconds((err as RetryAfterError).retryAfter ?? "60s");
       if (!retryAfter || Number(delay) > Number(retryAfter)) retryAfter = delay;
     }
     const error = err instanceof Error
@@ -113,10 +115,22 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     pendingOpcodes.push({ op: "StepError", id, name, error });
   }
 
+  let fetchCount = 0;
   function nextId(rawId: string): string {
     const count = seenCounts.get(rawId) ?? 0;
     seenCounts.set(rawId, count + 1);
-    return count === 0 ? rawId : `${rawId}:${count}`;
+    // Escape the reserved namespace too, so no user ID aliases a generated key.
+    if (count === 0 && !rawId.startsWith("__vein:")) return rawId;
+    return `__vein:step:${count}:${rawId}`;
+  }
+
+  // Register decryptions in call order. WebCrypto completion order must never
+  // decide which parallel branch receives the next duplicate step ID.
+  let replayQueue = Promise.resolve();
+  function replay<T>(decode: () => Promise<T>): Promise<T> {
+    const result = replayQueue.then(decode);
+    replayQueue = result.then(() => {}, () => {});
+    return result;
   }
 
   function hasMemoized(id: string): boolean {
@@ -145,11 +159,11 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     ): Promise<StepReturn<Awaited<T>>> {
       if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
-      const id = nextId(rawId);
+      const id = idOrOptions === fetchStep ? `__vein:fetch:${fetchCount++}` : nextId(rawId);
 
       if (hasMemoized(id)) {
         const data = unwrapMemoized(id);
-        return codec ? codec.decode(id, data) : data;
+        return codec ? replay(() => codec!.decode(id, data)) : data;
       }
 
       const task = (async () => {
@@ -217,7 +231,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
         const event = unwrapMemoized(id);
         if (!codec || event === null) return event;
         if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
-        return await codec.event(event) as TEvent;
+        return replay(() => codec!.event(event)) as Promise<TEvent>;
       }
 
       const ifExpr =
@@ -248,7 +262,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const id = nextId(rawId);
       if (hasMemoized(id)) {
         const data = unwrapMemoized(id);
-        return codec ? codec.decode(id, data) : data;
+        return codec ? replay(() => codec!.decode(id, data)) : data;
       }
 
       const task = (async () => {
@@ -316,7 +330,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
       // A nested durable step would wait for its own parent to flush.
       if (activeStep.getStore() === ctx) return globalThis.fetch(input, init);
-      const saved = await stepTools.run("fetch", async () => {
+      const saved = await stepTools.run(fetchStep, async () => {
         const response = await globalThis.fetch(input, init);
         const body = response.body === null ? null : Array.from(new Uint8Array(await response.arrayBuffer()));
         return { status: response.status, statusText: response.statusText,

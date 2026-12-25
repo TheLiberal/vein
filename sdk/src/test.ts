@@ -2,7 +2,7 @@
 // Designed for fast human & AI-agent TDD loops (<1ms per multi-step workflow).
 
 import { executeTurn } from "./execution.js";
-import { StepError, type StepOpcode } from "./errors.js";
+import { isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { createStepTurn } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
@@ -108,6 +108,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
       const { interrupt, result } = await executeTurn(this.opts.function, ctx, memoized, controller);
       if (!interrupt) {
         const error = result.error;
+        if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;
         return {
           result: result.data,
           error: error === undefined || error instanceof Error ? error : new Error(String(error)),

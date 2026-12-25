@@ -19,7 +19,7 @@ const receipt = await step.run("charge-card", async () => {
 });
 ```
 
-- **Automatic Duplicate ID Disambiguation:** Calling `step.run("fetch", ...)` inside a loop automatically assigns deterministic IDs `"fetch"`, `"fetch:1"`, `"fetch:2"`, etc., via `seenCounts` in `sdk/src/step.ts`.
+- **Automatic Duplicate ID Disambiguation:** Calling `step.run("fetch", ...)` inside a loop assigns a distinct key to each occurrence. Generated keys use a reserved namespace to avoid collisions with explicit IDs. Keep calls in deterministic order.
 - **JSON Serialization:** Return values are serialized via `JSON.parse(JSON.stringify(result))` (`undefined` becomes `null`) before committing to SQLite WAL.
 - **Step Options Object:** Pass `{ id: "charge-card", name: "Charge Customer Card" }` for human-readable labels in the Inspector UI.
 
@@ -152,4 +152,4 @@ if (res.status === 429) {
 
 ### `StepError`
 
-When a `step.run` exhausts its retries (or throws `NonRetriableError`), replaying that step throws a `StepError` with `err.stepId` and `err.cause`. You can catch `StepError` in your handler to run fallback or compensating logic (saga rollback).
+A failed `step.run` retries the run within its retry budget. When the budget is exhausted or the step throws `NonRetriableError`, the engine fails the run. Use `onFailure` for compensation. An error envelope from a child invocation throws a catchable `StepError` with `stepId` and `cause`.

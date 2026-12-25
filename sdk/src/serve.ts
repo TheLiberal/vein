@@ -2,7 +2,7 @@ import type { Inngest } from "./client.js";
 import {
   internalEvents,
   formatRetryAfterSeconds,
-  NonRetriableError,
+  isTerminalError,
   RetryAfterError,
 } from "./errors.js";
 import type { InngestFunction } from "./function.js";
@@ -399,10 +399,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         "X-Inngest-SDK": "vein:v0.4.0",
       };
       let status = 500;
-      if (
-        err instanceof NonRetriableError ||
-        (err instanceof Error && (err as any).noRetry === true)
-      ) {
+      if (isTerminalError(err)) {
         status = 400;
         headers["X-Inngest-No-Retry"] = "true";
       } else if (
@@ -410,7 +407,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         (err instanceof Error && err.name === "RetryAfterError")
       ) {
         status = 500;
-        headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? 60);
+        headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? "60s");
       }
 
       const payload =
