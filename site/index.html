@@ -237,18 +237,18 @@ import { serve } from "inngest/next";</pre>
       </div>
 
       <div class="bench">
-        <h3>Running on Linux ARM64</h3>
-        <p class="quiet">Ubuntu 24.04 in an OrbStack VM, using epoll on ext4 with SQLite at <code>synchronous=FULL</code>.</p>
+        <h3>Engine Runtime Benchmarks</h3>
+        <p class="quiet">Single-node local measurements: Apple Silicon macOS (<code>kqueue</code>, APFS) for peak throughput &amp; latency, and Ubuntu 24.04 ARM64 OrbStack VM (<code>epoll</code>, ext4) for paced soak &amp; crash recovery (<code>synchronous=FULL</code> unless noted).</p>
         <div class="scroll">
           <table class="linux">
             <thead><tr><th scope="col">Test</th><th scope="col">Result</th><th scope="col">Detail</th></tr></thead>
             <tbody>
-              <tr><th scope="row">Peak sustained throughput</th><td>1,601 runs/sec</td><td>3,202 durable steps/sec at <code>synchronous=FULL</code></td></tr>
-              <tr><th scope="row">Steady latency (500 runs/s)</th><td>23 ms p50</td><td>40 ms p95, 49 ms p99, 50 ms max</td></tr>
-              <tr><th scope="row">Memory during 60s soak</th><td>39.1 MB</td><td>Flat on Linux ARM64, WAL auto-checkpointed to 696 KB</td></tr>
-              <tr><th scope="row"><code>kill -9</code> mid-run</th><td>15 of 15 passes</td><td>600 of 600 workflows recovered, none lost</td></tr>
-              <tr><th scope="row">5,000 sleeping runs</th><td>422 ms ingest</td><td>39.6–41.7 MB total memory while all 5,000 wait</td></tr>
-              <tr><th scope="row">Idle engine</th><td>11.4 MB</td><td>Memory for the 7.7 MB binary at rest</td></tr>
+              <tr><th scope="row">Peak sustained throughput (macOS)</th><td>1,601 runs/sec</td><td>3,202 durable steps/sec on Apple Silicon at <code>synchronous=FULL</code></td></tr>
+              <tr><th scope="row">Steady latency at 500 runs/s (macOS)</th><td>23 ms p50</td><td>40 ms p95, 49 ms p99, 50 ms max at <code>synchronous=FULL</code></td></tr>
+              <tr><th scope="row">60s paced soak (Linux ARM64)</th><td>198 runs/sec</td><td>11,900/11,900 runs at 200 runs/s offered load (<code>sync=FULL</code>); flat 39.1 MB RSS, WAL 696 KB</td></tr>
+              <tr><th scope="row"><code>kill -9</code> process crash recovery (Linux ARM64)</th><td>15 of 15 passes</td><td>600 of 600 workflows recovered across <code>SIGKILL</code> (<code>sync=FULL</code>, OS process crash, same disk)</td></tr>
+              <tr><th scope="row">5,000 sleeping runs (macOS <code>FULL</code> / Linux <code>NORMAL</code>)</th><td>422 ms / 772 ms</td><td>~41.7 MB post-ingest RSS on Linux ARM64 (0 threads/sockets held per sleeping run)</td></tr>
+              <tr><th scope="row">Idle engine (Linux ARM64)</th><td>11.4 MB</td><td>Memory for the 7.7 MB binary at rest</td></tr>
             </tbody>
           </table>
         </div>
@@ -292,11 +292,11 @@ npx @vein-dev/cli mcp --url http://127.0.0.1:8288</pre>
       <table class="plans">
         <thead><tr><td></td><th scope="col">Self-hosted</th><th scope="col">Vein Cloud (planned)</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Price</th><td data-plan="Self-hosted">Free, plus a server from about €4 a month</td><td data-plan="Cloud, planned">Free, $12 or $49 a month</td></tr>
-          <tr><th scope="row">Steps</th><td data-plan="Self-hosted">Unlimited</td><td data-plan="Cloud, planned">1M a month on Free, unlimited on paid plans</td></tr>
-          <tr><th scope="row">Backups</th><td data-plan="Self-hosted">Built-in 1-env-var Litestream S3/R2 replication</td><td data-plan="Cloud, planned">Continuous, on paid plans</td></tr>
-          <tr><th scope="row">Deploy</th><td data-plan="Self-hosted">1-click Render, Fly.io, Coolify, Docker, K8s, or VPS</td><td data-plan="Cloud, planned">Managed multi-region</td></tr>
-          <tr><th scope="row">Failover</th><td data-plan="Self-hosted">You run it</td><td data-plan="Cloud, planned">Standby node on the $49 plan</td></tr>
+          <tr><th scope="row">Price</th><td data-plan="Self-hosted">Free, plus a server from about €4 a month</td><td data-plan="Cloud, planned">Free, $29 Pro, $149+ Dedicated, $299+ Enterprise HA</td></tr>
+          <tr><th scope="row">Steps</th><td data-plan="Self-hosted">Unlimited</td><td data-plan="Cloud, planned">Capped Free sandbox; metered storage/egress on paid tiers</td></tr>
+          <tr><th scope="row">Backups</th><td data-plan="Self-hosted">Built-in 1-env-var Litestream S3/R2 replication</td><td data-plan="Cloud, planned">5–10s R2 LTX + bundled 60s S3 Object Lock (WORM) + Event Journal</td></tr>
+          <tr><th scope="row">Deploy</th><td data-plan="Self-hosted">1-click Render, Fly.io, Coolify, Docker, K8s, or VPS</td><td data-plan="Cloud, planned">1 process + 1 SQLite DB + 1 signing key per tenant (Fly + AWS)</td></tr>
+          <tr><th scope="row">Failover</th><td data-plan="Self-hosted">You run it</td><td data-plan="Cloud, planned">Async DR on Pro/Dedicated; 3-domain consensus HA on $299+ Enterprise</td></tr>
           <tr><th scope="row">Read more</th><td data-plan="Self-hosted"><a href="https://github.com/TheLiberal/vein/blob/main/docs/HOSTING.md">Hosting guide</a></td><td data-plan="Cloud, planned"><a href="https://github.com/TheLiberal/vein/blob/main/docs/CLOUD_ARCHITECTURE.md">Cloud architecture</a></td></tr>
         </tbody>
       </table>

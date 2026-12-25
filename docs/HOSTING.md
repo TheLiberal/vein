@@ -46,12 +46,14 @@ Vein's architecture is deliberately designed around **local NVMe IOPS** and **ze
 ### Tier 3: Best Docker PaaS — **Railway / Coolify / Render**
 - **Spec:** 1 vCPU, 512 MB RAM + Persistent Volume
 - **Cost:** **~$5–$8/mo**
-- **Setup:** Point at `deploy/Dockerfile`, mount `/data`, set `VEIN_DB=/data/vein.db`.
+- **Setup:** Use the prebuilt multi-arch image (`ghcr.io/theliberal/vein:latest`), or build locally with `docker build -f deploy/Dockerfile --build-arg BIN_PATH=bin/vein .` after compiling `bin/vein`; mount `/data` and set `VEIN_DB=/data/vein.db` along with strong secrets for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` (production mode warns rather than failing closed if credentials are omitted).
 
-### Tier 4: Zero Ops — **Vein Cloud (Managed)**
-- **Free Tier:** 1M steps/mo, 100ms p99, built-in Inspector & MCP — **$0/mo**
-- **Starter:** Dedicated NVMe Blood node, unlimited steps, 30-day traces — **$12/mo**
-- **Scale:** Multi-region active-passive HA, R2 continuous PITR, SSO, SLA — **$49/mo**
+### Tier 4: Zero Ops — **Vein Cloud (Planned)**
+*(Not yet open; launches first as an isolated async-DR design-partner tier. See [CLOUD_ARCHITECTURE.md](CLOUD_ARCHITECTURE.md) for full architecture, launch prerequisites, and unit economics.)*
+- **Free / Sandbox:** Pooled NVMe host (1 process + 1 SQLite DB + 1 unique `signing_key`, capped quotas) — **$0/mo**
+- **Pro (Async-DR):** Pooled Fly `perf-2x/4x` + warm AWS `c8gd` standby pool, 5–10s R2 LTX + 60s S3 WORM vault — **$29/mo**
+- **Dedicated Cell (Async-DR):** Single-tenant dedicated NVMe VM + isolated async-DR failover — **$149+/mo**
+- **Enterprise HA (3-Domain Quorum):** 3-domain synchronous/consensus HA across independent providers — **$299+/mo**
 
 ---
 

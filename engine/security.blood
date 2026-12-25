@@ -257,6 +257,60 @@ priv fn is_non_canonical_numeric_host(host: str) -> bool {
     false
 }
 
+/// Validate outbound URL syntax, scheme (`https://` in `--prod`), and canonical host (no DNS).
+/// Returns `.None` if syntax is allowed or `.Some(reason)` if permanently policy-blocked.
+pub fn check_outbound_url_syntax(url: str, prod_mode: bool) -> Option<str> {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .Some("URL is empty")
+    }
+    let parsed = try { http.parse_url(trimmed.clone())? } catch {
+        _ => return .Some("Invalid URL syntax")
+    }
+    if !prod_mode {
+        return .None
+    }
+    if !(parsed.scheme is .Https) {
+        return .Some("Production mode requires https:// URLs")
+    }
+    let host = parsed.host.clone()
+    if host.is_empty() {
+        return .Some("URL host is empty")
+    }
+    if is_non_canonical_numeric_host(host) {
+        return .Some("Blocked non-canonical numeric host in --prod mode")
+    }
+    .None
+}
+
+/// Validate a list of resolved IP address strings against `--prod` SSRF policy.
+/// Returns `.None` if all addresses are allowed or `.Some(reason)` if any address is blocked.
+pub fn check_outbound_addrs(addrs: [str], prod_mode: bool) -> Option<str> {
+    if !prod_mode {
+        return .None
+    }
+    if addrs.len() == 0 {
+        return .Some("Target host resolved to no addresses")
+    }
+    for i in 0..addrs.len() {
+        let a = addrs[i].clone()
+        match http.parse_ip(a) {
+            .None => return .Some("Target host resolved to invalid IP address"),
+            Option.Some { value: http.Ip.V4 { addr } } => {
+                if is_private_ipv4(addr) {
+                    return .Some("Blocked private/non-global IPv4 address in --prod mode")
+                }
+            }
+            Option.Some { value: http.Ip.V6 { hi, lo } } => {
+                if is_private_ipv6(hi, lo) {
+                    return .Some("Blocked private/non-global IPv6 address in --prod mode")
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Validate an outbound target URL against `--prod` SSRF policy.
 /// Distinguishes permanent policy blocks (`.PolicyBlocked`) from transient DNS failures (`.ResolveFailed`).
 pub fn check_outbound_url(url: str, prod_mode: bool) -> UrlCheck needs { http.HostLookup } {

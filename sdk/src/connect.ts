@@ -88,6 +88,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
   }
 
   let closed = false;
+  let closeDeadline: number | null = null;
 
   const loop = (async () => {
     while (!closed) {
@@ -102,11 +103,25 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               "X-Inngest-Env": env,
               ...authHeaders,
             },
-            body: JSON.stringify({ appId: app.client.id, env, limit, protocolVersion: 2 }),
+            body: JSON.stringify({
+              appId: app.client.id,
+              env,
+              limit,
+              protocolVersion: 2,
+              supportsLeaseToken: true,
+              claimTokens: true,
+            }),
           });
           if (!pollRes.ok) continue;
           const { runs } = (await pollRes.json()) as {
-            runs: Array<{ runId: string; fnId: string; claimGen?: number; payload: any }>;
+            runs: Array<{
+              runId: string;
+              fnId: string;
+              leaseToken?: number;
+              claimToken?: string;
+              claimGen?: number;
+              payload: any;
+            }>;
           };
           if (!runs || runs.length === 0) continue;
           ranAny = true;
@@ -128,25 +143,88 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               );
               const resp = await handler.POST(req);
               const respBody = await resp.text();
-              await globalThis.fetch(`${baseUrl}/v1/connect/ack`, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  "X-Inngest-Env": env,
-                  ...authHeaders,
-                },
-                body: JSON.stringify({
-                  runId: item.runId,
-                  fnId: item.fnId,
-                  env,
-                  claimGen: item.claimGen ?? 0,
-                  status: resp.status,
-                  body: respBody,
-                  noRetry: resp.headers.get("x-inngest-no-retry") === "true",
-                  attempt: item.payload?.ctx?.attempt ?? 0,
-                  maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
-                }),
+              const noRetryHdr = resp.headers.get("x-inngest-no-retry");
+              const noRetry =
+                noRetryHdr === "true"
+                  ? true
+                  : noRetryHdr === "false"
+                    ? false
+                    : undefined;
+              const retryAfter = resp.headers.get("retry-after") ?? undefined;
+              const ackBody = JSON.stringify({
+                runId: item.runId,
+                fnId: item.fnId,
+                env,
+                leaseToken: item.leaseToken ?? item.claimGen,
+                claimGen: item.claimGen ?? item.leaseToken ?? 0,
+                claimToken: item.claimToken ?? "",
+                status: resp.status,
+                body: respBody,
+                noRetry,
+                retryAfter,
+                attempt: item.payload?.ctx?.attempt ?? 0,
+                maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
               });
+              const canRetryAck =
+                item.leaseToken !== undefined ||
+                item.claimGen !== undefined ||
+                (typeof item.claimToken === "string" && item.claimToken.length > 0);
+              let ackDeadline = Date.now() + 60_000;
+              let ackBackoffMs = 50;
+              while (true) {
+                if (closeDeadline !== null) {
+                  ackDeadline = Math.min(ackDeadline, closeDeadline);
+                }
+                const remainingMs = ackDeadline - Date.now();
+                if (remainingMs <= 0) {
+                  app.client.logger.error(
+                    `Vein connect() ack failed after retries for run ${item.runId}`
+                  );
+                  break;
+                }
+                try {
+                  const ackRes = await globalThis.fetch(`${baseUrl}/v1/connect/ack`, {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      "X-Inngest-Env": env,
+                      ...authHeaders,
+                    },
+                    body: ackBody,
+                    signal:
+                      closeDeadline !== null
+                        ? AbortSignal.timeout(Math.max(1, remainingMs))
+                        : undefined,
+                  });
+                  if (ackRes.ok || ackRes.status === 409) break;
+                  if (!canRetryAck || (ackRes.status < 500 && ackRes.status !== 429)) {
+                    app.client.logger.error(
+                      `Vein connect() ack rejected (${ackRes.status}) for run ${item.runId}`
+                    );
+                    break;
+                  }
+                } catch {
+                  if (!canRetryAck) {
+                    app.client.logger.error(
+                      `Vein connect() ack failed (no lease/claim token for safe retry) for run ${item.runId}`
+                    );
+                    break;
+                  }
+                  // Transient network/storage failure; retry below
+                }
+                if (closeDeadline !== null) {
+                  ackDeadline = Math.min(ackDeadline, closeDeadline);
+                }
+                const waitMs = Math.min(ackBackoffMs, Math.max(0, ackDeadline - Date.now()));
+                if (waitMs <= 0) {
+                  app.client.logger.error(
+                    `Vein connect() ack failed after retries for run ${item.runId}`
+                  );
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, waitMs));
+                ackBackoffMs = Math.min(ackBackoffMs * 2, 1000);
+              }
             })
           );
         } catch {
@@ -165,6 +243,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
     },
     async close() {
       closed = true;
+      closeDeadline = Date.now() + 10_000;
       await loop;
     },
   };

@@ -53,12 +53,20 @@ priv struct Cli {
     retention_days: u64,
     @cli.Command(last_wins: true, default: "900000", value_name: "MS", help: "Reclaim stale RUNNING leases older than MS (default 900000 = 15m)")
     stale_lease_ms: i64,
+    @cli.Command(last_wins: true, default: "2000", value_name: "MS", help: "Base retry backoff in milliseconds (env: VEIN_RETRY_BASE_MS, default 2000)")
+    retry_base_ms: i64,
+    @cli.Command(last_wins: true, default: "3600000", value_name: "MS", help: "Maximum retry backoff cap in milliseconds (env: VEIN_RETRY_MAX_MS, default 3600000 = 1h)")
+    retry_max_ms: i64,
+    @cli.Command(last_wins: true, default: "15000", value_name: "MS", help: "Graceful SIGTERM/SIGINT drain budget in milliseconds (env: VEIN_SHUTDOWN_DRAIN_MS, default 15000)")
+    shutdown_drain_ms: i64,
     @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Monotonic split-brain fencing epoch; 0 disables fencing (env: VEIN_CELL_EPOCH)")
     cell_epoch: u64,
     @cli.Command(help: "Production mode: enforce SSRF protection (block RFC1918 private IPs), strict auth, and full fsync")
     prod: bool,
     @cli.Command(last_wins: true, default: "", value_name: "URL", help: "Outbound HTTP egress proxy URL for webhook/sync calls (env: VEIN_OUTBOUND_PROXY)")
     outbound_proxy: str,
+    @cli.Command(help: "Litestream replication mode: disable SQLite WAL autocheckpoint so Litestream manages checkpoints exclusively (env: VEIN_LITESTREAM / VEIN_BACKUP_S3_URL)")
+    litestream: bool,
     @cli.Command(last_wins: true, value_name: "URL", help: "Optional app URL to sync on boot (e.g. http://localhost:3000/api/inngest)")
     app_url: Option<str>,
 }
@@ -96,6 +104,26 @@ priv fn request_cell_epoch(req: view http.Request) -> Option<str> {
     .None
 }
 
+priv fn storage_unavailable_response(err: bsqlite.Error) -> http.Response {
+    let reason = bsqlite.error_text(err)
+    json_response(503u16, "{\"error\":\"Storage unavailable: $reason\",\"status\":503}")
+}
+
+priv fn validate_event_object(ev: view std.json.Value) -> bool {
+    match ev {
+        .Object { .. } => {
+            match ev.get_view("name") {
+                .Some(v) => match v.as_str() {
+                    .Some(s) => !is_blank_unicode(s)
+                    .None => false
+                }
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
 priv fn with_epoch_header(move resp: http.Response, cell_epoch: u64) -> http.Response {
     if cell_epoch > 0u64 {
         resp.with_header("X-Vein-Cell-Epoch", "$cell_epoch")
@@ -106,7 +134,9 @@ priv fn with_epoch_header(move resp: http.Response, cell_epoch: u64) -> http.Res
 
 priv layer VeinApp(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
-    work_gen: view std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    waker: std.sys.Waker,
+    last_busy_ms: view std.sync.Shared<std.sync.Atomic<i64>>,
     signing_key: str,
     event_key: str,
     admin_token: str,
@@ -202,18 +232,67 @@ priv layer VeinApp(
                     html_response(200u16, inspector_html())
                 }
             }
-            R_HEALTH | R_HEALTHZ | R_READYZ => {
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.stats_json()? } catch { _ => "{\"status\":\"error\"}" }
+            R_HEALTH | R_HEALTHZ => {
+                let recently_busy = (now_ms() - std.sync.Shared.with(last_busy_ms, { a => a.load(std.sync.Ordering.Relaxed) })) < 250
+                let probe_ms: i64 = if recently_busy { 0 } else { 25 }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try {
+                        st.check_writable(probe_ms)?
+                        st.stats_json()?
+                    }
                 })
-                json_response(200u16, body)
+                match res {
+                    .Ok(body) => {
+                        std.sync.Shared.with(last_busy_ms, { a => a.store(0, std.sync.Ordering.Relaxed) })
+                        json_response(200u16, body)
+                    }
+                    .Err(e) => {
+                        if e is .Busy {
+                            std.sync.Shared.with(last_busy_ms, { a => a.store(now_ms(), std.sync.Ordering.Relaxed) })
+                        }
+                        let reason = bsqlite.error_text(e)
+                        json_response(503u16, "{\"status\":\"error\",\"error\":\"Storage unavailable: $reason\"}")
+                    }
+                }
+            }
+            R_READYZ => {
+                let is_stopping = std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) })
+                if is_stopping {
+                    json_response(503u16, "{\"status\":\"draining\"}")
+                } else {
+                    let recently_busy = (now_ms() - std.sync.Shared.with(last_busy_ms, { a => a.load(std.sync.Ordering.Relaxed) })) < 250
+                    let probe_ms: i64 = if recently_busy { 0 } else { 25 }
+                    let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                        try {
+                            st.check_writable(probe_ms)?
+                            st.stats_json()?
+                        }
+                    })
+                    match res {
+                        .Ok(body) => {
+                            std.sync.Shared.with(last_busy_ms, { a => a.store(0, std.sync.Ordering.Relaxed) })
+                            json_response(200u16, body)
+                        }
+                        .Err(e) => {
+                            if e is .Busy {
+                                std.sync.Shared.with(last_busy_ms, { a => a.store(now_ms(), std.sync.Ordering.Relaxed) })
+                            }
+                            let reason = bsqlite.error_text(e)
+                            json_response(503u16, "{\"status\":\"error\",\"error\":\"Storage unavailable: $reason\"}")
+                        }
+                    }
+                }
             }
             R_METRICS => {
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.metrics_text()? } catch { _ => "vein_up 0\n" }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.metrics_text()? }
                 })
-                http.Response.bytes(200u16, std.bytes.of_str(body))
-                    .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                match res {
+                    .Ok(body) => http.Response.bytes(200u16, std.bytes.of_str(body))
+                        .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                    .Err(_) => http.Response.bytes(503u16, std.bytes.of_str("vein_up 0\n"))
+                        .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                }
             }
             R_EVENT_INGEST => {
                 if event_key.is_empty() {
@@ -231,29 +310,75 @@ priv layer VeinApp(
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
                     _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON event payload\",\"status\":400}"), cell_epoch)
                 }
-                let ids: Vec<str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let out: Vec<str> = []
-                    match parsed {
-                        .List { items } => {
-                            // Group-commit batch event ingestion in a single WAL transaction!
-                            let _ = try st.begin_tx()
-                            for i in 0..items.len() {
-                                let id = try { st.ingest_single_event_in_env(items[i].clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
-                                if !id.is_empty() { out.push(id) }
+                let batch_items: Vec<std.json.Value> = []
+                match parsed {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            if !validate_event_object(items[i]) {
+                                return with_epoch_header(
+                                    move json_response(400u16, "{\"error\":\"Invalid event in batch: each event must be an object with a non-empty 'name'\",\"status\":400}"),
+                                    cell_epoch,
+                                )
                             }
-                            let _ = try st.commit_tx()
+                            batch_items.push(items[i].clone())
                         }
-                        .Object { .. } => {
-                            let id = try { st.ingest_single_event_in_env(parsed.clone(), env_hdr.clone(), ts_now)? } catch { _ => "" }
-                            if !id.is_empty() { out.push(id) }
-                        }
-                        _ => {}
                     }
-                    out
-                })
-                if ids.len() > 0 {
-                    std.sync.Shared.with(work_gen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+                    .Object { .. } => {
+                        if !validate_event_object(parsed) {
+                            return with_epoch_header(
+                                move json_response(400u16, "{\"error\":\"Invalid event: must have a non-empty 'name'\",\"status\":400}"),
+                                cell_epoch,
+                            )
+                        }
+                        batch_items.push(parsed.clone())
+                    }
+                    _ => {
+                        return with_epoch_header(
+                            move json_response(400u16, "{\"error\":\"Event payload must be a JSON object or array of event objects\",\"status\":400}"),
+                            cell_epoch,
+                        )
+                    }
                 }
+                if batch_items.len() == 0 {
+                    return with_epoch_header(move json_response(200u16, "{\"ids\":[],\"status\":200}"), cell_epoch)
+                }
+                // Retry transient Busy lock contention OUTSIDE store_lock with a tight per-request
+                // budget on the HTTP reactor thread so brief Litestream checkpoints succeed while
+                // sustained external locks never starve concurrent requests or /healthz probes.
+                let recently_busy = (now_ms() - std.sync.Shared.with(last_busy_ms, { a => a.load(std.sync.Ordering.Relaxed) })) < 250
+                let ingest_deadline = if recently_busy { now_ms() } else { now_ms() + 250 }
+                let attempt_busy_ms: i64 = if recently_busy { 0 } else { 10 }
+                let backoff_ms: i64 = 15
+                let ids: Vec<str> = loop {
+                    let ingest_res: Result<Vec<str>, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                        let saved_ms = st.busy_timeout_ms
+                        st.set_busy_timeout_ms(attempt_busy_ms)
+                        defer st.set_busy_timeout_ms(saved_ms)
+                        try { st.ingest_events_batch(batch_items.view_of(), env_hdr.clone(), ts_now)? }
+                    })
+                    match ingest_res {
+                        .Ok(v) => {
+                            std.sync.Shared.with(last_busy_ms, { a => a.store(0, std.sync.Ordering.Relaxed) })
+                            break v.clone()
+                        }
+                        .Err(bsqlite.Error.Busy) => {
+                            if now_ms() >= ingest_deadline {
+                                std.sync.Shared.with(last_busy_ms, { a => a.store(now_ms(), std.sync.Ordering.Relaxed) })
+                                return with_epoch_header(move storage_unavailable_response(bsqlite.Error.Busy), cell_epoch)
+                            }
+                            std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
+                            backoff_ms = std.num.min(backoff_ms * 2, 50)
+                        }
+                        .Err(e) => return with_epoch_header(move storage_unavailable_response(e), cell_epoch)
+                    }
+                }
+                if ids.len() != batch_items.len() {
+                    return with_epoch_header(
+                        move json_response(500u16, "{\"error\":\"Event persistence count mismatch\",\"status\":500}"),
+                        cell_epoch,
+                    )
+                }
+                waker.wake()
                 let buf = std.bytes.Bytes.new()
                 buf.push_str("{\"ids\":[")
                 for i in 0..ids.len() {
@@ -261,7 +386,12 @@ priv layer VeinApp(
                     buf.push_str(json_quote(ids[i].clone()))
                 }
                 buf.push_str("],\"status\":200}")
-                let resp_str = try { buf.to_str()? } catch { _ => "{\"ids\":[],\"status\":200}" }
+                let resp_str = try { buf.to_str()? } catch {
+                    _ => return with_epoch_header(
+                        move json_response(500u16, "{\"error\":\"Failed to serialize event acknowledgement\",\"status\":500}"),
+                        cell_epoch,
+                    )
+                }
                 json_response(200u16, resp_str)
             }
             R_FN_REGISTER | R_FN_REGISTER_POST => {
@@ -300,12 +430,40 @@ priv layer VeinApp(
                     }
                 }
                 let env_hdr = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
-                let reg_res: Option<u64> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { .Some(st.register_app_in_env(raw.clone(), env_hdr.clone(), ts_now)?) } catch { _ => .None }
-                })
-                match reg_res {
-                    .Some(count) => json_response(200u16, "{\"status\":200,\"registered\":$count}")
-                    .None => json_response(500u16, "{\"error\":\"Failed to persist app registration\",\"status\":500}")
+                let recently_busy = (now_ms() - std.sync.Shared.with(last_busy_ms, { a => a.load(std.sync.Ordering.Relaxed) })) < 250
+                let reg_deadline = if recently_busy { now_ms() } else { now_ms() + 250 }
+                let backoff_ms: i64 = 15
+                loop {
+                    let reg_res: Result<u64, str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                        try {
+                            .Ok(st.register_app_in_env(raw.clone(), env_hdr.clone(), ts_now)?)
+                        } catch {
+                            std.json.Bad { .. } => .Err("bad_json")
+                            bsqlite.Error.Busy => .Err("busy")
+                            e => .Err("db:${bsqlite.error_text(e)}")
+                        }
+                    })
+                    match reg_res {
+                        .Ok(count) => {
+                            std.sync.Shared.with(last_busy_ms, { a => a.store(0, std.sync.Ordering.Relaxed) })
+                            if count > 0u64 { waker.wake() }
+                            break json_response(200u16, "{\"status\":200,\"registered\":$count}")
+                        }
+                        .Err(msg) => {
+                            if msg == "busy" {
+                                if now_ms() >= reg_deadline {
+                                    std.sync.Shared.with(last_busy_ms, { a => a.store(now_ms(), std.sync.Ordering.Relaxed) })
+                                    break storage_unavailable_response(bsqlite.Error.Busy)
+                                }
+                                std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
+                                backoff_ms = std.num.min(backoff_ms * 2, 50)
+                            } else if msg == "bad_json" {
+                                break json_response(400u16, "{\"error\":\"Invalid JSON registration payload\",\"status\":400}")
+                            } else {
+                                break json_response(503u16, "{\"error\":\"Storage unavailable: $msg\",\"status\":503}")
+                            }
+                        }
+                    }
                 }
             }
             R_APP_SYNC => {
@@ -326,81 +484,150 @@ priv layer VeinApp(
                         cell_epoch,
                     )
                 }
-                let count = sync_app_url(store_lock, url, signing_key.clone(), prod_mode, outbound_proxy.clone())
-                json_response(200u16, "{\"status\":200,\"synced\":$count}")
+                match sync_app_url(store_lock, url, signing_key.clone(), prod_mode, outbound_proxy.clone()) {
+                    .Ok(count) => {
+                        if count > 0u64 { waker.wake() }
+                        json_response(200u16, "{\"status\":200,\"synced\":$count}")
+                    }
+                    .Err(msg) => {
+                        if msg.starts_with("policy:") {
+                            let reason = msg[7..msg.len()].clone()
+                            json_response(403u16, "{\"error\":${json_quote(reason)},\"status\":403,\"synced\":0}")
+                        } else if msg.starts_with("storage:") {
+                            json_response(503u16, "{\"error\":\"Storage unavailable: $msg\",\"status\":503}")
+                        } else if msg == "bad_json" {
+                            json_response(502u16, "{\"error\":\"Invalid registration JSON from app\",\"status\":502}")
+                        } else {
+                            json_response(502u16, "{\"error\":\"App sync failed: $msg\",\"status\":502}")
+                        }
+                    }
+                }
             }
             R_LIST_APPS => {
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_apps_json()? } catch { _ => "{\"data\":[]}" }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.list_apps_json()? }
                 })
-                json_response(200u16, body)
+                match res {
+                    .Ok(body) => json_response(200u16, body)
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_LIST_FNS => {
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_functions_json()? } catch { _ => "{\"data\":[]}" }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.list_functions_json()? }
                 })
-                json_response(200u16, body)
+                match res {
+                    .Ok(body) => json_response(200u16, body)
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_LIST_EVENTS => {
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_events_json(100)? } catch { _ => "{\"data\":[]}" }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.list_events_json(100)? }
                 })
-                json_response(200u16, body)
+                match res {
+                    .Ok(body) => json_response(200u16, body)
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_LIST_RUNS => {
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_runs_json(100)? } catch { _ => "{\"data\":[]}" }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.list_runs_json(100)? }
                 })
-                json_response(200u16, body)
+                match res {
+                    .Ok(body) => json_response(200u16, body)
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_GET_RUN => {
                 let id = req.param(0) ?? ""
-                let found = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.get_run_json(id.clone())? } catch { _ => .None }
+                let res: Result<Option<str>, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.get_run_json(id.clone())? }
                 })
-                match found {
-                    .Some(body) => json_response(200u16, body)
-                    .None => json_response(404u16, "{\"error\":\"Run not found\"}")
+                match res {
+                    .Ok(.Some(body)) => json_response(200u16, body)
+                    .Ok(.None) => json_response(404u16, "{\"error\":\"Run not found\"}")
+                    .Err(e) => storage_unavailable_response(e)
                 }
             }
             R_CANCEL_RUN => {
                 let id = req.param(0) ?? ""
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.cancel_run(id.clone(), ts_now)
+                let res: Result<i64, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.cancel_run(id.clone(), ts_now)? }
                 })
-                json_response(200u16, "{\"status\":\"cancelled\"}")
+                match res {
+                    .Ok(1) => {
+                        waker.wake()
+                        json_response(200u16, "{\"status\":\"cancelled\"}")
+                    }
+                    .Ok(0) => json_response(404u16, "{\"error\":\"Run not found\",\"status\":404}")
+                    .Ok(_) => json_response(409u16, "{\"error\":\"Run is already in a terminal state\",\"status\":409}")
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_REPLAY_RUN => {
                 let id = req.param(0) ?? ""
-                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
+                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch {
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid UTF-8 replay body\",\"status\":400}"), cell_epoch)
+                }
                 let ev_override = if raw.trim().is_empty() {
                     ""
                 } else {
-                    match (try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }).get_view("event") {
-                        .Some(ev) => { let own = ev.to_owned(); "$own" }
-                        .None => ""
+                    let parsed_body = try { std.json.decode<std.json.Value>(raw)? } catch {
+                        _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON replay payload\",\"status\":400}"), cell_epoch)
+                    }
+                    match parsed_body {
+                        .Object { .. } => {
+                            match parsed_body.get_view("event") {
+                                .Some(ev) => match ev {
+                                    .Object { .. } => { let own = ev.to_owned(); "$own" }
+                                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Replay 'event' override must be a JSON object\",\"status\":400}"), cell_epoch)
+                                }
+                                .None => ""
+                            }
+                        }
+                        _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Replay payload must be a JSON object\",\"status\":400}"), cell_epoch)
                     }
                 }
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.replay_run_with_event(id.clone(), ev_override.clone(), ts_now)
+                let res: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.replay_run_with_event(id.clone(), ev_override.clone(), ts_now)? }
                 })
-                json_response(200u16, "{\"status\":\"replayed\"}")
+                match res {
+                    .Ok(true) => {
+                        waker.wake()
+                        json_response(200u16, "{\"status\":\"replayed\"}")
+                    }
+                    .Ok(false) => json_response(404u16, "{\"error\":\"Run not found\",\"status\":404}")
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_DELETE_ENV => {
                 let env_name = req.param(0) ?? ""
-                let removed = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.delete_env(env_name.clone())? } catch { _ => 0 }
+                let res: Result<i64, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.delete_env(env_name.clone(), ts_now)? }
                 })
-                json_response(200u16, "{\"status\":\"deleted\",\"env\":${json_quote(env_name)},\"functionsRemoved\":$removed}")
+                match res {
+                    .Ok(removed) => {
+                        waker.wake()
+                        json_response(200u16, "{\"status\":\"deleted\",\"env\":${json_quote(env_name)},\"functionsRemoved\":$removed}")
+                    }
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_SEARCH_RUNS => {
                 let q = req.param(0) ?? ""
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.search_runs_json(q.clone(), 50)? } catch { _ => "{\"data\":[]}" }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.search_runs_json(q.clone(), 50)? }
                 })
-                json_response(200u16, body)
+                match res {
+                    .Ok(body) => json_response(200u16, body)
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_CONNECT_POLL => {
+                if std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) {
+                    return with_epoch_header(move json_response(200u16, "{\"runs\":[]}"), cell_epoch)
+                }
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
                 if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
@@ -410,12 +637,9 @@ priv layer VeinApp(
                 }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
                 let proto_ver = match parsed.get_view("protocolVersion") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                if proto_ver < 2 {
-                    return with_epoch_header(
-                        move json_response(426u16, "{\"error\":\"Connect worker must send protocolVersion >= 2 (claimGen support required)\",\"status\":426}"),
-                        cell_epoch,
-                    )
-                }
+                let supports_claim_tokens = match parsed.get_view("claimTokens") { .Some(v) => v.as_bool() ?? false, .None => false }
+                let supports_lease_token = match parsed.get_view("supportsLeaseToken") { .Some(v) => v.as_bool() ?? false, .None => false }
+                let supports_token = supports_lease_token || supports_claim_tokens || proto_ver >= 2
                 let app_id = match parsed.get_view("appId") { .Some(v) => v.as_str() ?? "", .None => "" }
                 let env_raw = match parsed.get_view("env") {
                     .Some(v) => v.as_str() ?? ""
@@ -423,66 +647,188 @@ priv layer VeinApp(
                 }
                 let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
                 let limit = match parsed.get_view("limit") { .Some(v) => v.as_i64() ?? 16, .None => 16 }
-                let runs = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.claim_connect_runs(app_id.clone(), env_filter.clone(), ts_now, limit)? } catch { _ => [] }
+                let runs_res: Result<Vec<RunRecord>, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.claim_connect_runs(app_id.clone(), env_filter.clone(), 0, limit, supports_token)? }
                 })
+                let runs: Vec<RunRecord> = match runs_res {
+                    .Ok(v) => v
+                    .Err(e) => return with_epoch_header(move storage_unavailable_response(e), cell_epoch)
+                }
+                if runs.len() > 0u64 { waker.wake() }
                 let out = std.bytes.Bytes.new()
                 out.push_str("{\"runs\":[")
                 for i in 0..runs.len() {
                     if i > 0 { out.push_str(",") }
                     let r = runs[i].clone()
-                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"claimGen\":${r.claim_gen},\"payload\":${build_execution_payload(r, prod_mode)}}")
+                    let ct = "${r.lease_token}"
+                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"leaseToken\":${r.lease_token},\"claimGen\":${r.lease_token},\"claimToken\":${json_quote(ct)},\"payload\":${build_execution_payload(r, prod_mode)}}")
                 }
                 out.push_str("]}")
                 let body = try { out.to_str()? } catch { _ => "{\"runs\":[]}" }
                 json_response(200u16, body)
             }
             R_CONNECT_ACK => {
-                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
+                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch {
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid UTF-8 ack body\",\"status\":400}"), cell_epoch)
+                }
                 if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: connect ack requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
                     )
                 }
-                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON ack payload\",\"status\":400}"), cell_epoch)
+                }
                 let run_id = match parsed.get_view("runId") { .Some(v) => v.as_str() ?? "", .None => "" }
-                let fn_id = match parsed.get_view("fnId") { .Some(v) => v.as_str() ?? "", .None => "" }
+                if run_id.is_empty() {
+                    return with_epoch_header(
+                        move json_response(400u16, "{\"error\":\"Missing required 'runId' in connect ack\",\"status\":400}"),
+                        cell_epoch,
+                    )
+                }
+                let fn_id_filter = match parsed.get_view("fnId") { .Some(v) => v.as_str() ?? "", .None => "" }
                 let env_raw = match parsed.get_view("env") {
                     .Some(v) => v.as_str() ?? ""
                     .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
                 }
-                let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
-                let claim_gen = match parsed.get_view("claimGen") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
-                let status = (match parsed.get_view("status") { .Some(v) => v.as_i64() ?? 200, .None => 200 }).to_u16()
-                let resp_body = match parsed.get_view("body") { .Some(v) => v.as_str() ?? "null", .None => "null" }
-                let no_retry = match parsed.get_view("noRetry") { .Some(v) => v.as_bool() ?? false, .None => false }
-                let headers = http.ClientHeaders.new()
-                if no_retry {
-                    let _ = try headers.append("x-inngest-no-retry", "true")
-                }
-                let synthetic_resp = http.ClientResponse {
-                    status,
-                    headers,
-                    body: std.bytes.of_str(resp_body),
-                }
-                let acked = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let stored_opt = try { st.get_connect_running_run(run_id.clone(), env_filter.clone(), fn_id.clone(), claim_gen)? } catch { _ => .None }
-                    match stored_opt {
-                        .Some(run_rec) => {
-                            apply_run_response(mut st, run_rec, synthetic_resp, ts_now)
-                            true
-                        }
-                        .None => false
+                let status_i64 = match parsed.get_view("status") {
+                    .Some(v) => match v.as_i64() {
+                        .Some(s) => s
+                        .None => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid 'status' in connect ack\",\"status\":400}"), cell_epoch)
                     }
-                })
-                if !acked {
+                    .None => return with_epoch_header(move json_response(400u16, "{\"error\":\"Missing required 'status' in connect ack\",\"status\":400}"), cell_epoch)
+                }
+                if status_i64 < 100 || status_i64 > 599 {
                     return with_epoch_header(
-                        move json_response(404u16, "{\"error\":\"No matching RUNNING connect run found\",\"status\":404}"),
+                        move json_response(400u16, "{\"error\":\"Out-of-range HTTP 'status' in connect ack\",\"status\":400}"),
                         cell_epoch,
                     )
                 }
-                json_response(200u16, "{\"ok\":true}")
+                let status = status_i64.to_u16()
+                let resp_body = match parsed.get_view("body") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => s
+                        .None => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid 'body' in connect ack\",\"status\":400}"), cell_epoch)
+                    }
+                    .None => "null"
+                }
+                let req_lease_token = match parsed.get_view("leaseToken") {
+                    .Some(v) => v.as_i64() ?? 0
+                    .None => match parsed.get_view("claimGen") {
+                        .Some(gv) => gv.as_i64() ?? 0
+                        .None => match parsed.get_view("claimToken") {
+                            .Some(cv) => match cv.as_str() {
+                                .Some(cs) => std.num.parse_i64(cs) ?? 0
+                                .None => 0
+                            }
+                            .None => 0
+                        }
+                    }
+                }
+                let headers = http.ClientHeaders.new()
+                if parsed.get_view("noRetry") is .Some(nrv) {
+                    if nrv.as_bool() is .Some(b) {
+                        let _ = try headers.append("x-inngest-no-retry", if b { "true" } else { "false" })
+                    }
+                }
+                if parsed.get_view("retryAfter") is .Some(rav) {
+                    if rav.as_str() is .Some(ra_str) {
+                        if !ra_str.is_empty() {
+                            let _ = try headers.append("retry-after", ra_str)
+                        }
+                    }
+                }
+                // Return codes: 0 = accepted, 1 = stale/invalid lease (409), 2 = storage failure (503), 3 = not found (404)
+                let outcome: i64 = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    let ack_ts = now_ms()
+                    match (try st.get_running_run_record(run_id.clone())) {
+                        .Err(_) => 2
+                        .Ok(.None) => 3
+                        .Ok(.Some(rec)) => {
+                            let env_mismatch = !env_raw.is_empty() && rec.env != env_raw
+                            let fn_mismatch = !fn_id_filter.is_empty() && rec.fn_id != fn_id_filter
+                            if env_mismatch || fn_mismatch {
+                                3
+                            } else if rec.finish_deadline_ms > 0 && ack_ts >= rec.finish_deadline_ms {
+                                match (try st.tick_timers(ack_ts)) {
+                                    .Ok(()) => 1
+                                    .Err(_) => 2
+                                }
+                            } else {
+                                let valid = if req_lease_token > 0 {
+                                    req_lease_token == rec.lease_token
+                                } else if !rec.token_required && !rec.reclaimed {
+                                    if status == 206u16 && rec.steps_json != "{}" {
+                                        let dup_206 = match (try { std.json.decode<std.json.Value>(resp_body.clone())? } catch { _ => std.json.Value.Null }) {
+                                            .List { items: ops } => {
+                                                if ops.len() > 0u64 {
+                                                    let cur_steps = try { std.json.decode<std.json.Value>(rec.steps_json.clone())? } catch { _ => std.json.Value.Null }
+                                                    let all_seen = true
+                                                    for oi in 0..ops.len() {
+                                                        let sid = match ops[oi].get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                                        if sid.is_empty() || cur_steps.get_view(sid).is_none() {
+                                                            all_seen = false
+                                                            break
+                                                        }
+                                                    }
+                                                    all_seen
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                            _ => false
+                                        }
+                                        !dup_206
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if valid {
+                                    let synthetic_resp = http.ClientResponse {
+                                        status,
+                                        headers: headers.clone(),
+                                        body: std.bytes.of_str(resp_body.clone()),
+                                    }
+                                    let saved_waiters = st.active_waiters
+                                    if (try st.begin_tx()) is .Err(_) {
+                                        2
+                                    } else {
+                                        let applied = apply_run_response(mut st, rec, synthetic_resp, ack_ts)
+                                        if applied {
+                                            match (try st.commit_tx()) {
+                                                .Ok(()) => 0
+                                                .Err(_) => {
+                                                    st.rollback_if_in_tx()
+                                                    st.active_waiters = saved_waiters
+                                                    2
+                                                }
+                                            }
+                                        } else {
+                                            st.rollback_if_in_tx()
+                                            st.active_waiters = saved_waiters
+                                            2
+                                        }
+                                    }
+                                } else {
+                                    1
+                                }
+                            }
+                        }
+                    }
+                })
+                if outcome == 0 {
+                    waker.wake()
+                    json_response(200u16, "{\"ok\":true}")
+                } else if outcome == 2 {
+                    json_response(503u16, "{\"ok\":false,\"error\":\"Storage unavailable\",\"status\":503}")
+                } else if outcome == 3 {
+                    json_response(404u16, "{\"ok\":false,\"error\":\"No matching RUNNING connect run found\",\"status\":404}")
+                } else {
+                    json_response(409u16, "{\"ok\":false,\"error\":\"Stale or invalid lease token\",\"status\":409}")
+                }
             }
             R_REPLAY_FAILED => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
@@ -496,10 +842,16 @@ priv layer VeinApp(
                     .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
                 }
                 let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
-                let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.replay_failed_runs(env_filter.clone(), fn_filter.clone(), ts_now)? } catch { _ => 0 }
+                let res: Result<i64, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.replay_failed_runs(env_filter.clone(), fn_filter.clone(), ts_now)? }
                 })
-                json_response(200u16, "{\"status\":\"replayed\",\"count\":$count}")
+                match res {
+                    .Ok(count) => {
+                        if count > 0 { waker.wake() }
+                        json_response(200u16, "{\"status\":\"replayed\",\"count\":$count}")
+                    }
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_BULK_CANCEL => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
@@ -513,10 +865,16 @@ priv layer VeinApp(
                     .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
                 }
                 let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
-                let count = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.cancel_fn_runs(env_filter.clone(), fn_id.clone(), ts_now)? } catch { _ => 0 }
+                let res: Result<i64, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.cancel_fn_runs(env_filter.clone(), fn_id.clone(), ts_now)? }
                 })
-                json_response(200u16, "{\"status\":\"cancelled\",\"count\":$count}")
+                match res {
+                    .Ok(count) => {
+                        if count > 0 { waker.wake() }
+                        json_response(200u16, "{\"status\":\"cancelled\",\"count\":$count}")
+                    }
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_RT_PUBLISH => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
@@ -545,10 +903,16 @@ priv layer VeinApp(
                     .Some(v) => { let own = v.to_owned(); "$own" }
                     .None => "null"
                 }
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.publish_realtime(rt_env.clone(), channel.clone(), topic.clone(), data_json.clone(), ts_now)
+                let res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try {
+                        st.publish_realtime(rt_env.clone(), channel.clone(), topic.clone(), data_json.clone(), ts_now)?
+                        ()
+                    }
                 })
-                json_response(200u16, "{\"ok\":true}")
+                match res {
+                    .Ok(_) => json_response(200u16, "{\"ok\":true}")
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             R_RT_LIST => {
                 if !check_worker_auth(req, "", admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
@@ -559,10 +923,13 @@ priv layer VeinApp(
                 }
                 let rt_env = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 let channel = req.param(0) ?? "default"
-                let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_realtime_json(rt_env.clone(), channel.clone(), 0)? } catch { _ => "{\"messages\":[]}" }
+                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.list_realtime_json(rt_env.clone(), channel.clone(), 0)? }
                 })
-                json_response(200u16, body)
+                match res {
+                    .Ok(body) => json_response(200u16, body)
+                    .Err(e) => storage_unavailable_response(e)
+                }
             }
             _ => json_response(404u16, "{\"error\":\"Not found\"}")
         }
@@ -570,67 +937,22 @@ priv layer VeinApp(
     }
 }
 
-priv fn worker_loop(
-    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
-    signing_key: str,
-    poll_ms: u64,
-    batch_limit: u64,
-    stale_lease_ms: i64,
-    retention_ms: i64,
-    do_maintenance: bool,
-    prod_mode: bool,
-    outbound_proxy: str,
-    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    work_gen: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let idle_dur = std.time.Duration { ns: (poll_ms * 1_000_000).to_i64() }
-    let hot_dur = std.time.Duration { ns: 1_000_000 }
-    let claim_cap = std.num.max(batch_limit, 1u64).to_i64()
-    let last_timer_ms: i64 = 0
-    let last_reclaim_ms: i64 = 0
-    let last_maint_ms: i64 = 0
-    let idle_streak: u64 = 0u64
-    let seen_gen: u64 = 0u64
-    while !std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
-        let ts = now_ms()
-        let due: Vec<RunRecord> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-            if do_maintenance {
-                if ts - last_timer_ms >= 50 {
-                    let _ = try st.tick_timers(ts)
-                    last_timer_ms = ts
-                }
-                if ts - last_reclaim_ms >= 200 {
-                    let _ = try st.reclaim_stale_runs(ts, stale_lease_ms)
-                    last_reclaim_ms = ts
-                }
-                if ts - last_maint_ms > 60_000 {
-                    let _ = try st.maintain_wal_and_prune(ts, retention_ms)
-                    last_maint_ms = ts
+priv fn bind_listener_retry(port: u16) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let bind_attempts: u64 = 0u64
+    while bind_attempts < 20u64 {
+        match (try http.listen_on(http.ANY_ADDR, port)) {
+            .Ok(fd) => return Option.Some(move fd)
+            .Err(_) => {
+                bind_attempts += 1u64
+                if bind_attempts >= 20u64 {
+                    std.sys.Stdio.eprintln("vein: failed to bind port $port")
+                } else {
+                    let _ = try std.tasks.sleep(std.time.millis(50i64))
                 }
             }
-            if prod_mode && is_default_signing_key(signing_key.clone()) {
-                []
-            } else {
-                try { st.claim_due_runs(ts, claim_cap)? } catch { _ => [] }
-            }
-        })
-        if due.len() == 0 {
-            let cur_gen = std.sync.Shared.with(work_gen, { a => a.load(std.sync.Ordering.Relaxed) })
-            if cur_gen != seen_gen {
-                seen_gen = cur_gen
-                idle_streak = 0u64
-            } else if idle_streak < 8u64 {
-                idle_streak = idle_streak + 1u64
-                std.sys.Clock.sleep(hot_dur)
-            } else {
-                std.sys.Clock.sleep(idle_dur)
-            }
-        } else {
-            idle_streak = 0u64
-            execute_batch(store_lock, move due, signing_key.clone(), batch_limit, prod_mode, outbound_proxy.clone())
-            std.sync.Shared.with(work_gen, { a => let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
         }
     }
+    Option.None
 }
 
 pub fn main() -> u8 {
@@ -722,6 +1044,30 @@ pub fn main() -> u8 {
                 .None => args.stale_lease_ms,
             }
         }
+        let retry_base_ms = if args.retry_base_ms != 2000i64 {
+            args.retry_base_ms
+        } else {
+            match env_nonempty("VEIN_RETRY_BASE_MS") {
+                .Some(v) => (std.num.parse_i64(v) ?? 2000i64),
+                .None => args.retry_base_ms,
+            }
+        }
+        let retry_max_ms = if args.retry_max_ms != 3600000i64 {
+            args.retry_max_ms
+        } else {
+            match env_nonempty("VEIN_RETRY_MAX_MS") {
+                .Some(v) => (std.num.parse_i64(v) ?? 3600000i64),
+                .None => args.retry_max_ms,
+            }
+        }
+        let shutdown_drain_ms = if args.shutdown_drain_ms != 15000i64 {
+            args.shutdown_drain_ms
+        } else {
+            match env_nonempty("VEIN_SHUTDOWN_DRAIN_MS") {
+                .Some(v) => (std.num.parse_i64(v) ?? 15000i64),
+                .None => args.shutdown_drain_ms,
+            }
+        }
         let cell_epoch = if args.cell_epoch != 0u64 {
             args.cell_epoch
         } else {
@@ -747,136 +1093,307 @@ pub fn main() -> u8 {
             }
         }
 
-        let full_sync = prod_mode || sync_mode_val == "full"
-        let store = try { Store.open_with_sync(db_path.clone(), full_sync)? } catch {
-            e => {
-                std.sys.Stdio.eprintln("vein: failed to open database '${db_path}': $e")
+        // Bind HTTP listening socket FIRST before opening SQLite or requeuing orphans,
+        // so a second engine starting on the same port fails fast without touching live runs!
+        let .Some(listener) = move bind_listener_retry(port) else {
+            return 1u8
+        }
+        defer { std.sys.Net.close(move listener) ?? () }
+
+        // Acquire an OS-level exclusive non-blocking lock on `<db_path>.vein.lock` so a second
+        // engine on a DIFFERENT port can never open the same DB and steal live leases!
+        let lock_path = "${db_path}.vein.lock"
+        try {
+            std.sys.Fs.with_lock<u8>(lock_path, std.os.FlockMode.ExclusiveNonBlocking, || -> u8 {
+            let full_sync = prod_mode || sync_mode_val == "full"
+            let litestream_mode = args.litestream || env_bool("VEIN_LITESTREAM") || env_nonempty("VEIN_BACKUP_S3_URL").is_some()
+            let store = try { Store.open_with_options(db_path.clone(), full_sync, litestream_mode)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("vein: failed to open database '${db_path}': $e")
+                    return 1u8
+                }
+            }
+            store.set_retry_policy(retry_base_ms, retry_max_ms)
+
+            // Immediately recover orphaned RUNNING HTTP runs from any prior hard crash (kill -9),
+            // then run tick_timers so any run whose timeouts.finish expired during downtime is cancelled before dispatch.
+            let boot_ts = now_ms()
+            let boot_requeued = try { store.requeue_orphaned_runs(boot_ts)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("vein: boot orphan recovery failed: $e")
+                    Store.close(move store)
+                    return 1u8
+                }
+            }
+            if (try store.tick_timers(boot_ts)) is .Err(e) {
+                std.sys.Stdio.eprintln("vein: boot timer tick failed: $e")
+                Store.close(move store)
                 return 1u8
             }
-        }
-        let store_shared = std.sync.Shared.new_mutex<Store>(move store)
-        let stop_shared = std.sync.Shared.new_atomic<bool>(false)
-        let work_shared = std.sync.Shared.new_atomic<u64>(0u64)
-
-        // When VEIN_OUTBOUND_PROXY is unset in --prod, enforce fail-closed SSRF & HTTPS-only
-        // at BOTH the Blood http.ClientFetch (app sync / ownership challenge) AND worker Reactor layers.
-        // When VEIN_OUTBOUND_PROXY is set, allow connecting to the local egress proxy while
-        // `validate_outbound_url` still strictly blocks non-HTTPS and private/loopback target URLs.
-        let use_proxy = !outbound_proxy.is_empty()
-        let transport_allow_http = !prod_mode || use_proxy
-        let transport_allow_priv = !prod_mode || use_proxy
-        let fetch_cfg = http.ClientFetchConfig {
-            allow_http: transport_allow_http,
-            allow_private_ips: transport_allow_priv,
-        }
-
-        // Cap per-reactor batch at 160 so all 4 kqueue/epoll reactors share large bursts simultaneously (4x160 = 640 in-flight!)
-        let per_dispatcher = std.num.min(std.num.max(max_conc / 4u64, 16u64), 160u64)
-        let retention_ms = (retention_days * 86_400_000u64).to_i64()
-        let sync_label = if full_sync { "FULL" } else { "NORMAL" }
-        let auth_label = if !admin_token.is_empty() || prod_mode { "auth=ON" } else { "auth=OFF" }
-        let epoch_label = if cell_epoch > 0u64 { " · epoch=$cell_epoch" } else { "" }
-        let proxy_label = if use_proxy { " · proxy=ON" } else { "" }
-        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
-
-        let key_worker = signing_key.clone()
-        let poll_worker = poll_ms
-        let proxy_worker = outbound_proxy.clone()
-        let reactor_cfg = http.ClientReactorConfig {
-            allow_http: transport_allow_http,
-            allow_private_ips: transport_allow_priv,
-            max_conns_per_host: 0u64,
-            max_idle_per_host: 256u64,
-            max_idle_total: 1024u64,
-        }
-
-        provide { http.ClientFetch(fetch_cfg) } {
-            if app_url_opt is .Some(url) {
-                let n = sync_app_url(store_shared, url.clone(), signing_key.clone(), prod_mode, outbound_proxy.clone())
-                std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
+            if boot_requeued > 0 {
+                std.sys.Stdio.eprintln("vein: requeued $boot_requeued orphaned RUNNING run(s) on boot")
             }
 
-            scope {
-                // 4 concurrent kqueue/epoll reactor dispatchers (w1 also runs periodic timers, lease reclaim & WAL maintenance)
-                let w1 = fork {
-                    provide { http.Client.Reactor(reactor_cfg) } {
-                        let sw = store_shared.share()
-                        let stw = stop_shared.share()
-                        let whw = work_shared.share()
-                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, true, prod_mode, proxy_worker.clone(), stw, whw)
-                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                        std.sync.Shared.release_atomic<bool>(move stw)
-                        std.sync.Shared.release_atomic<u64>(move whw)
-                    }
-                }
-                let w2 = fork {
-                    provide { http.Client.Reactor(reactor_cfg) } {
-                        let sw = store_shared.share()
-                        let stw = stop_shared.share()
-                        let whw = work_shared.share()
-                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, prod_mode, proxy_worker.clone(), stw, whw)
-                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                        std.sync.Shared.release_atomic<bool>(move stw)
-                        std.sync.Shared.release_atomic<u64>(move whw)
-                    }
-                }
-                let w3 = fork {
-                    provide { http.Client.Reactor(reactor_cfg) } {
-                        let sw = store_shared.share()
-                        let stw = stop_shared.share()
-                        let whw = work_shared.share()
-                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, prod_mode, proxy_worker.clone(), stw, whw)
-                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                        std.sync.Shared.release_atomic<bool>(move stw)
-                        std.sync.Shared.release_atomic<u64>(move whw)
-                    }
-                }
-                let w4 = fork {
-                    provide { http.Client.Reactor(reactor_cfg) } {
-                        let sw = store_shared.share()
-                        let stw = stop_shared.share()
-                        let whw = work_shared.share()
-                        worker_loop(sw, key_worker.clone(), poll_worker, per_dispatcher, stale_ms, retention_ms, false, prod_mode, proxy_worker.clone(), stw, whw)
-                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
-                        std.sync.Shared.release_atomic<bool>(move stw)
-                        std.sync.Shared.release_atomic<u64>(move whw)
-                    }
-                }
+            let store_shared = std.sync.Shared.new_mutex<Store>(move store)
+            let stop_shared = std.sync.Shared.new_atomic<bool>(false)
+            let drain_done_shared = std.sync.Shared.new_atomic<bool>(false)
+            let busy_shared = std.sync.Shared.new_atomic<i64>(0)
 
-                provide { VeinApp(store_shared, work_shared, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch, prod_mode, outbound_proxy.clone()) } {
-                    let opts = http.ServeOptions { addr: http.ANY_ADDR }
-                    let bind_attempts: u64 = 0u64
-                    while bind_attempts < 20u64 {
-                        let retry = false
-                        try {
-                            http.serve_with(port, opts, { _ => http.TickAction.Continue })?
-                        } catch {
-                            std.sys.IoError { .. } => {
-                                bind_attempts += 1u64
-                                if bind_attempts < 20u64 {
-                                    retry = true
-                                } else {
-                                    std.sys.Stdio.eprintln("vein: server stopped (io)")
-                                }
-                            }
-                            _ => std.sys.Stdio.eprintln("vein: route conflict")
+            // When VEIN_OUTBOUND_PROXY is unset in --prod, enforce fail-closed SSRF & HTTPS-only
+            // at BOTH the Blood http.ClientFetch (app sync / ownership challenge) AND worker Reactor layers.
+            // When VEIN_OUTBOUND_PROXY is set, allow connecting to the local egress proxy while
+            // `validate_outbound_url` / `check_outbound_addrs` still strictly block non-HTTPS and private/loopback target URLs.
+            let use_proxy = !outbound_proxy.is_empty()
+            let proxy_addrs: Vec<str> = if use_proxy {
+                match (try http.parse_url(outbound_proxy.clone())) {
+                    .Ok(pu) => {
+                        let ph = pu.host.clone()
+                        if http.parse_ip(ph.clone()).is_some() {
+                            [ph]
+                        } else {
+                            try { http.HostLookup.resolve(ph.clone())? } catch { _ => [ph] }
                         }
-                        if !retry { break }
-                        let _ = try std.tasks.sleep(std.time.millis(50i64))
+                    }
+                    .Err(_) => []
+                }
+            } else {
+                []
+            }
+            let transport_allow_http = !prod_mode || use_proxy
+            let transport_allow_priv = !prod_mode || use_proxy
+            let fetch_cfg = http.ClientFetchConfig {
+                allow_http: transport_allow_http,
+                allow_private_ips: transport_allow_priv,
+            }
+
+            let retention_ms = (retention_days * 86_400_000u64).to_i64()
+            let sync_label = if full_sync { "FULL" } else { "NORMAL" }
+            let auth_label = if !admin_token.is_empty() || prod_mode { "auth=ON" } else { "auth=OFF" }
+            let epoch_label = if cell_epoch > 0u64 { " · epoch=$cell_epoch" } else { "" }
+            let proxy_label = if use_proxy { " · proxy=ON" } else { "" }
+            std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+
+            let reactor_cfg = http.ClientReactorConfig {
+                allow_http: transport_allow_http,
+                allow_private_ips: transport_allow_priv,
+                max_conns_per_host: 0u64,
+                max_idle_per_host: 256u64,
+                max_idle_total: 1024u64,
+            }
+
+            // Open SignalWatcher BEFORE spawning any worker threads (`fork`), so Linux PoolTasks
+            // threads inherit the SIG_BLOCK mask and SIGTERM/SIGINT are always delivered to signalfd!
+            let sig_opt: Option<std.sys.SignalWatcher> = try {
+                Option.Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?)
+            } catch {
+                _ => Option.None
+            }
+            defer {
+                if move sig_opt is .Some(s) {
+                    std.sys.SignalWatcher.close(move s) ?? ()
+                }
+            }
+
+            let key_worker = signing_key.clone()
+            let poll_worker = poll_ms
+            let proxy_worker = outbound_proxy.clone()
+            let waker_ch = std.sync.Channel.new<Option<std.sys.Waker>>(1u64)
+            let dns_req_ch = std.sync.Channel.new<str>(256u64)
+            let dns_res_ch = std.sync.Channel.new<DnsResult>(256u64)
+
+            provide { http.ClientFetch(fetch_cfg) } {
+                if app_url_opt is .Some(url) {
+                    match sync_app_url(store_shared, url.clone(), signing_key.clone(), prod_mode, outbound_proxy.clone()) {
+                        .Ok(n) => std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
+                        .Err(msg) => std.sys.Stdio.eprintln("vein: WARNING: failed to sync from $url: $msg")
                     }
                 }
 
-                std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Relaxed) })
-                std.tasks.Task.join_ok(move w1)
-                std.tasks.Task.join_ok(move w2)
-                std.tasks.Task.join_ok(move w3)
-                std.tasks.Task.join_ok(move w4)
+                scope {
+                    // Single non-blocking kqueue/epoll reactor dispatcher: zero head-of-line blocking,
+                    // incremental per-tick commits, off-thread DNS, cached TLS, near-0% idle CPU, bounded SIGTERM drain.
+                    let dispatcher = fork {
+                        let sw = store_shared.share()
+                        let stw = stop_shared.share()
+                        let ddw = drain_done_shared.share()
+                        let ws = waker_ch.sink()
+                        let drs = dns_req_ch.sink()
+                        match (try http.ClientReactorCore.open(reactor_cfg)) {
+                            .Ok(core) => {
+                                let w_opt: Option<std.sys.Waker> = try { Option.Some(core.waker(std.sys.WAKE_TOKEN)?) } catch { _ => Option.None }
+                                if move ws.send(move w_opt) is .Err(closed) {
+                                    match move closed {
+                                        std.sync.SendError.Closed { item } => {
+                                            if move item is .Some(wk) { std.sys.Waker.release(move wk) }
+                                        }
+                                        std.sync.SendError.Full { item } => {
+                                            if move item is .Some(wk) { std.sys.Waker.release(move wk) }
+                                        }
+                                    }
+                                }
+                                std.sync.Sink.release(move ws)
+                                run_dispatcher(
+                                    move core,
+                                    reactor_cfg,
+                                    sw,
+                                    key_worker.clone(),
+                                    poll_worker,
+                                    max_conc,
+                                    stale_ms,
+                                    retention_ms,
+                                    shutdown_drain_ms,
+                                    prod_mode,
+                                    proxy_worker.clone(),
+                                    proxy_addrs.clone(),
+                                    stw,
+                                    ddw,
+                                    drs,
+                                    dns_res_ch,
+                                )
+                            }
+                            .Err(e) => {
+                                std.sys.Stdio.eprintln("vein: failed to open outbound HTTP reactor: $e")
+                                if move ws.send(Option.None) is .Err(closed) {
+                                    match move closed {
+                                        std.sync.SendError.Closed { item } => {
+                                            if move item is .Some(wk) { std.sys.Waker.release(move wk) }
+                                        }
+                                        std.sync.SendError.Full { item } => {
+                                            if move item is .Some(wk) { std.sys.Waker.release(move wk) }
+                                        }
+                                    }
+                                }
+                                std.sync.Sink.release(move ws)
+                                std.sync.Shared.with(ddw, { a => a.store(true, std.sync.Ordering.Release) })
+                            }
+                        }
+                        std.sync.Sink.release(move drs)
+                        std.sync.Shared.release_mutex_with<Store>(move sw, { move st => Store.close(move st) })
+                        std.sync.Shared.release_atomic<bool>(move stw)
+                        std.sync.Shared.release_atomic<bool>(move ddw)
+                    }
+
+                    let waker_opt: Option<std.sys.Waker> = try { waker_ch.recv()? } catch { _ => Option.None }
+                    if move waker_opt is .Some(waker) {
+                        let app_waker = waker.share()
+                        // 4 background DNS workers so slow/unresolvable hosts never block the reactor thread
+                        let dns_w1 = fork {
+                            let wk = waker.share()
+                            let ds = dns_res_ch.sink()
+                            let stw = stop_shared.share()
+                            dns_resolver_worker(dns_req_ch, ds, stw, wk)
+                            std.sync.Shared.release_atomic<bool>(move stw)
+                            std.sync.Sink.release(move ds)
+                            std.sys.Waker.release(move wk)
+                        }
+                        let dns_w2 = fork {
+                            let wk = waker.share()
+                            let ds = dns_res_ch.sink()
+                            let stw = stop_shared.share()
+                            dns_resolver_worker(dns_req_ch, ds, stw, wk)
+                            std.sync.Shared.release_atomic<bool>(move stw)
+                            std.sync.Sink.release(move ds)
+                            std.sys.Waker.release(move wk)
+                        }
+                        let dns_w3 = fork {
+                            let wk = waker.share()
+                            let ds = dns_res_ch.sink()
+                            let stw = stop_shared.share()
+                            dns_resolver_worker(dns_req_ch, ds, stw, wk)
+                            std.sync.Shared.release_atomic<bool>(move stw)
+                            std.sync.Sink.release(move ds)
+                            std.sys.Waker.release(move wk)
+                        }
+                        let dns_w4 = fork {
+                            let wk = waker.share()
+                            let ds = dns_res_ch.sink()
+                            let stw = stop_shared.share()
+                            dns_resolver_worker(dns_req_ch, ds, stw, wk)
+                            std.sync.Shared.release_atomic<bool>(move stw)
+                            std.sync.Sink.release(move ds)
+                            std.sys.Waker.release(move wk)
+                        }
+
+                        provide { VeinApp(store_shared, stop_shared, app_waker, busy_shared, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch, prod_mode, outbound_proxy.clone()) } {
+                            // Keep the HTTP server alive during SIGTERM/SIGINT drain so in-flight functions
+                            // calling back into Vein (step.sendEvent, realtime publish, connect ack) succeed
+                            // and no replacement engine can bind the port until drain completes!
+                            let opts = http.ServeOptions {
+                                addr: http.ANY_ADDR,
+                                tick_ms: Option.Some(100u64),
+                                drain_ms: 2000u64,
+                            }
+                            let sig_received = false
+                            try {
+                                http.serve_on(listener, opts, { _ =>
+                                    if !sig_received {
+                                        if sig_opt is .Some(sig) {
+                                            let got = try { std.sys.Signals.try_recv(sig)? } catch { _ => .None }
+                                            if got is .Some(_) {
+                                                sig_received = true
+                                                std.sys.Stdio.eprintln("vein: shutdown signal received — draining in-flight runs...")
+                                                std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Release) })
+                                                waker.wake()
+                                            }
+                                        }
+                                    }
+                                    if std.sync.Shared.with(drain_done_shared, { a => a.load(std.sync.Ordering.Acquire) }) {
+                                        http.TickAction.Stop
+                                    } else {
+                                        http.TickAction.Continue
+                                    }
+                                })?
+                            } catch {
+                                std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein: server stopped (io)")
+                                _ => std.sys.Stdio.eprintln("vein: route conflict")
+                            }
+                        }
+
+                        std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Release) })
+                        waker.wake()
+                        std.tasks.Task.join_ok(move dispatcher)
+                        // Close BOTH request and result channels before joining DNS workers so any
+                        // worker blocked in `dns_res_sink.send` unblocks immediately with zero deadlock!
+                        std.sync.Channel.close(dns_req_ch)
+                        std.sync.Channel.close(dns_res_ch)
+                        std.tasks.Task.join_ok(move dns_w1)
+                        std.tasks.Task.join_ok(move dns_w2)
+                        std.tasks.Task.join_ok(move dns_w3)
+                        std.tasks.Task.join_ok(move dns_w4)
+                        std.sys.Waker.release(move app_waker)
+                        std.sys.Waker.release(move waker)
+                    } else {
+                        std.sync.Shared.with(stop_shared, { a => a.store(true, std.sync.Ordering.Release) })
+                        std.tasks.Task.join_ok(move dispatcher)
+                    }
+                }
+            }
+
+            std.sync.Channel.close_drain<Option<std.sys.Waker>>(move waker_ch, |move w| {
+                if move w is .Some(wk) { std.sys.Waker.release(move wk) }
+            })
+            std.sync.Channel.release<str>(move dns_req_ch)
+            std.sync.Channel.release<DnsResult>(move dns_res_ch)
+
+            // Checkpoint WAL cleanly before exiting (skip under Litestream so we don't fight its WAL reader)
+            if !litestream_mode {
+                std.sync.Shared.with_mutex(store_shared, { mut st =>
+                    st.checkpoint_wal_truncate()
+                })
+            }
+
+            std.sync.Shared.release_mutex_with<Store>(move store_shared, { move st => Store.close(move st) })
+            std.sync.Shared.release_atomic<bool>(move stop_shared)
+            std.sync.Shared.release_atomic<bool>(move drain_done_shared)
+            std.sync.Shared.release_atomic<i64>(move busy_shared)
+            std.sys.Stdio.eprintln("vein: graceful shutdown complete")
+            0u8
+            })?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("vein: database '${db_path}' is already locked by another running Vein instance")
+                1u8
             }
         }
-
-        std.sync.Shared.release_mutex_with<Store>(move store_shared, { move st => Store.close(move st) })
-        std.sync.Shared.release_atomic<bool>(move stop_shared)
-        std.sync.Shared.release_atomic<u64>(move work_shared)
-        0u8
     }
 }

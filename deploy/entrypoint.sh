@@ -14,6 +14,7 @@ if [ -n "${VEIN_BACKUP_S3_URL:-}" ]; then
   cat > "$CFG" <<EOF
 dbs:
   - path: ${DB_PATH}
+    max-checkpoint-page-count: 0
     replicas:
       - name: primary
         url: ${VEIN_BACKUP_S3_URL}
@@ -47,6 +48,7 @@ EOF
     litestream restore -if-db-not-exists -if-replica-exists -config "$CFG" "$DB_PATH"
   fi
 
+  export VEIN_LITESTREAM=1
   exec litestream replicate -config "$CFG" -exec "/usr/local/bin/vein $*"
 fi
 
