@@ -1,0 +1,69 @@
+import { StepInterrupt } from "./errors.js";
+import { _setCurrentAsyncCtx } from "./experimental.js";
+import { initializeMiddleware } from "./middleware.js";
+import type { InngestFunction } from "./function.js";
+import type { StepTurnController } from "./step.js";
+import type { FunctionRunHookArgs, MiddlewareRunHooks } from "./types.js";
+
+type Result = { data?: any; error?: any };
+
+export async function executeTurn(
+  fn: InngestFunction.Any,
+  ctx: FunctionRunHookArgs["ctx"],
+  steps: Record<string, any>,
+  controller: StepTurnController,
+  reqArgs: readonly any[] = [],
+  handler = fn.fn
+): Promise<{ interrupt?: StepInterrupt; result: Result }> {
+  const client = fn.client;
+  return _setCurrentAsyncCtx(ctx, async () => {
+    const hooks: MiddlewareRunHooks[] = [];
+    let interrupt: StepInterrupt | undefined;
+    let result: Result = {};
+    try {
+      const registrations = [
+        ...await initializeMiddleware({ client }),
+        ...await initializeMiddleware({ client, fn }),
+      ];
+      for (const reg of registrations) {
+        if (reg.onFunctionRun) hooks.push(await reg.onFunctionRun({ ctx, fn, steps, reqArgs }));
+      }
+      for (const hook of hooks) {
+        const input = await hook.transformInput?.({ ctx, fn, steps, reqArgs });
+        if (input?.ctx) Object.assign(ctx, input.ctx);
+        if (input?.steps) steps = input.steps;
+        if (hook.stepCodec) controller.setCodec(hook.stepCodec);
+      }
+      for (const hook of hooks) await hook.beforeMemoization?.();
+      controller.setSteps(steps);
+      for (const hook of [...hooks].reverse()) await hook.afterMemoization?.();
+      for (const hook of hooks) await hook.beforeExecution?.();
+      try {
+        const outcome = await Promise.race([
+          Promise.resolve().then(() => handler(ctx)).then(data => ({ data })),
+          controller.turnInterrupt,
+        ]);
+        if (outcome instanceof StepInterrupt) interrupt = outcome;
+        else result = outcome;
+      } catch (error) {
+        if (error instanceof StepInterrupt) interrupt = error;
+        else result = { error: error ?? new Error("Handler failed without an error") };
+      }
+      hooks.reverse();
+      for (const hook of hooks) await hook.afterExecution?.();
+      if (!interrupt) {
+        for (const hook of hooks) {
+          const output = await hook.transformOutput?.({ result });
+          if (output?.result) result = { ...result, ...output.result };
+        }
+        for (const hook of hooks) await hook.finished?.({ result });
+      }
+      for (const hook of hooks) await hook.beforeResponse?.();
+      return { interrupt, result };
+    } catch (error) {
+      return { result: { error: error ?? new Error("Middleware failed") } };
+    } finally {
+      controller.dispose();
+    }
+  });
+}

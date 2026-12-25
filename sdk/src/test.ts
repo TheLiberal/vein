@@ -1,7 +1,8 @@
 // In-memory TestEngine for zero-server unit testing of multi-step Vein/Inngest functions.
 // Designed for fast human & AI-agent TDD loops (<1ms per multi-step workflow).
 
-import { StepInterrupt, type StepOpcode } from "./errors.js";
+import { executeTurn } from "./execution.js";
+import { StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { createStepTurn } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
@@ -11,7 +12,7 @@ export interface TestEngineOptions<TFn extends InngestFunction<any, any> = Innge
   function: TFn;
   /** Triggering event(s). Defaults to a synthetic empty event. */
   events?: EventPayload | EventPayload[];
-  /** Pre-populated memoized step results or mocks keyed by step ID. */
+  /** Wire envelopes ({ data } or { error }) keyed by step ID. */
   steps?: Record<string, any>;
   /** Mock results for `step.waitForEvent` keyed by step ID (or event name). */
   waitForEventMocks?: Record<string, EventPayload | null>;
@@ -73,7 +74,10 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
     const runId = this.opts.runId ?? `test-run-${Math.random().toString(36).slice(2, 10)}`;
     const maxTurns = this.opts.maxTurns ?? 100;
 
-    const memoized: Record<string, any> = { ...(this.opts.steps ?? {}) };
+    let attempt = this.opts.attempt ?? 0;
+    const maxAttempts = (this.opts.function.opts.retries ?? 3) + 1;
+    const memoized = Object.assign(Object.create(null), this.opts.steps);
+    const client = this.opts.function.client;
     const opcodes: StepOpcode[] = [];
     const sentEvents: EventPayload[] = [];
     const sleeps: Array<{ id: string; duration?: string }> = [];
@@ -81,11 +85,15 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
     for (let turn = 1; turn <= maxTurns; turn++) {
       const controller = createStepTurn({
         memoizedSteps: memoized,
-        appId: "test-app",
-        sendEvents: async (payloads) => {
-          sentEvents.push(...payloads);
-          return { ids: payloads.map((_, i) => `evt_test_${sentEvents.length - payloads.length + i}`) };
-        },
+        appId: client.id,
+        runId,
+        replayCount: 0,
+        sendEvents: payloads => client.sendWithTransport(payloads, (async (_, init) => {
+          const events: EventPayload[] = JSON.parse(String(init?.body));
+          const ids = events.map((e, i) => e.id ?? `evt_test_${sentEvents.length + i}`);
+          sentEvents.push(...events);
+          return Response.json({ ids });
+        }) as typeof fetch, this.opts.function),
       });
 
       const ctx: any = {
@@ -93,47 +101,37 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         events: rawEvents,
         step: controller.step,
         runId,
-        attempt: this.opts.attempt ?? 0,
+        attempt, maxAttempts,
         logger: this.opts.logger ?? silentLogger,
       };
 
-      const handlerPromise = Promise.resolve()
-        .then(() => (this.opts.function as any).fn(ctx))
-        .then(
-          (value) => ({ kind: "return" as const, value }),
-          (error) => ({ kind: "throw" as const, error })
-        );
-
-      const outcome = await Promise.race([
-        handlerPromise,
-        controller.turnInterrupt.then((interrupt) => ({ kind: "interrupt" as const, interrupt })),
-      ]);
-
-      controller.dispose();
-
-      if (outcome.kind === "return") {
-        return { result: outcome.value, steps: memoized, opcodes, sentEvents, sleeps, turns: turn };
-      }
-
-      if (outcome.kind === "throw") {
+      const { interrupt, result } = await executeTurn(this.opts.function, ctx, memoized, controller);
+      if (!interrupt) {
+        const error = result.error;
         return {
-          result: undefined,
-          error: outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)),
-          steps: memoized,
-          opcodes,
-          sentEvents,
-          sleeps,
-          turns: turn,
+          result: result.data,
+          error: error === undefined || error instanceof Error ? error : new Error(String(error)),
+          steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
       }
 
-      for (const op of outcome.interrupt.opcodes) {
-        opcodes.push(op);
-        if (op.op === "StepRun") {
-          memoized[op.id] = { data: op.data };
-        } else if (op.op === "StepError") {
-          memoized[op.id] = { error: op.error };
-        } else if (op.op === "Sleep") {
+      opcodes.push(...interrupt.opcodes);
+      const failure = interrupt.opcodes.find(op => op.op === "StepError");
+      for (const op of interrupt.opcodes) {
+        if (op.op === "StepRun" || op.op === "Step") memoized[op.id] = { data: op.data };
+      }
+      if (failure) {
+        if (!interrupt.noRetry && ++attempt < maxAttempts) continue;
+        return {
+          result: undefined,
+          error: new StepError(failure.error?.message ?? "Step failed", failure.id, failure.error),
+          steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
+        };
+      }
+
+      // Like the engine, commit at most one control operation after sibling successes.
+      for (const op of interrupt.opcodes) {
+        if (op.op === "Sleep") {
           sleeps.push({ id: op.id, duration: op.opts?.duration ? String(op.opts.duration) : undefined });
           memoized[op.id] = { data: null };
         } else if (op.op === "WaitForEvent") {
@@ -142,11 +140,12 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
             this.opts.waitForEventMocks?.[op.id] ??
             (evKey ? this.opts.waitForEventMocks?.[evKey] : undefined) ??
             null;
-          memoized[op.id] = mock;
+          memoized[op.id] = { data: mock };
         } else if (op.op === "InvokeFunction") {
           const mock = this.opts.invokeMocks?.[op.id] ?? null;
-          memoized[op.id] = mock;
-        }
+          memoized[op.id] = { data: mock };
+        } else continue;
+        break;
       }
     }
 

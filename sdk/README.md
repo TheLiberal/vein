@@ -1,0 +1,17 @@
+# Vein SDK
+
+## Upgrading the replay protocol
+
+Drain active runs before upgrading the SDK and engine together. Older engines stored raw step results, including objects indistinguishable from protocol envelopes. Do not mix versions or replay previously encrypted events with this release. New step maps use `{ data: value }` or `{ error: details }`, including TestEngine preloaded steps. Wait and invoke mocks still accept raw results.
+
+HTTP turns buffer until the status and retry headers are known, even with `streaming: "force"`. The engine allows up to 800 seconds total per HTTP turn, including the wait for headers. Configure proxy timeouts for the longest step. Node and Bun support async context directly. Enable Node compatibility for Cloudflare Workers. For Fastify, preserve the original signed bytes in `request.rawBody` before JSON parsing.
+
+## Encryption
+
+Install `encryptionMiddleware({ key })` on both producers and consumers with the same random 32-byte key (hex, standard base64 or Uint8Array). Passphrases and legacy ciphertext are rejected. Event data is bound to the event name and ID so that one event can fan out to several runs. StepRun values are bound to the function, run and step. Use unique event IDs. Keep sensitive data out of metadata, errors and final return values, which remain visible to the engine.
+
+Encrypted workflows require encrypted input, including wait events and TestEngine fixtures. Engine-generated events such as cron and failure notifications lack encrypted data and are rejected. Encrypted child invocation is unsupported. Engine expressions cannot inspect encrypted fields.
+
+## Durable I/O
+
+`step.fetch(input, init)` buffers and replays status, headers and body. Inside a step callback, fetch runs directly and the enclosing step memoizes its result. Keep responses small and fetch calls in deterministic order. Use `step.ai.infer("summary", { run: () => provider.generate(prompt) })` or `step.ai.wrap` for client-side inference. Your worker calls the provider and memoizes the JSON result. Vein does not offload inference. Use idempotency keys for external writes because a crash before persistence can repeat a request.

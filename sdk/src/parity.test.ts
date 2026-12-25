@@ -1,0 +1,225 @@
+import { expect, test } from "bun:test";
+import {
+  encryptionMiddleware, Inngest, InngestMiddleware, NonRetriableError, RetryAfterError, serve, TestEngine,
+} from "./index.js";
+import { getAsyncCtx } from "./experimental.js";
+
+function post(event: any, steps = {}, run_id = "run") {
+  return new Request("http://localhost/?fnId=task", {
+    method: "POST", body: JSON.stringify({ event, steps, ctx: { run_id } }),
+  });
+}
+
+test("forced streaming preserves slow HTTP status, retry headers and opcodes", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ event, step }) => {
+    await Bun.sleep(45);
+    if (event.data === 400) throw new NonRetriableError("stop");
+    if (event.data === 500) throw new RetryAfterError("later", "2m");
+    return step.run("slow", () => 1);
+  });
+  const handler = serve({ client, functions: [fn], streaming: "force" });
+  for (const status of [206, 400, 500]) {
+    const res = await handler.POST(post({ name: "go", data: status }));
+    expect(res.status).toBe(status);
+    if (status === 206) expect((await res.json())[0].op).toBe("StepRun");
+    if (status === 400) expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+    if (status === 500) expect(res.headers.get("retry-after")).toBe("120");
+  }
+});
+
+test("strict encryption authenticates event identity, step ID and run ID", async () => {
+  for (const key of ["", "passphrase", new Uint8Array(31)]) {
+    expect(() => encryptionMiddleware({ key })).toThrow();
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  let event: any;
+  const sender = new Inngest({
+    id: "sender", middleware: [encryptionMiddleware({ key: btoa(String.fromCharCode(...bytes)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await sender.send({ name: "go", data: { number: 123 } });
+  const client = new Inngest({ id: "receiver", isDev: true, middleware: [encryptionMiddleware({ key: bytes })] });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step, event }) =>
+    Promise.all([step.run("a", () => ({ data: event.data.number })), step.run("b", () => ({ error: "none" }))]));
+  const { POST } = serve({ client, functions: [fn] });
+  const first = await POST(post(event));
+  expect(first.status).toBe(206);
+  const steps = Object.fromEntries((await first.json()).map((op: any) => [op.id, { data: op.data }]));
+  expect(steps.a.data.__vein_enc_v1).toBe(true);
+  expect(await (await POST(post(event, steps))).json()).toEqual([{ data: 123 }, { error: "none" }]);
+  for (const req of [
+    post({ ...event, data: {} }), post({ ...event, id: "different" }),
+    post({ ...event, name: "other" }), post({ ...event, data: { ...event.data, ct: "bad" } }),
+    post(event, { ...steps, a: steps.b }), post(event, steps, "another"),
+    post(event, { ...steps, a: { data: 123 } }),
+  ]) expect((await POST(req)).status).toBe(400);
+});
+
+test("parallel TestEngine runs share initialization and isolate context across awaits", async () => {
+  const log: string[] = [];
+  let initialized = 0;
+  const mw = (name: string) => new InngestMiddleware({ name, init: async () => {
+    initialized++;
+    return {
+      onFunctionRun: () => ({
+        transformInput: () => ({ ctx: { tag: "ok" } }),
+        afterExecution: () => { log.push(name); },
+        transformOutput: ({ result }) => ({ result: { data: result.data + name } }),
+      }),
+    };
+  } });
+  const client = new Inngest({ id: "test", middleware: [mw("A")] });
+  const fn = client.createFunction({ id: "task", middleware: [mw("B")] }, { event: "go" }, async ({ step, runId }) => {
+    const result = await step.run("x", async () => {
+      await Bun.sleep(5);
+      return { data: (await getAsyncCtx())?.runId };
+    });
+    const error = await step.run("y", () => ({ error: "none" }));
+    return [runId, result.data, error.error, (await getAsyncCtx())?.tag].join("-");
+  });
+  const results = await Promise.all(["one", "two"].map(runId => new TestEngine({ function: fn, runId }).execute()));
+  expect(results.map(r => r.result)).toEqual(["one-one-none-okBA", "two-two-none-okBA"]);
+  expect(initialized).toBe(2);
+  expect(log.join("")).toBe("BA".repeat(6));
+  expect(await getAsyncCtx()).toBeUndefined();
+});
+
+test("fetch and client-side inference run once and replay through later turns", async () => {
+  let calls = 0;
+  const server = Bun.serve({ port: 0, fetch() {
+    calls++;
+    return new Response(new Uint8Array([0, 255]), { status: 201, headers: { "x-test": "yes" } });
+  } });
+  try {
+    const client = new Inngest({ id: "test" });
+    const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+      const response = await step.fetch(server.url);
+      const inference = await step.ai.infer("infer", { run: () => ++calls });
+      await step.sleep("next", 1);
+      return [response.status, response.headers.get("x-test"), ...new Uint8Array(await response.arrayBuffer()), inference];
+    });
+    expect((await new TestEngine({ function: fn }).execute()).result).toEqual([201, "yes", 0, 255, 2]);
+    expect(calls).toBe(2);
+  } finally { server.stop(true); }
+});
+
+test("encrypted branches run once and function-scoped send hooks protect emitted data", async () => {
+  const encryption = encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) });
+  let event: any;
+  const sender = new Inngest({
+    id: "source", middleware: [encryption],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await sender.send({ name: "go", data: { secret: "sensitive" } });
+  const receiver = new Inngest({ id: "receiver" });
+  const effects: string[] = [];
+  const fn = receiver.createFunction({ id: "task", middleware: [encryption] }, { event: "go" }, async ({ step, event }) => {
+    await Promise.all(["a", "b"].map(async key => {
+      await step.run(key, () => key);
+      await step.run(key + "-effect", async () => {
+        effects.push(key);
+        await Bun.sleep(key === "a" ? 5 : 10);
+      });
+    }));
+    return step.sendEvent("emit", { name: "done", data: event.data });
+  });
+  const run = await new TestEngine({ function: fn, events: event }).execute();
+  expect(run.error).toBeUndefined();
+  expect(effects.sort()).toEqual(["a", "b"]);
+  expect(run.sentEvents[0].data.__vein_enc_v1).toBe(true);
+  expect(JSON.stringify(run.sentEvents)).not.toContain("sensitive");
+});
+
+test("middleware retries failed init and slow step errors keep Retry-After", async () => {
+  let count = 0;
+  const client = new Inngest({ id: "app", isDev: true, middleware: [
+    new InngestMiddleware({ name: "flaky", init: async () => {
+      if (++count === 1) throw new Error("transient");
+      return {};
+    } }),
+  ] });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+    step.run("slow", async () => { await Bun.sleep(45); throw new RetryAfterError("later", "2m"); }));
+  const { POST } = serve({ client, functions: [fn], streaming: "force" });
+  const request = () => POST(post({ name: "go", data: {} }));
+  expect((await request()).status).toBe(500);
+  const retry = await request();
+  expect(retry.status).toBe(206);
+  expect(retry.headers.get("retry-after")).toBe("120");
+  expect(count).toBe(2);
+});
+
+test("TestEngine commits successes across retries and fails terminal step errors", async () => {
+  let successes = 0;
+  const client = new Inngest({ id: "app" });
+  const fn = client.createFunction({ id: "task", retries: 3 }, { event: "go" }, async ({ step, attempt }) => {
+    try {
+      await Promise.all([step.run("done", () => ++successes), step.run("fail", () => {
+        if (!attempt) throw new Error("retry");
+        throw new NonRetriableError("terminal");
+      })]);
+    } catch { return "unexpected success"; }
+  });
+  const run = await new TestEngine({ function: fn }).execute();
+  expect(run.error?.message).toBe("terminal");
+  expect(run.turns).toBe(2);
+  expect(successes).toBe(1);
+});
+
+test("nested fetch uses its enclosing step while a parallel standalone fetch stays durable", async () => {
+  let calls = 0;
+  const server = Bun.serve({ port: 0, fetch() {
+    calls++;
+    return new Response("ok", { status: 201 });
+  } });
+  try {
+    const client = new Inngest({ id: "app" });
+    const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+      const nested = async () => {
+        await Bun.sleep(1);
+        return (await step.fetch(server.url)).status;
+      };
+      const statuses = await Promise.all([
+        step.run("outer", nested),
+        step.ai.wrap("wrapped", nested),
+        step.fetch(server.url).then(res => res.status),
+      ]);
+      await step.sleep("next", 1);
+      return statuses;
+    });
+    const run = await new TestEngine({ function: fn }).execute();
+    expect(run.result).toEqual([201, 201, 201]);
+    expect(calls).toBe(3);
+    expect(Object.keys(run.steps).sort()).toEqual(["fetch", "next", "outer", "wrapped"]);
+  } finally { server.stop(true); }
+});
+
+test("encrypted events must match the declared trigger, batch and wait types", async () => {
+  const events: any[] = [];
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      events.push(...JSON.parse(String(init?.body)));
+      return Response.json({ ids: events.map(e => e.id) });
+    },
+  });
+  await client.send(["start", "other", "approved"].map(name => ({ name, data: {} })));
+  const [start, other, approved] = events;
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+    step.waitForEvent("wait", { event: "approved", timeout: "1h" }));
+  const { POST } = serve({ client, functions: [fn] });
+  const wait = (data: any) => ({ wait: { data } });
+  expect((await POST(post(other, wait(approved)))).status).toBe(400);
+  expect((await POST(post(start, wait(other)))).status).toBe(400);
+  expect((await POST(new Request("http://localhost/?fnId=task", {
+    method: "POST", body: JSON.stringify({ event: start, events: [start, other], steps: wait(approved) }),
+  }))).status).toBe(400);
+  expect((await POST(post(start, wait(approved)))).status).toBe(200);
+});

@@ -17,56 +17,29 @@ export type TimeStr =
   | `${number}w`
   | (string & {});
 
-// ── Lightweight O(1) Jsonify ─────────────────────────────────────────────────
+// JSON omits unsupported object properties but writes null in arrays and for void steps.
+type Omitted = void | symbol | ((...args: any[]) => any);
+type IsAny<T> = 0 extends 1 & T ? true : false;
+type JsonObject<T> = {
+  [K in keyof T as K extends symbol ? never : IsAny<T[K]> extends true ? K :
+    [Extract<T[K], Omitted>] extends [never] ? undefined extends T[K] ? never : K : never]:
+      Jsonify<T[K]>
+} & {
+  [K in keyof T as K extends symbol ? never : IsAny<T[K]> extends true ? never : [T[K]] extends [Omitted] ? never :
+    undefined extends T[K] ? K : [Extract<T[K], Omitted>] extends [never] ? never : K]?:
+      Jsonify<Exclude<T[K], Omitted>>
+};
 
-// Fast 1-pass strip for synthesized optional `?: undefined` union properties.
-// Short-circuits on `undefined extends T[K]` so 99.9% of properties never touch `Pick`.
-export type StepReturn<T> = T extends
-  | string
-  | number
-  | boolean
-  | null
-  | undefined
-  | void
-  | Date
-  | ((...args: any[]) => any)
-  | readonly any[]
-  ? T
-  : T extends object
-    ? {
-        [K in keyof T as undefined extends T[K]
-          ? [T[K]] extends [undefined]
-            ? {} extends Pick<T, K>
-              ? never
-              : K
-            : K
-          : K]: T[K];
-      }
-    : T;
+export type Jsonify<T> = IsAny<T> extends true ? any : T extends Date ? string
+  : T extends Omitted ? null
+  : T extends bigint ? never
+  : T extends { toJSON(): infer U } ? Jsonify<U>
+  : T extends readonly unknown[]
+    ? number extends T["length"] ? Jsonify<T[number]>[] : { -readonly [K in keyof T]: Jsonify<T[K]> }
+  : T extends object ? JsonObject<T>
+  : T;
 
-export type Jsonify<T> = T extends Date
-  ? string
-  : T extends string | number | boolean | null | undefined | void
-    ? T
-    : T extends (...args: any[]) => any
-      ? never
-      : T extends readonly []
-        ? []
-        : T extends readonly [infer H, ...infer R]
-          ? [Jsonify<H>, ...Jsonify<R>]
-          : T extends readonly (infer U)[]
-            ? Jsonify<U>[]
-            : T extends object
-              ? {
-                  [K in keyof T as undefined extends T[K]
-                    ? [T[K]] extends [undefined]
-                      ? {} extends Pick<T, K>
-                        ? never
-                        : K
-                      : K
-                    : K]: Jsonify<T[K]>;
-                }
-              : T;
+export type StepReturn<T> = Jsonify<T>;
 
 // ── Events ───────────────────────────────────────────────────────────────────
 
@@ -181,8 +154,9 @@ export interface StepTools {
   ): Promise<TFn extends InngestFunction<any, infer H, any, any, any, any> ? Jsonify<Awaited<ReturnType<H>>> : any>;
   fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
   ai: {
-    infer(id: string, opts: Record<string, any>): Promise<any>;
-    wrap<T>(id: string, fn: (...args: any[]) => Promise<T> | T, ...args: any[]): Promise<Awaited<T>>;
+    /** Runs a client-side provider callback once per durable step. */
+    infer<T>(id: string, opts: { run: () => T | Promise<T> }): Promise<StepReturn<Awaited<T>>>;
+    wrap<T>(id: string, fn: (...args: any[]) => Promise<T> | T, ...args: any[]): Promise<StepReturn<Awaited<T>>>;
   };
 }
 
@@ -318,6 +292,8 @@ export interface FunctionRunTransformOutputArgs {
 }
 
 export interface MiddlewareRunHooks<TCtx extends Record<string, any> = Record<string, any>> {
+  /** @internal */
+  stepCodec?: import("./step.js").StepCodec;
   transformInput?: (
     args: FunctionRunTransformInputArgs
   ) =>
@@ -418,10 +394,10 @@ export type MergeCtx<Base, Ext> = Omit<Base, keyof Ext> & Ext;
 // ── Handler & Helper Type Utilities (Matching Inngest v3 Public Surface) ─────
 
 export type Handler<
-  TEvent extends EventPayload = EventPayload,
-  TExtra extends Record<string, any> = {},
-  TOutput = any,
-> = (args: MergeCtx<BaseHandlerCtx<TEvent>, TExtra>) => Promise<TOutput> | TOutput;
+  TClient extends Inngest.Any = Inngest.Any,
+  TTriggers extends TriggersFromClient<TClient> = TriggersFromClient<TClient>,
+  TOverrides extends Record<string, unknown> = {},
+> = (ctx: MergeCtx<GetFunctionInput<TClient, TTriggers>, TOverrides>) => unknown;
 
 export namespace Handler {
   export type Any = (args: any) => any;
@@ -434,7 +410,7 @@ export type GetEvents<
   ? TEvents
   : Record<string, EventPayload>;
 
-export type GetStepTools<TClient = any> = StepTools;
+export type GetStepTools<TClient = any, TTrigger extends string = string> = StepTools;
 
 export type GetFunctionInput<
   TClient,
@@ -464,7 +440,7 @@ export type GetFunctionOutput<TFn> = TFn extends InngestFunction<
   : never;
 
 export type IncomingOp = Record<string, any>;
-export type TriggersFromClient<TClient = any> = string;
+export type TriggersFromClient<TClient = any> = keyof GetEvents<TClient> & string;
 export type BaseContext<TClient = any, TTriggers = any> = BaseHandlerCtx<EventPayload>;
 
 export type ClientOptions<

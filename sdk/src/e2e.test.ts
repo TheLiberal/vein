@@ -60,6 +60,11 @@ const multiStepFn = vein.createFunction(
   { id: "multi-step", name: "Multi Step Pipeline", retries: 1 },
   { event: "test/multi-step" },
   async ({ event, step, traceTag }) => {
+    const [data, error] = await Promise.all([
+      step.run("data-object", async () => { await Bun.sleep(45); return { data: 123 }; }),
+      step.run("error-object", () => ({ error: "none" })),
+    ]);
+    if (data.data !== 123 || error.error !== "none") throw new Error("step envelope lost");
     const a = await step.run("step-one", async () => {
       step1Executions.push(event.data.orderId);
       return { doubled: event.data.n * 2, tag: traceTag };
@@ -150,6 +155,7 @@ const nonRetriableFn = vein.createFunction(
   },
   { event: "test/fatal" },
   async () => {
+    await Bun.sleep(45);
     throw new NonRetriableError("Invalid input — do not retry");
   }
 );
@@ -234,6 +240,7 @@ beforeAll(async () => {
 
   // Start the app HTTP server with Vein SDK `serve(...)`
   const handler = serve({
+    streaming: "force",
     client: vein,
     functions: [
       multiStepFn,

@@ -65,7 +65,7 @@ export class StepInterrupt extends Error {
   public readonly opcodes: StepOpcode[];
   public readonly noRetry: boolean;
 
-  constructor(opcodes: StepOpcode[], noRetry = false) {
+  constructor(opcodes: StepOpcode[], noRetry = false, public readonly retryAfter?: string) {
     super("__VEIN_STEP_INTERRUPT__");
     this.name = "StepInterrupt";
     this.opcodes = opcodes;
@@ -81,3 +81,23 @@ export const internalEvents = {
   FunctionInvoked: "inngest/function.invoked",
   ScheduledTimer: "inngest/scheduled.timer",
 } as const;
+
+export function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
+  if (retryAfter instanceof Date) {
+    return String(Math.max(1, Math.ceil((retryAfter.getTime() - Date.now()) / 1000)));
+  }
+  if (typeof retryAfter === "number") {
+    return String(Math.max(1, Math.ceil(retryAfter)));
+  }
+  const m = String(retryAfter).trim().match(/^(\d+)(ms|s|m|h|d)?$/);
+  if (m) {
+    const n = Number(m[1]);
+    const unit = m[2] ?? "s";
+    if (unit === "ms") return String(Math.max(1, Math.ceil(n / 1000)));
+    if (unit === "s") return String(n);
+    if (unit === "m") return String(n * 60);
+    if (unit === "h") return String(n * 3600);
+    if (unit === "d") return String(n * 86400);
+  }
+  return "60";
+}

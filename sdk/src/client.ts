@@ -1,3 +1,4 @@
+import { initializeMiddleware } from "./middleware.js";
 import { InngestFunction } from "./function.js";
 import type { InngestMiddleware } from "./middleware.js";
 import type {
@@ -21,21 +22,29 @@ const defaultLogger: Logger = {
   debug: (...args) => console.debug(...args),
 };
 
-export class EventSchemas {
-  public fromRecord<T extends Record<string, any>>(): EventsFromRecord<T> {
-    return {} as EventsFromRecord<T>;
+type ZodData<T> = T extends { data: infer D } ? ZodData<D>
+  : T extends { _output: infer U } ? U : unknown;
+
+export class EventSchemas<S extends Record<string, EventPayload> = {}> {
+  declare readonly __events: S;
+
+  public fromRecord<T extends Record<string, any>>() {
+    return new EventSchemas<S & EventsFromRecord<T>>();
   }
 
-  public fromZod<T extends Record<string, any>>(_schemas: T): Record<string, EventPayload> {
-    return {} as Record<string, EventPayload>;
+  public fromZod<T extends Record<string, any>>(_schemas: T) {
+    return new EventSchemas<S & {
+      [K in keyof T & string]: EventPayload<ZodData<T[K]>> & { name: K }
+    }>();
   }
 
-  public fromUnion<T extends EventPayload>(): Record<string, T> {
-    return {} as Record<string, T>;
+  public fromUnion<T extends EventPayload>() {
+    return new EventSchemas<S & { [K in T["name"]]: Extract<T, { name: K }> }>();
   }
 }
 
 type TriggerEvent<TTrigger, TEvents extends Record<string, EventPayload>> =
+  TTrigger extends readonly (infer U)[] ? TriggerEvent<U, TEvents> :
   TTrigger extends { event: infer E extends string }
     ? E extends keyof TEvents
       ? TEvents[E]
@@ -58,7 +67,7 @@ export class Inngest<
   private baseUrl: string;
   private readonly fetchImpl: typeof globalThis.fetch;
 
-  constructor(opts: ClientOptions<TMiddleware, any>) {
+  constructor(opts: ClientOptions<TMiddleware, EventSchemas<TEvents> | TEvents>) {
     this.id = opts.id;
     this.name = opts.name ?? opts.id;
     this.appVersion = opts.appVersion;
@@ -101,7 +110,7 @@ export class Inngest<
   }
 
   public createFunction<
-    TTrigger extends TriggerOptions | readonly TriggerOptions[],
+    const TTrigger extends TriggerOptions | readonly TriggerOptions[],
     THandler extends (
       ctx: MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>
     ) => any,
@@ -148,6 +157,11 @@ export class Inngest<
   public async send(
     payload: EventPayload | EventPayload[]
   ): Promise<{ ids: string[] }> {
+    return this.sendWithTransport(payload, this.fetchImpl);
+  }
+
+  /** @internal Shared with the in-memory test transport. */
+  public async sendWithTransport(payload: EventPayload | EventPayload[], transport: typeof globalThis.fetch = this.fetchImpl, fn?: InngestFunction.Any) {
     let payloads: EventPayload[] = Array.isArray(payload)
       ? payload.map((p) => ({ ...p }))
       : [{ ...payload }];
@@ -157,8 +171,9 @@ export class Inngest<
       Awaited<ReturnType<NonNullable<Awaited<ReturnType<InngestMiddleware.Any["init"]>>["onSendEvent"]>>>
     > = [];
 
-    for (const mw of this.middleware) {
-      const reg = await mw.init({ client: this });
+    const registrations = await initializeMiddleware({ client: this });
+    const scoped = fn ? await initializeMiddleware({ client: this, fn }) : [];
+    for (const reg of [...registrations, ...scoped]) {
       if (reg.onSendEvent) {
         const hooks = await reg.onSendEvent();
         initializedSendHooks.push(hooks);
@@ -172,7 +187,7 @@ export class Inngest<
     }
 
     const url = `${this.baseUrl}/e/${encodeURIComponent(this.eventKey || "local")}`;
-    const res = await this.fetchImpl(url, {
+    const res = await transport(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -234,7 +249,7 @@ export class Inngest<
 
     const normalizedResult = { ...result, ids };
 
-    for (const hooks of initializedSendHooks) {
+    for (const hooks of initializedSendHooks.reverse()) {
       if (hooks.transformOutput) {
         await hooks.transformOutput({ result: normalizedResult });
       }

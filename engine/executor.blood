@@ -177,7 +177,7 @@ priv fn parse_opcode(obj: std.json.Value, now: i64) -> StepOpcode {
     if kind.is_empty() || id.trim().is_empty() { return .Malformed("missing op or id") }
     if kind == "Step" || kind == "StepRun" {
         let value = obj.get("data") ?? std.json.Value.Null
-        return .Step { id, data: "$value" }
+        return .Step { id, data: "{\"data\":$value}" }
     }
     if kind == "StepError" {
         let err = obj.get("error") ?? std.json.Value.Null
@@ -387,7 +387,8 @@ priv fn build_run_request(
             .with_header("X-Inngest-Run-Id", run.id.clone())?
             .with_header("X-Inngest-Attempt", "${run.attempt}")?
             .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
-            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 800_000 })
+            // The SDK buffers until it knows the turn status. Allow the full turn before first byte.
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 800_000, idle_ms: 800_000, total_ms: 800_000 })
         let r2 = if use_proxy {
             r.with_header("X-Vein-Target-Url", invoke_url)?
         } else {

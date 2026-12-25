@@ -124,7 +124,7 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
           return opResponse({ op: "Sleep", id: "nap", opts: { duration: "2s" } });
         }
         if ("charge" in body.steps) {
-          return Response.json({ done: true, charge: body.steps.charge });
+          return Response.json({ done: true, charge: body.steps.charge.data });
         }
         chargeInvocations++;
         concurrent++;
@@ -558,7 +558,7 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
             { status: 206, headers: { "Content-Type": "application/json" } }
           );
         }
-        return Response.json({ a: body.steps["step-a"], attemptSeen });
+        return Response.json({ a: body.steps["step-a"].data, attemptSeen });
       },
     });
     cleanupServers.push(app);
@@ -732,7 +732,7 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
             { status: 206, headers: { "Content-Type": "application/json" } }
           );
         }
-        return Response.json({ charge: body.steps.charge });
+        return Response.json({ charge: body.steps.charge.data });
       },
     });
     cleanupServers.push(app);
@@ -1003,7 +1003,7 @@ test("Connect requires admin auth and rejects missing, stale and duplicate gener
   })).status).toBe(200);
   const second: any = await (await post("poll", poll)).json();
   expect(second.runs[0].claimGen).toBeGreaterThan(claimGen);
-  expect(second.runs[0].payload.steps.a).toBe(1);
+  expect(second.runs[0].payload.steps.a).toEqual({ data: 1 });
   expect((await post("ack", { ...ack, claimGen })).status).toBe(409);
   const fresh = { ...ack, claimGen: second.runs[0].claimGen };
   expect((await post("ack", fresh)).status).toBe(200);

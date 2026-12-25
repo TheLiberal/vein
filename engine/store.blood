@@ -1450,7 +1450,7 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
             eval_expr_bool(if_expr, orig_val, .Some(canonical_val.clone()))
         }
         if matched {
-            let updated_steps = merge_step_json(steps_json, step_id, canonical.clone())
+            let updated_steps = merge_step_json(steps_json, step_id, "{\"data\":$canonical}")
             let up_p: Vec<bsqlite.OwnedVal> = [txt(updated_steps), num(ts_now), txt(run_id)]
             let _ = s.db.exec_params("UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING'", up_p.view_of())?
             let del_p: Vec<bsqlite.OwnedVal> = [txt(waiter_id)]
@@ -1834,7 +1834,7 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
         let steps_json = cell_str(exp_rs, i, 3)
         let rstatus = cell_str(exp_rs, i, 4)
         if rstatus == "WAITING" {
-            let next_steps = merge_step_json(steps_json, sid, "null")
+            let next_steps = merge_step_json(steps_json, sid, "{\"data\":null}")
             let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(ts_now), txt(rid)]
             let _ = s.db.exec_params("UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING'", up.view_of())?
         }
@@ -2548,7 +2548,7 @@ pub fn Store.save_step_and_requeue(mut s: Store, run_id: str, claim_gen: i64, st
     let rs = s.db.query_params("SELECT steps_json FROM runs WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?", q.view_of())?
     if rs.rows.len() == 0 { return false }
     let steps_json = cell_str(rs, 0, 0)
-    let next_steps = merge_step_json(steps_json, step_id, step_val_json)
+    let next_steps = merge_step_json(steps_json, step_id, "{\"data\":$step_val_json}")
     let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(ts_now), txt(run_id), num(claim_gen)]
     let changed = s.db.exec_params(
         "UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ?, claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",
@@ -2563,7 +2563,7 @@ pub fn Store.sleep_run_with_steps(mut s: Store, run_id: str, claim_gen: i64, cur
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let next_steps = merge_step_json(cur_steps_json, step_id, "null")
+    let next_steps = merge_step_json(cur_steps_json, step_id, "{\"data\":null}")
     let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(wake_at_ms), txt(run_id), num(claim_gen)]
     let changed = s.db.exec_params(
         "UPDATE runs SET steps_json = ?, status = 'SLEEPING', run_after_ms = ?, claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",

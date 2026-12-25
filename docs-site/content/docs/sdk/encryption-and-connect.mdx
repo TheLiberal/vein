@@ -1,6 +1,6 @@
 ---
 title: E2E Encryption & Persistent Workers
-description: Keep SQLite WAL and R2 backups ciphertext-only with @vein-dev/sdk/encryption (AES-256-GCM), and run private VPC workers without public HTTP endpoints using connect().
+description: Encrypt event data and durable step results with @vein-dev/sdk/encryption (AES-256-GCM), and run private VPC workers without public HTTP endpoints using connect().
 ---
 
 Vein ships two enterprise-grade SDK modules out of the box with zero external dependencies:
@@ -12,9 +12,9 @@ Vein ships two enterprise-grade SDK modules out of the box with zero external de
 
 ## End-to-End Encryption (`@vein-dev/sdk/encryption`)
 
-For HIPAA, SOC 2, PCI, or privacy-sensitive workloads, `encryptionMiddleware` encrypts every `event.data` payload on your application servers using WebCrypto **AES-256-GCM** with a fresh random 96-bit IV per event **before** it leaves your app.
+`encryptionMiddleware` encrypts event data and SDK-produced `StepRun` results on your application servers using WebCrypto **AES-256-GCM** with a fresh random 96-bit IV for each value.
 
-The Vein Blood engine, its SQLite WAL file, Inspector UI, and Litestream S3/R2 backups **only ever see opaque ciphertext envelopes**:
+The engine stores these values in ciphertext envelopes. Metadata, errors and final function outputs remain visible.
 
 ```json
 {
@@ -42,18 +42,24 @@ export const vein = new Inngest({
   id: "hipaa-app",
   middleware: [
     encryptionMiddleware({
-      // Accepts a 64-char hex string, Uint8Array (32 bytes), or passphrase string
+      // Accepts a 64-char hex string, Uint8Array (32 bytes), or standard base64 encoding of 32 bytes
       key: process.env.VEIN_ENCRYPTION_KEY!,
     }),
   ],
 });
 ```
 
-### How It Works (`sdk/src/encryption.ts`)
+### How it works
 
-- **`onSendEvent.transformInput`:** Intercepts every `vein.send(...)` and `step.sendEvent(...)` payload, encrypts `payload.data` with AES-256-GCM, and replaces it with `{ __vein_enc_v1: true, iv, ct }`.
-- **`onFunctionRun.transformInput`:** Automatically detects `{ __vein_enc_v1: true }` on `ctx.event.data` and every item in `ctx.events`, decrypts them in memory inside your worker, and passes the plaintext `event` to your function handler.
-- **Zero-Trust Storage:** Even if someone obtains a full copy of `vein.db` or your R2 WAL archive, event payloads remain cryptographically unreadable without `VEIN_ENCRYPTION_KEY`.
+Use the same random key on producers and consumers. Empty keys, passphrases and keys of the wrong length are rejected.
+
+- `vein.send` and `step.sendEvent` bind encrypted data to the event name and unique event ID. The SDK generates an ID if needed. Multiple functions can consume the same event.
+- Workers authenticate each event and batch member before calling the handler, and authenticate wait results before returning them. Missing markers, malformed payloads and authentication failures stop processing.
+- Step results bind to the function, run and step ID. Replaying a result in another step or run fails authentication.
+
+Encrypted workflows require encrypted events. Engine-generated cron and failure events, including `onFailure`, lack encrypted input. Use a separate client for these handlers. Encrypted `step.invoke` is unsupported.
+
+Drain active workflows before upgrading the engine and SDK together. Legacy ciphertext lacks the authenticated context required by this release.
 
 <Callout type="warn">
   Because `event.data` is encrypted before reaching the Blood engine, engine-side CEL expressions referencing `event.data.*` (such as `concurrency.key` or `waitForEvent.if`) cannot inspect encrypted fields. Route unencrypted correlation IDs via top-level `event.id` or `event.user` when combining E2E encryption with CEL expressions.
