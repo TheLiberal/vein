@@ -27,8 +27,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             arch: x86_64
+            docker_arch: amd64
           - os: ubuntu-24.04-arm
             arch: aarch64
+            docker_arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -61,6 +63,33 @@ jobs:
           cd sdk && bun install && bun test
           cd ../cli && bun install && bun test
           cd .. && bun test --timeout 15000 bench/chaos-kill9.test.ts
+      - name: Smoke-test Docker runtime image (${{ matrix.docker_arch }})
+        run: |
+          set -euo pipefail
+          docker build \
+            -f deploy/Dockerfile \
+            --build-arg TARGETARCH=${{ matrix.docker_arch }} \
+            --build-arg BIN_PATH=bin/vein \
+            -t vein-ci-smoke:${{ matrix.docker_arch }} \
+            .
+          docker run --rm --entrypoint litestream vein-ci-smoke:${{ matrix.docker_arch }} version
+          cid=$(docker run -d -p 18288:8288 \
+            -e VEIN_SIGNING_KEY=smoke-sign-key \
+            -e VEIN_EVENT_KEY=smoke-event-key \
+            -e VEIN_ADMIN_TOKEN=smoke-admin-token \
+            vein-ci-smoke:${{ matrix.docker_arch }})
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if body=$(curl --max-time 2 -fsS http://127.0.0.1:18288/healthz 2>/dev/null) \
+               && printf '%s\n' "$body" | jq -e '.status == "ok" and .engine == "vein"' >/dev/null; then
+              printf '%s\n' "$body"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Container failed healthz smoke test" >&2
+          docker logs "$cid" >&2 || true
+          exit 1
       - name: Upload Linux binary artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

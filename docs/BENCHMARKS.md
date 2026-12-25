@@ -24,9 +24,9 @@ Reproducible via `bun bench/tsc-bench.ts`:
 | `tsconfig.tsc.json` (cold `tsrs --checkers 1`, all 620 fns) | 9.37s | **9.48s** | **0 errors** |
 | `served-functions.test.ts` (620-function manifest & runtime test) | 6/6 pass | **6/6 pass** | **100% drop-in parity** |
 
-## 3. Blood Engine Runtime & Concurrency Load Benchmarks
+## 3. Blood Engine Runtime & Concurrency Load Benchmarks (macOS Apple Silicon, `synchronous=NORMAL` default)
 
-Reproducible via `bun bench/concurrency-bench.ts` (4× dedicated kqueue/epoll `http.Client.Reactor` dispatchers):
+Measured locally on **Apple Silicon (macOS, `kqueue`, APFS, default `synchronous=NORMAL`)** — reproducible via `bun bench/concurrency-bench.ts` (4× dedicated kqueue/epoll `http.Client.Reactor` dispatchers):
 
 | Metric | Vein `v0.2.0` (Blood + `bsqlite` WAL) |
 |---|---|
@@ -38,21 +38,27 @@ Reproducible via `bun bench/concurrency-bench.ts` (4× dedicated kqueue/epoll `h
 | **Full E2E Suite (9 durable workflows)** | **2.46s** (9/9 pass) |
 | **MCP Server Tool Round-Trip (`vein mcp`)** | **1.10 ms** |
 
-## 4. Linux ARM64 (`epoll` + ext4 `synchronous=FULL`) Production Verification
+## 4. Linux ARM64 (`epoll` + ext4) Verification (OrbStack VM)
 
-Measured in an Ubuntu 24.04 Noble `aarch64` OrbStack VM (`Linux 7.2.12-orbstack`, Blood `0.0.22 --release`, native **7.7 MB** ELF binary on ext4):
+Measured in an **Ubuntu 24.04 Noble `aarch64` OrbStack VM on Apple Silicon** (`Linux 7.2.12-orbstack`, Blood `0.0.22 --release`, native **7.7 MB** ELF binary on ext4). The soak and `kill -9` suites run with `--sync-mode full` (`synchronous=FULL`); `bench/concurrency-bench.ts` runs with the engine's default `synchronous=NORMAL`.
+
+> **Durability & Measurement Notes:**
+> - The `kill -9` (`SIGKILL`) chaos suite verifies **OS process crash recovery** (SQLite WAL recovery + stale-lease reclamation when reopening the same local disk). Because the OS page cache survives `SIGKILL`, this does **not** test power-loss `fsync` durability, storage controller flush correctness, or off-host backup/failover recovery.
+> - The 60s soak (`bench/linux-soak.ts`) is a **paced load test** at **200 runs/s offered load** (`50` runs every `250 ms`), not a peak saturation benchmark — hence the measured **198.0 runs/sec** tracks the offered rate rather than engine ceiling. Completion counts are recorded inside the SDK handler before final engine commit.
 
 | Benchmark | Command | Measured Result |
 |---|---|---|
 | **SDK E2E + v0.3 Parity Suite** | `cd sdk && bun test` | **16/16 pass** in **3.39s** |
-| **600-Concurrent Slow Burst** | `bun bench/concurrency-bench.ts` | **600/600** in **1,907 ms** (`54 ms` ingest, **24.3 MB RSS**, baseline **11.4 MB**) |
-| **5,000 Sleeping Functions** | `bun bench/concurrency-bench.ts` | **772 ms** ingest, **41.7 MB total RSS** |
-| **`kill -9` Crash-Recovery Chaos (`sync=FULL`)** | `15× bun test bench/chaos-kill9.test.ts` | **15/15 pass (600/600 workflows recovered, 0 lost, 0 duplicate step-1, ~350 ms/run)** |
-| **60s Sustained Multi-Step Soak (`sync=FULL`)** | `bun bench/linux-soak.ts` | **11,900/11,900 runs (23,800 steps)** at **198.0 runs/sec** (**0 failed**) |
-| **Soak Tail Latency (2-step durable)** | `bun bench/linux-soak.ts` | **p50 = 98 ms · p95 = 208 ms · p99 = 249 ms · max = 265 ms** (zero GC spikes) |
+| **600-Concurrent Slow Burst (`sync=NORMAL`)** | `bun bench/concurrency-bench.ts` | **600/600** in **1,907 ms** (`54 ms` ingest, **24.3 MB RSS**, baseline **11.4 MB**) |
+| **5,000 Sleeping Functions (`sync=NORMAL`)** | `bun bench/concurrency-bench.ts` | **772 ms** ingest, **41.7 MB total RSS** |
+| **`kill -9` OS Process Crash-Recovery Chaos (`sync=FULL`, historical `v0.4.0` run)** | `15× bun test bench/chaos-kill9.test.ts` | **15/15 pass (600/600 workflows recovered, 0 lost, ~350 ms/run)** *(test subsequently hardened to assert `total step-1 invocations == distinct IDs` and verify `RUNNING` stale-lease reclamation)* |
+| **60s Paced Multi-Step Soak (`200 runs/s` offered, `sync=FULL`)** | `bun bench/linux-soak.ts` | **11,900/11,900 runs (23,800 steps)** at **198.0 runs/sec** (**0 failed**) |
+| **Soak Tail Latency (2-step durable, `200 runs/s` offered)** | `bun bench/linux-soak.ts` | **p50 = 98 ms · p95 = 208 ms · p99 = 249 ms · max = 265 ms** (zero GC spikes) |
 | **Soak Stability (`VmRSS`, FDs, WAL)** | `/proc/$PID/{status,fd}` + ext4 | **VmRSS flat 37.4→39.1 MB**, **FDs flat at 222**, **WAL auto-checkpointed to 696 KB** |
 
-## 5. Engine Performance Hillclimb (`v0.4.1`, `synchronous=FULL`)
+## 5. Engine Performance Hillclimb (`v0.4.1`, macOS Apple Silicon, `synchronous=FULL`)
+
+Measured locally on **Apple Silicon (macOS, `kqueue`, APFS, loopback HTTP, `synchronous=FULL`)** — separate from the paced `200 runs/s` Linux ARM64 OrbStack VM soak in Section 4 (`198.0 runs/s`). These numbers represent single-node loopback throughput and latency on local developer hardware, not multi-tenant cloud or cross-network SLOs.
 
 Optimizations landed without sacrificing a single feature or durability guarantee:
 - `function_events` B-tree index (`(env, event_name)`) replacing full `functions` table scans on ingest
