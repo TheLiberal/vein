@@ -157,7 +157,9 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
           const value = await decode();
           return () => resolve(value);
         } catch (error) {
-          if (!disposed) {
+          // Protocol errors belong to the awaiting handler. Authentication and
+          // malformed-envelope failures must abort even when the handler catches.
+          if (!(error instanceof StepError) && !disposed) {
             disposed = true;
             rejectTurn(error);
           }
@@ -182,11 +184,18 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     const entry = ctx.memoizedSteps[id];
     if (entry && typeof entry === "object" && Object.keys(entry).length === 1) {
       if (Object.hasOwn(entry, "data")) return entry.data;
-      if (Object.hasOwn(entry, "error")) {
-        throw new StepError(entry.error?.message ?? "Step failed", id, entry.error);
+      if (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string") {
+        throw new StepError(entry.error.message, id, entry.error);
       }
     }
     throw new NonRetriableError(`Invalid step envelope for ${id}`);
+  }
+
+  function replaySleep(id: string) {
+    const validate = () => {
+      if (unwrapMemoized(id) !== null) throw new NonRetriableError("Invalid sleep result");
+    };
+    return codec ? replay(async () => validate()) : validate();
   }
 
   const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
@@ -221,7 +230,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
-      if (hasMemoized(id)) { unwrapMemoized(id); return; }
+      if (hasMemoized(id)) return replaySleep(id);
 
       pendingOpcodes.push({
         op: "Sleep",
@@ -237,7 +246,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
-      if (hasMemoized(id)) { unwrapMemoized(id); return; }
+      if (hasMemoized(id)) return replaySleep(id);
 
       const iso =
         time instanceof Date

@@ -471,3 +471,45 @@ test("empty retry messages still yield valid StepError opcodes", async () => {
   expect(res.headers.get("retry-after")).toBe("2");
   expect((await res.json())[0].error.message).toBe("RetryAfterError");
 });
+
+test("encrypted replay keeps protocol StepError catchable and rejects malformed envelopes", async () => {
+  let event: any;
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await client.send({ name: "start", data: {} });
+  const steps = { a: { error: { name: "Error", message: "boom" } } };
+  for (const parallel of [false, true]) {
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+      const handled = step.run("a", () => 1).catch(error => error.name);
+      return parallel ? Promise.all([step.sleep("b", "7d"), handled]) : handled;
+    });
+    const { POST } = serve({ client, functions: [fn] });
+    const res = await POST(post(event, steps));
+    expect(res.status).toBe(parallel ? 206 : 200);
+    if (!parallel) expect(await res.json()).toBe("StepError");
+    expect((await POST(post(event, { a: { error: "bad" } }))).status).toBe(400);
+    expect((await POST(post(event, { a: { data: {} } }))).status).toBe(400);
+  }
+  let effects = 0;
+  for (const until of [false, true]) {
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => Promise.all([
+      step.sleep("control", "7d"),
+      step.run("effect", () => ++effects),
+      (async () => {
+        if (until) await step.sleepUntil("a", 0);
+        else await step.sleep("a", "1s");
+        await step.run("c", () => 1);
+      })(),
+    ]));
+    const { POST } = serve({ client, functions: [fn] });
+    const res = await POST(post(event, { a: { data: null }, c: { data: {} } }));
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+    expect(effects).toBe(0);
+  }
+});
