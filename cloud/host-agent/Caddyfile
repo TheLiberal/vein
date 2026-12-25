@@ -4,7 +4,7 @@
  servers {
   timeouts {
    read_body 5s
-   write 15s
+   write 315s
   }
  }
 }
@@ -18,7 +18,7 @@
    header_up X-Slot {remote_host}
    transport http {
     dial_timeout 2s
-    response_header_timeout 12s
+    response_header_timeout 305s
    }
   }
  }

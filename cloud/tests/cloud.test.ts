@@ -16,10 +16,17 @@ beforeAll(async () => {
   await db.query(
     "insert into accounts values('one',2900),('two',5800),('billing',0)",
   );
-  s = new Service(db, uuid(), signer, {
-    iad: "https://iad.test",
-    ohio: "https://ohio.test",
-  });
+  s = new Service(
+    db,
+    uuid(),
+    signer,
+    {
+      iad: "https://iad.test",
+      ohio: "https://ohio.test",
+    },
+    254,
+    true,
+  );
 }, 30000);
 test("concurrent holds, stable operation, no overspend", async () => {
   const op = uuid();
@@ -75,13 +82,19 @@ test("signed webhook retries credit one session only", async () => {
   const stripe = new Stripe("sk_test_" + uuid()),
     secret = uuid(),
     billing = new Billing(s, stripe, secret);
-  await s.db.query("insert into checkout values('cs_demo','billing',2900)");
+  const op = uuid();
+  await s.db.query(
+    "insert into checkout(owner,cents,operation) values('billing',2900,$1)",
+    [op],
+  );
   const payload = JSON.stringify({
     type: "checkout.session.completed",
     livemode: false,
     data: {
       object: {
         id: "cs_demo",
+        payment_intent: "pi_test",
+        metadata: { vein_operation: op },
         mode: "payment",
         currency: "usd",
         amount_total: 2900,
@@ -106,6 +119,36 @@ test("signed webhook retries credit one session only", async () => {
     (await s.db.query("select balance from accounts where id='billing'"))[0]
       .balance,
   ).toBe(2900);
+  for (const [type, amount, status, balance] of [
+    ["charge.dispute.created", 2900, "needs_response", 0],
+    ["charge.dispute.closed", 2900, "won", 2900],
+    ["charge.refunded", 400, "succeeded", 2500],
+  ] as const) {
+    const payload = JSON.stringify({
+      id: uuid(),
+      type,
+      livemode: false,
+      data: {
+        object: {
+          payment_intent: "pi_test",
+          currency: "usd",
+          amount,
+          status,
+          ...(type === "charge.refunded" ? { amount_refunded: amount } : {}),
+        },
+      },
+    });
+    const sig = await stripe.webhooks.generateTestHeaderStringAsync({
+      payload,
+      secret,
+    });
+    await billing.fulfill(payload, sig);
+    await billing.fulfill(payload, sig);
+    expect(
+      (await s.db.query("select balance from accounts where id='billing'"))[0]
+        .balance,
+    ).toBe(balance);
+  }
 });
 test("lease cannot resurrect after expiry", () => {
   let time = 0;
@@ -161,4 +204,79 @@ test("failed journal invalidation cannot report a successful revocation", async 
   await expect(
     verify(await s.snapshot(tenant.id), uuid(), signer),
   ).rejects.toThrow();
+});
+test("an unstarted cell expires and releases funds only once", async () => {
+  const service = new Service(s.db, uuid(), uuid(), {
+    iad: "https://iad.test",
+  });
+  await s.db.query("insert into accounts values('new',2900)");
+  const { tenant } = await service.provision("new", "north", uuid());
+  await expect(service.changeKey("new", tenant)).rejects.toMatchObject({
+    status: 425,
+  });
+  await s.db.query(
+    "update tenants set reserved_at=now()-interval '20 minutes' where id=$1",
+    [tenant],
+  );
+  await service.releaseExpired();
+  await service.releaseExpired();
+  expect(
+    (await s.db.query("select balance from accounts where id='new'"))[0]
+      .balance,
+  ).toBe(2900);
+  await expect(
+    service.heartbeat(tenant, "iad", 1, uuid()),
+  ).rejects.toMatchObject({ status: 404 });
+});
+import { ingest } from "../edge-gateway/direct";
+import { sealEventKey, digest } from "../route";
+import type { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+test("Ohio fallback journals before dispatch, stops on journal failure", async () => {
+  const initial = process.env.ROUTE_SECRET;
+  try {
+    process.env.ROUTE_SECRET = signer;
+    const tenant = uuid(),
+      raw = await sealEventKey(tenant + "." + "1".repeat(64), signer);
+    const req = () =>
+      new Request("https://direct.test/e/" + raw, {
+        method: "POST",
+        body: JSON.stringify([{ name: "created", id: "order-1" }]),
+      });
+    const lookup = async () => ({
+      tenant,
+      epoch: 1,
+      version: 2,
+      keys: [await digest(raw)],
+      expires: Date.now() + 10000,
+      origin: "https://origin.test",
+    });
+    const calls: string[] = [];
+    const client = {
+      send: async () => {
+        calls.push("write");
+      },
+    } as unknown as DynamoDBClient;
+    const send = async () => {
+      calls.push("send");
+    };
+    const response = await ingest(req(), client, lookup, send);
+    expect(response.status).toBe(200);
+    expect(calls).toEqual(["write", "send"]);
+    await expect(
+      ingest(
+        req(),
+        {
+          send: async () => {
+            throw Error("offline");
+          },
+        } as unknown as DynamoDBClient,
+        lookup,
+        send,
+      ),
+    ).rejects.toThrow("offline");
+    expect(calls).toHaveLength(2);
+  } finally {
+    if (initial === undefined) delete process.env.ROUTE_SECRET;
+    else process.env.ROUTE_SECRET = initial;
+  }
 });

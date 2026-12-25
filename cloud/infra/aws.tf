@@ -115,11 +115,16 @@ resource "aws_instance" "standby" {
   subnet_id                   = aws_subnet.cloud.id
   associate_public_ip_address = true
   vpc_security_group_ids      = [aws_security_group.standby.id]
+  root_block_device { encrypted = true }
+  iam_instance_profile = aws_iam_instance_profile.standby.name
+  user_data            = "#!/bin/sh\nset -eu\nsystemctl enable --now vein-cloud-host.service vein-cloud-direct.service\n"
   metadata_options { http_tokens = "required" }
   tags = { Name = "vein-cloud-standby" }
   lifecycle { prevent_destroy = true }
 }
 resource "aws_lb" "direct" {
+  enable_deletion_protection = true
+  lifecycle { prevent_destroy = true }
   name               = "vein-cloud-direct"
   load_balancer_type = "network"
   subnets            = [aws_subnet.cloud.id]
@@ -146,4 +151,77 @@ resource "aws_lb_listener" "direct" {
     type             = "forward"
     target_group_arn = aws_lb_target_group.direct.arn
   }
+}
+
+resource "aws_dynamodb_table" "journal" {
+  name         = "vein-cloud-journal"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "tenant"
+  range_key    = "id"
+  attribute {
+    name = "tenant"
+    type = "S"
+  }
+  attribute {
+    name = "id"
+    type = "S"
+  }
+  deletion_protection_enabled = true
+  point_in_time_recovery { enabled = true }
+  lifecycle { prevent_destroy = true }
+}
+resource "aws_iam_role" "standby" {
+  name               = "vein-cloud-standby"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }] })
+}
+resource "aws_iam_role_policy" "journal" {
+  name   = "vein-cloud-journal"
+  role   = aws_iam_role.standby.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:Query"], Resource = aws_dynamodb_table.journal.arn }] })
+}
+resource "aws_iam_instance_profile" "standby" {
+  name = "vein-cloud-standby"
+  role = aws_iam_role.standby.name
+}
+resource "aws_s3_bucket_server_side_encryption_configuration" "vault" {
+  provider = aws.vault
+  bucket   = aws_s3_bucket.vault.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
+  }
+}
+resource "aws_s3_bucket_policy" "tls" {
+  provider = aws.vault
+  bucket   = aws_s3_bucket.vault.id
+  policy   = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Deny", Principal = "*", Action = "s3:*", Resource = [aws_s3_bucket.vault.arn, "${aws_s3_bucket.vault.arn}/*"], Condition = { Bool = { "aws:SecureTransport" = "false" } } }] })
+}
+variable "vault_principals" {
+  type = object({ shipper = string, restore = string })
+  validation {
+    condition     = var.vault_principals.shipper != var.vault_principals.restore && alltrue([for arn in var.vault_principals : can(regex("^arn:aws:iam::[0-9]{12}:role/vein-cloud-[A-Za-z0-9-]+$", arn))])
+    error_message = "Separate Vein Cloud operator roles are required."
+  }
+}
+resource "aws_iam_role" "vault" {
+  provider           = aws.vault
+  for_each           = var.vault_principals
+  name               = "vein-cloud-${each.key}"
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { AWS = each.value }, Action = "sts:AssumeRole" }] })
+  lifecycle {
+    precondition {
+      condition     = startswith(each.value, "arn:aws:iam::${var.accounts.cloud}:role/vein-cloud-")
+      error_message = "Principal must belong to the isolated cloud member."
+    }
+  }
+}
+resource "aws_iam_role_policy_attachment" "shipper" {
+  provider   = aws.vault
+  role       = aws_iam_role.vault["shipper"].name
+  policy_arn = aws_iam_policy.shipper.arn
+}
+resource "aws_iam_role_policy" "restore" {
+  provider = aws.vault
+  name     = "vein-cloud-vault-read"
+  role     = aws_iam_role.vault["restore"].name
+  policy   = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.vault.arn }, { Effect = "Allow", Action = "s3:GetObject", Resource = "${aws_s3_bucket.vault.arn}/tenants/*" }] })
 }

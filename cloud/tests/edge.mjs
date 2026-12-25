@@ -1,9 +1,9 @@
 import { Miniflare, Response } from "miniflare";
-import { sign, digest } from "../route.ts";
+import { sign, digest, sealEventKey } from "../route.ts";
 import assert from "node:assert/strict";
 const tenant = crypto.randomUUID(),
-  key = tenant + "." + "a".repeat(64),
-  secret = crypto.randomUUID();
+  secret = crypto.randomUUID(),
+  key = await sealEventKey(tenant + "." + "a".repeat(64), secret);
 let epoch = 1,
   keys = [await digest(key)],
   version = 1;
@@ -38,9 +38,11 @@ const mf = new Miniflare({
       req.headers.get("x-vein-cell-epoch"),
       (await req.json()).id,
     ]);
+    if (received.at(-1)[1] === "poison")
+      return new Response(null, { status: 400 });
     if (epoch === 1) {
       epoch = 2;
-      return new Response(null, { status: 421 });
+      return new Response(null, { status: 412 });
     }
     return new Response(null, { status: 200 });
   },
@@ -62,6 +64,10 @@ async function wait(count) {
 try {
   const path = "e/" + key,
     body = [{ name: "created", id: "order-1" }];
+  assert.equal(
+    await send(path.slice(0, -2) + (path.endsWith("aa") ? "bb" : "aa"), body),
+    401,
+  );
   assert.equal(await send(path, body), 202);
   await wait(2);
   assert.deepEqual(received, [
@@ -72,6 +78,15 @@ try {
   assert.equal(await send(path, [{ name: "changed", id: "order-1" }]), 409);
   assert.equal(await send("replay", { tenant, after: 0 }), 200);
   await wait(3);
+  assert.equal(
+    await send(path, [
+      { name: "reject", id: "poison" },
+      { name: "created", id: "after" },
+    ]),
+    202,
+  );
+  await wait(5);
+  assert.equal(received.at(-1)[1], "after");
   keys = [];
   version++;
   assert.equal(await send("invalidate", { tenant, version }), 200);

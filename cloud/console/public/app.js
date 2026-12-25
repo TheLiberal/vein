@@ -27,6 +27,7 @@ async function api(path, body = {}) {
         401: "Check your organization token.",
         402: "Top up your balance before provisioning.",
         409: "That name is already in use.",
+        425: "Wait for the cell to become active before creating a key.",
       }[res.status] ?? "Could not confirm the change. Refresh and retry.",
     );
   return res.json();
@@ -40,12 +41,13 @@ function modal(title, content, action, submit) {
   const button = $("footer button:last-child");
   button.hidden = !action;
   button.textContent = action;
+  const op = operation();
   dialog.showModal();
   form.onsubmit = async (e) => {
     e.preventDefault();
     button.disabled = true;
     try {
-      const result = await submit(new FormData(form));
+      const result = await submit(new FormData(form), op);
       dialog.close();
       await load();
       if (result?.key)
@@ -128,7 +130,11 @@ function render() {
         .map(
           (l) =>
             '<p class="row">' +
-            (l.cents > 0 ? "Top-up" : "Cell reservation") +
+            ({
+              reserve: "Cell reservation",
+              release: "Reservation released",
+              adjust: "Payment adjustment",
+            }[l.kind] ?? "Top-up") +
             " · " +
             new Date(l.created_at).toLocaleString() +
             "<code>" +
@@ -142,10 +148,10 @@ function render() {
         "Top up credits",
         '<label>Amount<select name="amount"><option value="2900">$29</option><option value="5800">$58</option><option value="14500">$145</option></select></label>',
         local ? "Simulate payment" : "Open Checkout",
-        (f) =>
+        (f, operation) =>
           api("checkout", {
             cents: Number(f.get("amount")),
-            operation: operation(),
+            operation,
           }),
       );
   } else if (page === "keys") {
@@ -229,8 +235,7 @@ function render() {
           money(balance) +
           " balance.</p>",
         "Reserve $29",
-        (f) =>
-          api("provision", { name: f.get("name"), operation: operation() }),
+        (f, operation) => api("provision", { name: f.get("name"), operation }),
       );
   }
   if ($("main select"))

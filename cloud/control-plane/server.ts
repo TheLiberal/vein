@@ -14,7 +14,21 @@ const service = new Service(
   dev ? uuid() : env("ROOT_SECRET"),
   dev ? uuid() : env("ROUTE_SECRET"),
   dev ? { iad: "https://example.invalid" } : JSON.parse(env("HOSTS")),
+  dev ? 254 : Number(env("POOL_SLOTS")),
+  dev,
 );
+requireThat(
+  Number.isInteger(service.slots) && service.slots >= 1 && service.slots <= 254,
+  500,
+);
+if (!dev)
+  setInterval(
+    () =>
+      service
+        .releaseExpired()
+        .catch(() => console.error("Reservation reconciliation failed")),
+    60000,
+  );
 const orgs = new Map<string, string>(
   dev ? [] : Object.entries(JSON.parse(env("ORG_DIGESTS"))),
 );
@@ -22,18 +36,26 @@ const machines = new Map<string, string>(
   dev ? [] : Object.entries(JSON.parse(env("HOST_DIGESTS"))),
 );
 const edge = dev ? uuid() : env("EDGE_TOKEN");
+const mirrorToken = dev ? uuid() : env("MIRROR_TOKEN");
 const operator = dev ? uuid() : env("OPERATOR_TOKEN");
 requireThat(
-  edge.length >= 32 && operator.length >= 32 && edge !== operator,
+  [edge, operator, mirrorToken].every((t) => t.length >= 32) &&
+    new Set([edge, operator, mirrorToken, service.root, service.signer])
+      .size === 5,
   500,
 );
-const billing = dev
-  ? null
-  : await Billing.connect(
-      service,
-      env("STRIPE_SECRET_KEY"),
-      env("STRIPE_WEBHOOK_SECRET"),
-    );
+// A Stripe outage must never prevent an authority restart.
+let connection: Promise<Billing> | undefined;
+function billing() {
+  return (connection ??= Billing.connect(
+    service,
+    env("STRIPE_SECRET_KEY"),
+    env("STRIPE_WEBHOOK_SECRET"),
+  ).catch(() => {
+    connection = undefined;
+    throw new Response(null, { status: 503 });
+  }));
+}
 if (dev) await db.query("insert into accounts values('studio',5800)");
 const json = Response.json;
 async function api(req: Request) {
@@ -52,11 +74,10 @@ async function api(req: Request) {
     );
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
   requireThat(req.method === "POST", 405);
-  if (path === "/stripe" && billing) {
-    await billing.fulfill(
-      await req.text(),
-      req.headers.get("stripe-signature") ?? "",
-    );
+  if (path === "/stripe" && !dev) {
+    await (
+      await billing()
+    ).fulfill(await req.text(), req.headers.get("stripe-signature") ?? "");
     return json({});
   }
   requireThat(req.headers.get("content-type") === "application/json", 415);
@@ -66,16 +87,18 @@ async function api(req: Request) {
   const hash = await digest(token);
   const b = (await req.json()) as any;
   requireThat(b && typeof b === "object", 400);
-  if (path === "/route" && token === edge)
+  if (!["/overview", "/checkout", "/provision", "/assignments"].includes(path))
+    requireThat(isId(b.id), 400);
+  if (path === "/route" && hash === (await digest(edge)))
     return json({ token: await service.snapshot(b.id) });
-  if (path === "/promote" && token === operator)
+  if (path === "/promote" && hash === (await digest(operator)))
     return json({
       epoch: await service.promote(b.id, b.epoch, b.host, b.version),
     });
   if (
     !dev &&
     path === "/backup" &&
-    token === env("MIRROR_TOKEN") &&
+    hash === (await digest(mirrorToken)) &&
     token.length >= 32
   ) {
     requireThat(
@@ -105,7 +128,9 @@ async function api(req: Request) {
     return json({});
   }
   if (host && path === "/heartbeat")
-    return json(await service.heartbeat(b.id, host, b.epoch, b.session));
+    return json(
+      await service.heartbeat(b.id, host, b.epoch, b.session, b.ready === true),
+    );
   const owner = dev ? "studio" : orgs.get(hash);
   requireThat(owner, 401);
   switch (path) {
@@ -128,7 +153,7 @@ async function api(req: Request) {
           [owner],
         ),
         ledger: await db.query(
-          "select cents,created_at from billing_ledger where owner=$1 order by created_at desc limit 20",
+          "select cents,created_at,split_part(reference,':',1) kind from billing_ledger where owner=$1 order by created_at desc limit 20",
           [owner],
         ),
       });
@@ -161,7 +186,8 @@ async function api(req: Request) {
       const r = await fetch(origin + "/sync/" + b.id, {
         method: "POST",
         headers: {
-          authorization: "Bearer " + service.derive("admin:" + b.id),
+          authorization:
+            "Bearer " + service.derive("admin:" + cell.epoch + ":" + b.id),
           "X-Vein-Cell-Epoch": String(cell.epoch),
           "Content-Type": "application/json",
         },
@@ -200,8 +226,10 @@ async function api(req: Request) {
         [2900, 5800, 14500].includes(b.cents) && isId(b.operation),
         400,
       );
-      if (billing)
-        return json(await billing.create(owner, b.cents, b.operation));
+      if (!dev)
+        return json(
+          await (await billing()).create(owner, b.cents, b.operation),
+        );
       await service.credit(owner, b.cents, "demo:" + b.operation);
       return json({});
     default:

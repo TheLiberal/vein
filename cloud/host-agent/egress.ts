@@ -54,7 +54,7 @@ export async function forward(req: Request) {
         agent: false,
         minVersion: "TLSv1.3",
         rejectUnauthorized: true,
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(req.method === "POST" ? 300000 : 10000),
       },
       (res) => {
         const status = res.statusCode ?? 502;
@@ -78,15 +78,19 @@ export async function forward(req: Request) {
           for (const k of [
             "content-type",
             "x-vein-ownership-proof",
+            "x-inngest-no-retry",
             "x-inngest-signature",
             "retry-after",
           ])
             if (res.headers[k]) h.set(k, String(res.headers[k]));
           resolve(
-            new Response(status === 204 ? null : Buffer.concat(chunks), {
-              status,
-              headers: h,
-            }),
+            new Response(
+              [204, 205, 304].includes(status) ? null : Buffer.concat(chunks),
+              {
+                status,
+                headers: h,
+              },
+            ),
           );
         });
       },

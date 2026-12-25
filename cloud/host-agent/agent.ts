@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdir, chown } from "node:fs/promises";
 import { prefix, inspect } from "./backup";
+import { digest } from "../route";
 import { uuid } from "../control-plane/service";
 export class Lease {
   deadline = 0;
@@ -42,26 +43,59 @@ type Cell = {
   lease: Lease;
   event: string;
   admin: string;
+  version: number;
+  file: string;
 };
 const cells = new Map<string, Cell>();
-async function run(id: string, epoch: number, slot: number) {
+async function credentials(path: string) {
+  if (!process.env.GRANT_URL) return JSON.parse(env("REPLICAS"))[path];
+  const url = new URL(env("GRANT_URL"));
+  if (url.protocol !== "https:") throw Error();
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer " + env("GRANT_TOKEN"),
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ prefix: path }),
+    redirect: "error",
+    signal: AbortSignal.timeout(2500),
+  });
+  if (!res.ok) throw Error();
+  const grant = (await res.json()) as any;
+  if (grant.prefix !== path) throw Error();
+  return grant;
+}
+async function run(
+  id: string,
+  epoch: number,
+  slot: number,
+  acquired: () => void,
+) {
   const path = prefix(id, epoch);
   const dir = "/var/lib/vein-cloud/" + path;
   const file = dir + "vein.db";
-  const replicaEnv = JSON.parse(env("REPLICAS"))[path];
+  const replicaEnv = await credentials(path);
   if (!replicaEnv?.AWS_ACCESS_KEY_ID || !replicaEnv.AWS_SECRET_ACCESS_KEY)
     throw Error("missing epoch credentials");
   if (epoch > 1 && !(await Bun.file(file).exists()))
     throw Error("restore required");
   const session = uuid(),
     lease = new Lease();
+  let ready = false;
   const heartbeat = async () => {
     const sent = performance.now();
-    const grant = await rpc("heartbeat", { id, epoch, session });
+    const grant = await rpc("heartbeat", { id, epoch, session, ready });
+    if (!Number.isSafeInteger(grant.version) || grant.epoch !== epoch)
+      throw Error("bad grant");
     lease.renew(sent);
+    const cell = cells.get(id);
+    if (cell?.lease === lease)
+      cell.version = Math.max(cell.version, grant.version);
     return grant;
   };
   const grant = await heartbeat();
+  acquired();
   const uid = 60000 + slot;
   await mkdir(dir, { recursive: true, mode: 0o700 });
   if (!(await Bun.file(file).exists())) {
@@ -87,7 +121,7 @@ async function run(id: string, epoch: number, slot: number) {
     VEIN_LEASE_TTL_MS: "3000",
     VEIN_OUTBOUND_PROXY: gateway + ":9090",
   };
-  await heartbeat();
+  const latest = await heartbeat();
   const replica = Bun.spawn(
     ["litestream", "replicate", "-config", import.meta.dir + "/litestream.yml"],
     {
@@ -112,6 +146,8 @@ async function run(id: string, epoch: number, slot: number) {
     lease,
     event: grant.event,
     admin: grant.admin,
+    version: latest.version,
+    file,
   });
   const unit = "vein-cloud-" + id + "-" + epoch;
   try {
@@ -163,6 +199,13 @@ async function run(id: string, epoch: number, slot: number) {
       await Bun.sleep(2000);
       if (!lease.active()) break;
       try {
+        if (!ready) {
+          const health = await fetch(
+            "http://10.77." + slot + ".2:8288/healthz",
+            { signal: AbortSignal.timeout(1000), redirect: "error" },
+          );
+          ready = health.ok;
+        }
         await heartbeat();
       } catch {
         /* Local lease expires independently. */
@@ -208,14 +251,19 @@ if (import.meta.main) {
       if (
         req.method !== "POST" ||
         (!sync && path !== "/ingest/" + id) ||
-        req.headers.get("authorization") !==
-          "Bearer " + (sync ? cell.admin : token)
+        (await digest(req.headers.get("authorization") ?? "")) !==
+          (await digest("Bearer " + (sync ? cell.admin : token)))
       )
         return new Response(null, { status: 403 });
       if (req.headers.get("x-vein-cell-epoch") !== String(epoch))
         return new Response(null, { status: 421 });
       const data = await req.arrayBuffer();
       if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
+      if (
+        !sync &&
+        req.headers.get("x-vein-credential-version") !== String(cell.version)
+      )
+        return new Response(null, { status: 412 });
       const r = await fetch(
         "http://" + ip + ":8288" + (sync ? "/api/v1/apps/sync" : "/e/" + event),
         {
@@ -230,6 +278,32 @@ if (import.meta.main) {
           signal: AbortSignal.timeout(sync ? 14000 : 2500),
         },
       );
+      const seq = Number(req.headers.get("x-vein-journal-seq"));
+      if (
+        !sync &&
+        r.ok &&
+        Number.isSafeInteger(seq) &&
+        seq > 0 &&
+        leaseStillHeld(cell)
+      ) {
+        const db = new Database(cell.file, { readwrite: true, create: false });
+        try {
+          db.run("pragma wal_autocheckpoint=0");
+          db.run(
+            "create table if not exists cloud_replay(seq integer primary key)",
+          );
+          db.run(
+            "insert or ignore into cloud_replay select ? where ?=coalesce((select max(seq) from cloud_replay),0)+1",
+            [seq, seq],
+          );
+          db.run(
+            "delete from cloud_replay where seq<? and exists(select 1 from cloud_replay where seq=?)",
+            [seq, seq],
+          );
+        } finally {
+          db.close();
+        }
+      }
       return new Response(null, { status: r.status });
     },
   });
@@ -242,7 +316,7 @@ if (import.meta.main) {
       if (
         started.has(key) ||
         cells.has(tenant) ||
-        !JSON.parse(env("REPLICAS"))[key]
+        (!process.env.GRANT_URL && !JSON.parse(env("REPLICAS"))[key])
       )
         continue;
       let slot = 1;
@@ -250,9 +324,15 @@ if (import.meta.main) {
       if (slot > slots) break;
       started.add(key);
       used.add(slot);
-      run(tenant, epoch, slot)
+      let claimed = false;
+      run(tenant, epoch, slot, () => {
+        claimed = true;
+      })
         .catch(() => console.error("Fenced", tenant, epoch))
-        .finally(() => used.delete(slot));
+        .finally(() => {
+          used.delete(slot);
+          if (!claimed) started.delete(key);
+        });
     }
     await Bun.sleep(3000);
   }

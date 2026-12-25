@@ -41,6 +41,9 @@ test("Litestream restores the highest common-lineage txid and rejects foreign da
     const out = new Database(best.file, { readwrite: true, create: false });
     expect(out.query("select * from changes").values()).toEqual([[42]]);
     out.close();
+    const [tail] = await readdir(root + "/r2/ltx/0");
+    await Bun.write(root + "/r2/ltx/0/" + tail, "corrupt");
+    await expect(choose(root, id, lineage)).rejects.toThrow();
     await expect(choose(root, crypto.randomUUID(), lineage)).rejects.toThrow();
   } finally {
     p.kill();
@@ -82,4 +85,42 @@ test("two LTX segments make one append and failure never advances the checkpoint
   expect(await mirror(source, vault, path, db)).toBeFalse();
   expect(writes).toBe(2);
   db.close();
+});
+
+import { stage } from "../host-agent/backup";
+test("large snapshots survive bounded vault part uploads", async () => {
+  const root = await mkdtemp(tmpdir() + "/vein-parts-");
+  const path = prefix(crypto.randomUUID(), 1),
+    name = "ltx/9/0000000000000001-0000000000000001.ltx";
+  const payload = new Uint8Array(16 * 1024 * 1024 + 4).fill(17);
+  const items = new Map<string, Blob>();
+  const source = {
+    list: async () => ({
+      contents: [{ key: path + name, eTag: "first", size: payload.length }],
+    }),
+    file: () => new Blob([payload]),
+  } as unknown as Bun.S3Client;
+  const vault = {
+    write: async (key: string, data: ArrayBuffer | string) => {
+      items.set(key, new Blob([data]));
+    },
+    list: async () => ({
+      contents: Array.from(items.keys(), (key) => ({ key })),
+    }),
+    file: (key: string) => items.get(key),
+  } as unknown as Bun.S3Client;
+  const db = new Database(":memory:");
+  try {
+    await mirror(source, vault, path, db);
+    expect(items.size).toBe(3);
+    await stage(source, vault, path, root);
+    expect(
+      Buffer.from(await Bun.file(root + "/vault/" + name).arrayBuffer()).equals(
+        payload,
+      ),
+    ).toBeTrue();
+  } finally {
+    db.close();
+    await rm(root, { recursive: true });
+  }
 });

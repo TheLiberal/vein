@@ -7,6 +7,7 @@
     "test:edge": "bun build edge-gateway/worker.ts --outdir dist --target browser && node tests/edge.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1197.0",
     "@electric-sql/pglite": "^0.6.4",
     "ipaddr.js": "^2.5.0",
     "postgres": "^4.3.0",

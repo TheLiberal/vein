@@ -1,5 +1,5 @@
 import Stripe from "stripe";
-import { Service, requireThat } from "./service";
+import { Service, requireThat, isId } from "./service";
 export const sandbox = "acct_1UpTw1EZjd1wk0xc";
 export class Billing {
   constructor(
@@ -17,6 +17,12 @@ export class Billing {
     return new Billing(service, stripe, webhook);
   }
   async create(owner: string, cents: number, operation: string) {
+    requireThat(isId(operation), 400);
+    const [order] = await this.service.db.query(
+      "insert into checkout(owner,operation,cents) values($1,$2,$3) on conflict(owner,operation) do update set owner=excluded.owner returning cents,id",
+      [owner, operation, cents],
+    );
+    requireThat(order.cents === cents);
     const url = "https://app.vein.run/";
     const session = await this.stripe.checkout.sessions.create(
       {
@@ -25,6 +31,7 @@ export class Billing {
         cancel_url: url + "#billing",
         payment_method_types: ["card"],
         client_reference_id: owner,
+        metadata: { vein_operation: operation },
         line_items: [
           {
             quantity: 1,
@@ -39,9 +46,13 @@ export class Billing {
       { idempotencyKey: "vein-cloud:" + owner + ":" + operation },
     );
     requireThat(!session.livemode && session.url);
-    await this.service.db.query(
-      "insert into checkout values($1,$2,$3) on conflict do nothing",
-      [session.id, owner, cents],
+    requireThat(
+      (
+        await this.service.db.query(
+          "update checkout set id=$1 where owner=$2 and operation=$3 and (id is null or id=$1) returning id",
+          [session.id, owner, operation],
+        )
+      ).length,
     );
     return { url: session.url };
   }
@@ -60,22 +71,93 @@ export class Billing {
       !event.livemode && (!event.account || event.account === sandbox),
       400,
     );
-    if (event.type !== "checkout.session.completed") return;
+    if (
+      event.type === "charge.refunded" ||
+      event.type === "charge.dispute.created" ||
+      event.type === "charge.dispute.closed"
+    ) {
+      const charge = event.data.object;
+      const intent = charge.payment_intent;
+      requireThat(typeof intent === "string" && charge.currency === "usd", 400);
+      await this.service.db.transaction(async (q) => {
+        const [row] = await q(
+          "select * from checkout where intent=$1 for update",
+          [intent],
+        );
+        requireThat(row, 503);
+        const refunded =
+          "amount_refunded" in charge
+            ? Math.max(row.refunded, charge.amount_refunded)
+            : row.refunded;
+        const closed = row.closed || event.type === "charge.dispute.closed";
+        const disputed =
+          event.type === "charge.dispute.closed" &&
+          "status" in charge &&
+          charge.status === "won"
+            ? 0
+            : event.type === "charge.dispute.created" && !row.closed
+              ? charge.amount
+              : event.type === "charge.dispute.closed"
+                ? charge.amount
+                : row.disputed;
+        const delta =
+          Math.min(row.cents, row.refunded + row.disputed) -
+          Math.min(row.cents, refunded + disputed);
+        await q(
+          "update checkout set refunded=$2,disputed=$3,closed=$4 where intent=$1",
+          [intent, refunded, disputed, closed],
+        );
+        if (!delta) return;
+        await q("insert into billing_ledger values($1,$2,$3)", [
+          "adjust:" + event.id,
+          row.owner,
+          delta,
+        ]);
+        await q("update accounts set balance=balance+$1 where id=$2", [
+          delta,
+          row.owner,
+        ]);
+      });
+      return;
+    }
+    if (
+      event.type !== "checkout.session.completed" &&
+      event.type !== "checkout.session.async_payment_succeeded"
+    )
+      return;
     const s = event.data.object;
-    const [row] = await this.service.db.query(
-      "select * from checkout where id=$1",
-      [s.id],
-    );
+    if (s.payment_status !== "paid") return;
+    const operation = s.metadata?.vein_operation;
     requireThat(
-      row &&
+      operation &&
+        isId(operation) &&
         s.mode === "payment" &&
-        s.payment_status === "paid" &&
         s.currency === "usd" &&
-        s.amount_total === row.cents &&
-        row.owner === s.client_reference_id &&
-        !s.livemode,
+        !s.livemode &&
+        typeof s.payment_intent === "string",
       400,
     );
-    await this.service.credit(row.owner, row.cents, "stripe:" + s.id);
+    await this.service.db.transaction(async (q) => {
+      const [row] = await q(
+        "update checkout set id=$1,intent=$2 where owner=$3 and operation=$4 and cents=$5 and (id is null or id=$1) and (intent is null or intent=$2) returning owner,cents",
+        [
+          s.id,
+          s.payment_intent,
+          s.client_reference_id,
+          operation,
+          s.amount_total,
+        ],
+      );
+      requireThat(row, 400);
+      const posted = await q(
+        "insert into billing_ledger values($1,$2,$3) on conflict do nothing returning reference",
+        ["stripe:" + s.id, row.owner, row.cents],
+      );
+      if (posted.length)
+        await q("update accounts set balance=balance+$2 where id=$1", [
+          row.owner,
+          row.cents,
+        ]);
+    });
   }
 }

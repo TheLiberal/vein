@@ -33,11 +33,16 @@ if (process.argv[2] === "restore") {
   );
 } else {
   const db = new Database(required("CHECKPOINT"), { create: true });
+  const endpoint = new URL("/backup", required("DIRECTORY"));
+  if (endpoint.protocol !== "https:") throw Error("HTTPS required");
+  let failures = 0,
+    unreported = false;
   for (;;) {
     const start = Date.now();
     try {
-      if (await mirror(r2, vault, path, db)) {
-        const res = await fetch(new URL("/backup", required("DIRECTORY")), {
+      if (await mirror(r2, vault, path, db)) unreported = true;
+      if (unreported) {
+        const res = await fetch(endpoint, {
           method: "POST",
           headers: {
             authorization: "Bearer " + required("MIRROR_TOKEN"),
@@ -48,9 +53,12 @@ if (process.argv[2] === "restore") {
           signal: AbortSignal.timeout(3000),
         });
         if (!res.ok) throw Error();
+        unreported = false;
       }
+      failures = 0;
     } catch {
       console.error("Mirror or backup report failed", id, epoch);
+      if (++failures >= 3) throw Error("Mirror unhealthy");
     }
     await Bun.sleep(Math.max(1000, 60000 - (Date.now() - start)));
   }

@@ -1,5 +1,13 @@
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, writeFile, link, rm } from "node:fs/promises";
+import {
+  readdir,
+  appendFile,
+  mkdir,
+  mkdtemp,
+  writeFile,
+  link,
+  rm,
+} from "node:fs/promises";
 import { isId } from "../control-plane/service";
 export function prefix(id: string, epoch: number) {
   if (!isId(id) || !Number.isSafeInteger(epoch) || epoch < 1)
@@ -24,9 +32,29 @@ export async function mirror(
   checkpoint.run(
     "create table if not exists copies(name text primary key,etag text)",
   );
-  const files: Record<string, string> = {};
-  const copied: { key: string; eTag?: string }[] = [];
-  let bytes = 0;
+  const limit = 16 * 1024 * 1024;
+  let files: Record<string, string> = {},
+    bytes = 0,
+    wrote = false;
+  const copied: { key: string; eTag: string }[] = [];
+  async function store(bundle: object) {
+    await vault.write(
+      path + Date.now() + "-" + crypto.randomUUID() + ".json",
+      JSON.stringify({ path, ...bundle }),
+    );
+    wrote = true;
+  }
+  async function flush() {
+    if (!copied.length) return;
+    await store({ files });
+    checkpoint.transaction(() => {
+      for (const obj of copied)
+        checkpoint.run("insert into copies values(?,?)", [obj.key, obj.eTag]);
+    })();
+    copied.length = 0;
+    files = {};
+    bytes = 0;
+  }
   for await (const obj of list(r2, path)) {
     const name = obj.key.slice(path.length);
     if (!segment.test(name)) continue;
@@ -38,23 +66,37 @@ export async function mirror(
       continue;
     }
     if (!obj.eTag || !obj.size) throw Error("missing metadata");
+    if (bytes + obj.size > limit) await flush();
+    const source = r2.file(obj.key);
+    if (obj.size > limit) {
+      const parts: string[] = [];
+      for (let offset = 0; offset < obj.size; offset += limit) {
+        const part = path + crypto.randomUUID() + ".part";
+        const chunk = await source
+          .slice(offset, Math.min(offset + limit, obj.size))
+          .arrayBuffer();
+        if (chunk.byteLength !== Math.min(limit, obj.size - offset))
+          throw Error("short segment");
+        await vault.write(part, chunk);
+        parts.push(part);
+      }
+      await store({ name, parts, size: obj.size });
+      checkpoint.run("insert into copies values(?,?)", [obj.key, obj.eTag]);
+      continue;
+    }
+    const data = await source.arrayBuffer();
+    if (data.byteLength !== obj.size) throw Error("short segment");
+    files[name] = Buffer.from(data).toString("base64");
     bytes += obj.size;
-    if (bytes > 128 * 1024 * 1024) throw Error("mirror capacity exceeded");
-    files[name] = Buffer.from(await r2.file(obj.key).arrayBuffer()).toString(
-      "base64",
-    );
-    copied.push(obj);
+    copied.push({ key: obj.key, eTag: obj.eTag });
   }
-  if (!copied.length) return false;
-  await vault.write(
-    path + Date.now() + "-" + crypto.randomUUID() + ".json",
-    JSON.stringify({ path, files }),
-  );
-  checkpoint.transaction(() => {
-    for (const obj of copied)
-      checkpoint.run("insert into copies values(?,?)", [obj.key, obj.eTag!]);
-  })();
-  return true;
+  await flush();
+  return wrote;
+}
+async function hash(file: string) {
+  const h = new Bun.CryptoHasher("sha256");
+  for await (const chunk of Bun.file(file).stream()) h.update(chunk);
+  return h.digest("hex");
 }
 export function inspect(file: string, id: string, lineage: string) {
   const db = new Database(file, { readwrite: true, create: false });
@@ -92,8 +134,35 @@ export async function stage(
       await save("r2", name, Buffer.from(await r2.file(obj.key).arrayBuffer()));
   }
   for await (const obj of list(vault, path)) {
+    if (obj.key.endsWith(".part")) continue;
     const bundle = await vault.file(obj.key).json();
     if (bundle.path !== path) throw Error("foreign bundle");
+    if (bundle.parts) {
+      if (!segment.test(bundle.name) || !Array.isArray(bundle.parts))
+        throw Error("invalid manifest");
+      const file = dir + "/vault/" + bundle.name,
+        tmp = file + "." + crypto.randomUUID();
+      await mkdir(file.slice(0, file.lastIndexOf("/")), { recursive: true });
+      for (const part of bundle.parts) {
+        if (
+          !part.startsWith(path) ||
+          !isId(part.slice(path.length, -5)) ||
+          !part.endsWith(".part")
+        )
+          throw Error("foreign part");
+        await appendFile(
+          tmp,
+          new Uint8Array(await vault.file(part).arrayBuffer()),
+        );
+      }
+      if (Bun.file(tmp).size !== bundle.size) throw Error("missing parts");
+      if (await Bun.file(file).exists()) {
+        if ((await hash(file)) !== (await hash(tmp)))
+          throw Error("conflicting segment");
+      } else await link(tmp, file);
+      await rm(tmp);
+      continue;
+    }
     for (const [name, data] of Object.entries(bundle.files))
       await save("vault", name, Buffer.from(String(data), "base64"));
   }
@@ -134,22 +203,18 @@ export async function candidate(
   return { dir, file, txid: latest as string };
 }
 export async function choose(dir: string, id: string, lineage: string) {
-  const results = await Promise.allSettled(
-    ["r2", "vault"].map((s) => candidate(dir + "/" + s, id, lineage)),
-  );
-  const valid = results
-    .flatMap((r) => (r.status === "fulfilled" ? [r.value] : []))
-    .sort((a, b) => a.txid.localeCompare(b.txid));
+  const sources = await readdir(dir);
+  const valid = [];
+  for (const name of ["r2", "vault"]) {
+    if (sources.includes(name))
+      valid.push(await candidate(dir + "/" + name, id, lineage));
+  }
+  valid.sort((a, b) => a.txid.localeCompare(b.txid));
   const best = valid.at(-1);
   if (!best) throw Error("no valid restore");
   if (valid.length === 2) {
     const older = valid[0];
     const overlap = await candidate(best.dir, id, lineage, older.txid);
-    const hash = async (file: string) => {
-      const h = new Bun.CryptoHasher("sha256");
-      for await (const chunk of Bun.file(file).stream()) h.update(chunk);
-      return h.digest("hex");
-    };
     if ((await hash(overlap.file)) !== (await hash(older.file)))
       throw Error("divergent history");
   }
@@ -163,6 +228,9 @@ export async function restore(
   lineage: string,
   destination: string,
 ) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"])
+    if (await Bun.file(destination + suffix).exists())
+      throw Error("unclean destination");
   const dir = await mkdtemp(destination + ".restore-");
   try {
     await stage(r2, vault, prefix(id, epoch), dir);

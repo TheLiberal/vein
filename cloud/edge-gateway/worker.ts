@@ -2,7 +2,7 @@ import type {
   DurableObjectNamespace,
   DurableObjectState,
 } from "@cloudflare/workers-types";
-import { digest, verify, type Route } from "../route";
+import { digest, verify, validEventKey, type Route } from "../route";
 interface Env {
   JOURNAL: DurableObjectNamespace;
   DIRECTORY: string;
@@ -38,12 +38,15 @@ export default {
     } catch (e) {
       return e instanceof Response ? e : fail(400);
     }
-    const internal = path === "/invalidate" || path === "/replay";
-    const match = path.match(/^\/e\/([a-f0-9-]{36})\.([a-f0-9]{64})$/);
+    const internal = ["/invalidate", "/replay", "/status"].includes(path);
+    const match = path.match(
+      /^\/e\/([a-f0-9-]{36})\.([a-f0-9]{64})\.([a-f0-9]{64})$/,
+    );
     if (
       internal
         ? !env.EDGE_TOKEN ||
-          req.headers.get("authorization") !== "Bearer " + env.EDGE_TOKEN
+          (await digest(req.headers.get("authorization") ?? "")) !==
+            (await digest("Bearer " + env.EDGE_TOKEN))
         : !match
     )
       return fail(401);
@@ -53,6 +56,15 @@ export default {
       !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(tenant)
     )
       return fail(400);
+    if (
+      !internal &&
+      !(await validEventKey(
+        tenant + "." + match![2],
+        match![3],
+        env.ROUTE_SECRET,
+      ))
+    )
+      return fail(401);
     const payload = internal
       ? data
       : {
@@ -76,13 +88,14 @@ export async function deliver(
   try {
     result = await send(route);
   } catch {
-    return (await send(await refresh())).ok;
+    return send(await refresh());
   }
-  if ([409, 421, 503].includes(result.status))
+  if ([409, 412, 421, 503].includes(result.status))
     result = await send(await refresh());
-  return result.ok;
+  return result;
 }
 export class Journal {
+  private lastMiss = 0;
   private queue = Promise.resolve();
   private get storage() {
     return this.state.storage;
@@ -111,7 +124,18 @@ export class Journal {
         if (!token) continue;
         try {
           const r = await verify(token, tenant, this.env.ROUTE_SECRET);
-          if (r.version >= floor) return r;
+          if (r.version >= floor) {
+            if (
+              r.expires - Date.now() < 10000 &&
+              Date.now() - this.lastMiss > 2000
+            ) {
+              this.lastMiss = Date.now();
+              this.state.waitUntil(
+                this.serial(() => this.route(tenant, true)).catch(() => {}),
+              );
+            }
+            return r;
+          }
         } catch {}
       }
     }
@@ -152,6 +176,14 @@ export class Journal {
         );
         return Response.json({});
       }
+      if (path === "/status")
+        return Response.json(
+          sql
+            .exec(
+              "select delivered,count(*) as total,min(seq) as first,max(seq) as last from events group by delivered",
+            )
+            .toArray(),
+        );
       if (path === "/replay") {
         if (!Number.isSafeInteger(after) || after < 0) return fail(400);
         await this.storage.setAlarm(Date.now() + 100);
@@ -160,7 +192,10 @@ export class Journal {
         return Response.json({});
       }
       let route = await this.route(tenant, false, token);
-      if (!route.keys.includes(key)) route = await this.route(tenant, true);
+      if (!route.keys.includes(key) && Date.now() - this.lastMiss > 1000) {
+        this.lastMiss = Date.now();
+        route = await this.route(tenant, true);
+      }
       if (!route.keys.includes(key)) return fail(401);
       if (route.expires <= Date.now()) return fail(503);
       if (!events.length || events.length > 64) return fail(400);
@@ -214,7 +249,7 @@ export class Journal {
       const generation = await this.storage.get<string>("generation");
       let route = await this.serial(() => this.route(tenant));
       for (const row of batch) {
-        const ok = await deliver(
+        const result = await deliver(
           route,
           async () =>
             (route = await this.serial(() => this.route(tenant, true))),
@@ -225,17 +260,21 @@ export class Journal {
               headers: {
                 authorization: "Bearer " + this.env.CELL_TOKEN,
                 "X-Vein-Cell-Epoch": String(r.epoch),
+                "X-Vein-Credential-Version": String(r.version),
+                "X-Vein-Journal-Seq": String(row.seq),
                 "content-type": "application/json",
               },
               body: String(row.body),
               signal: AbortSignal.timeout(3000),
             }),
         );
-        if (
-          !ok ||
-          generation !== (await this.storage.get<string>("generation"))
-        )
+        if (generation !== (await this.storage.get<string>("generation")))
           return;
+        if (!result.ok) {
+          if (![400, 413, 422].includes(result.status)) return;
+          sql.exec("update events set delivered=-1 where seq=?", row.seq);
+          continue;
+        }
         sql.exec("update events set delivered=1 where seq=?", row.seq);
       }
       await this.storage.setAlarm(Date.now() + 10);

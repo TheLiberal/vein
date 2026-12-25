@@ -3,7 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
-tofu init -lockfile=readonly
+[[ ${VEIN_STATE_BUCKET:?} =~ ^vein-cloud-state-[0-9]{12}$ ]]
+account=${VEIN_STATE_BUCKET##*-}
+[[ $account != 553906650682 ]]
+tofu init -lockfile=readonly -backend-config="bucket=$VEIN_STATE_BUCKET" -backend-config="allowed_account_ids=[\"$account\"]"
 plan=$(mktemp -d)
 trap 'rm -rf "$plan"' EXIT
 tofu plan -input=false -out="$plan/new.plan"

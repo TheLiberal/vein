@@ -64,3 +64,27 @@ export async function verify(
     throw Error("invalid route");
   return r;
 }
+
+// Reject fabricated credentials before instantiating a per-tenant object.
+export async function sealEventKey(raw: string, secret: string) {
+  const tag = await crypto.subtle.sign(
+    "HMAC",
+    await key(secret),
+    bytes.encode("ingest:" + raw),
+  );
+  return (
+    raw +
+    "." +
+    Array.from(new Uint8Array(tag), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("")
+  );
+}
+export async function validEventKey(raw: string, mac: string, secret: string) {
+  return crypto.subtle.verify(
+    "HMAC",
+    await key(secret),
+    Uint8Array.from(mac.match(/../g) ?? [], (x) => parseInt(x, 16)),
+    bytes.encode("ingest:" + raw),
+  );
+}

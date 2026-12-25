@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { DB, Query } from "./db";
-import { digest, sign } from "../route";
+import { digest, sign, sealEventKey } from "../route";
 export function requireThat(ok: unknown, status = 409): asserts ok {
   if (!ok) throw new Response(null, { status });
 }
@@ -14,6 +14,8 @@ export class Service {
     readonly root: string,
     readonly signer: string,
     readonly hosts: Record<string, string>,
+    readonly slots = 254,
+    readonly simulate = false,
   ) {
     requireThat(
       root.length >= 32 && signer.length >= 32 && root !== signer && hosts.iad,
@@ -51,7 +53,7 @@ export class Service {
         [owner, operation],
       );
       if (prior) {
-        requireThat(prior.name === name);
+        requireThat(prior.name === name && prior.reservation !== "released");
         return prior.id;
       }
       requireThat(
@@ -63,6 +65,11 @@ export class Service {
         ).length,
         402,
       );
+      await q("select pg_advisory_xact_lock(779103)");
+      const [pool] = await q(
+        "select count(*) used from cell_placement p join epochs e using(tenant,epoch) where host='iad'",
+      );
+      requireThat(Number(pool.used) < this.slots, 503);
       const id = uuid();
       await q("insert into billing_ledger values($1,$2,-2900)", [
         "reserve:" + id,
@@ -74,6 +81,8 @@ export class Service {
         name,
         operation,
       ]);
+      if (this.simulate)
+        await q("update tenants set reservation='captured' where id=$1", [id]);
       await q("insert into epochs values($1,1,'iad')", [id]);
       await q("insert into cell_placement values($1,1)", [id]);
       await q(
@@ -83,6 +92,38 @@ export class Service {
       return id;
     });
     return { tenant, token: await this.snapshot(tenant) };
+  }
+  async releaseExpired() {
+    const stale = await this.db.query(
+      "select id,owner from tenants where reservation='held' and reserved_at<now()-interval '15 minutes' limit 100",
+    );
+    for (const { id, owner } of stale)
+      await this.db.transaction(async (q) => {
+        await q("select id from accounts where id=$1 for update", [owner]);
+        const [t] = await q(
+          "select reservation from tenants where id=$1 for update",
+          [id],
+        );
+        if (t.reservation !== "held") return;
+        if (
+          (
+            await q(
+              "select 1 from leases where tenant=$1 and expires>clock_timestamp()",
+              [id],
+            )
+          ).length
+        )
+          return;
+        await q("update tenants set reservation='released' where id=$1", [id]);
+        await q("delete from cell_placement where tenant=$1", [id]);
+        await q("insert into billing_ledger values($1,$2,2900)", [
+          "release:" + id,
+          owner,
+        ]);
+        await q("update accounts set balance=balance+2900 where id=$1", [
+          owner,
+        ]);
+      });
   }
   async snapshot(id: string) {
     const [r] = await this.db.query(
@@ -118,8 +159,12 @@ export class Service {
         [id, owner],
       );
       requireThat(t, 404);
+      requireThat(t.reservation === "captured", 425);
       const keyId = revoke ?? uuid();
-      const key = id + "." + this.derive("api:" + keyId);
+      const key = await sealEventKey(
+        id + "." + this.derive("api:" + keyId),
+        this.signer,
+      );
       if (revoke !== undefined) {
         requireThat(isId(revoke), 400);
         const [old] = await q(
@@ -193,7 +238,13 @@ export class Service {
       return epoch + 1;
     });
   }
-  async heartbeat(id: string, host: string, epoch: number, session: string) {
+  async heartbeat(
+    id: string,
+    host: string,
+    epoch: number,
+    session: string,
+    ready = false,
+  ) {
     requireThat(isId(session), 400);
     return this.db.transaction(async (q) => {
       const r = await this.locked(q, id);
@@ -206,13 +257,18 @@ export class Service {
         [id, epoch, session],
       );
       requireThat(lease);
+      if (ready)
+        await q(
+          "update tenants set reservation='captured' where id=$1 and reservation='held'",
+          [id],
+        );
       const secret = (role: string) => this.derive(role + ":" + id);
       return {
         epoch,
         version: r.version,
         signing: secret("signing"),
-        event: secret("event"),
-        admin: secret("admin"),
+        event: secret("event:" + epoch),
+        admin: secret("admin:" + epoch),
         lineage: secret("lineage"),
       };
     });
