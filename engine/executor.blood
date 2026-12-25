@@ -382,7 +382,7 @@ priv fn build_run_request(
         let r = http.ClientRequest.post(target_dest)
             .with_json_body(payload)
             .with_header("X-Inngest-Signature", sig)?
-            .with_header("X-Inngest-SDK", "vein:v0.1.0")?
+            .with_header("X-Inngest-SDK", "vein:v0.4.2")?
             .with_header("X-Inngest-Server-Kind", server_kind)?
             .with_header("X-Inngest-Run-Id", run.id.clone())?
             .with_header("X-Inngest-Attempt", "${run.attempt}")?

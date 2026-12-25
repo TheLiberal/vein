@@ -1,9 +1,31 @@
 ---
-title: One-Click Deployment Guides
-description: Deploy Vein to production in 60 seconds on Render, Fly.io, Coolify/Dokploy, Docker Compose, DigitalOcean App Platform, Kubernetes StatefulSet, or an Ubuntu/Debian VPS with Caddy.
+title: Deployment guides
+description: Build the native engine or container image and deploy Vein on a VPS, Docker Compose, Render, Fly.io, Coolify, Dokploy, DigitalOcean or Kubernetes.
 ---
 
-Vein publishes multi-arch (`linux/arm64` and `linux/amd64`) hardened Docker images at **`ghcr.io/theliberal/vein:latest`** (non-root UID `10001`, built-in Litestream `0.3.13`, `/healthz` healthcheck) alongside prebuilt native binaries on GitHub Releases.
+## Build a compatible engine
+
+The GitHub v0.4.2 binaries predate fail-closed production authentication, Litestream checkpoint management and environment-scoped bulk operations. For those features build this checkout with Blood 0.0.21 from the repository root. For a container, use Linux (Ubuntu 24.04) on the target architecture, amd64 or arm64.
+
+```bash
+mkdir -p bin
+(cd engine && blood pkg update && blood check && blood build vein.main -o ../bin/vein --release)
+export VEIN_BIN="$PWD/bin/vein"
+```
+
+The repository CLI uses `VEIN_BIN` when starting an engine. For an existing service, replace the service binary during a maintenance window and restart it before using the new features.
+
+## Build the container image
+
+The templates default to `ghcr.io/theliberal/vein:latest`. This image is not yet available. Build from the Linux binary above to run the current code with Litestream 0.3.13 and the non-root runtime:
+
+```bash
+export VEIN_IMAGE=vein:local
+docker build -f deploy/Dockerfile --build-arg BIN_PATH=bin/vein -t "$VEIN_IMAGE" .
+docker run --rm --entrypoint litestream "$VEIN_IMAGE" version
+```
+
+For local Compose keep `VEIN_IMAGE` exported. For hosted deployments, tag and push the image to a registry your provider can access. Set `VEIN_IMAGE` to that reference for Coolify or Dokploy. Replace the image in the Render blueprint, Fly configuration, Kubernetes manifest or DigitalOcean image fields before deployment. Configure registry credentials for private images.
 
 ---
 
@@ -11,30 +33,29 @@ Vein publishes multi-arch (`linux/arm64` and `linux/amd64`) hardened Docker imag
 
 Best value overall: runs on a **€3.79/mo Hetzner CAX11** (2 vCPU ARM64, 4 GB RAM, 40 GB NVMe).
 
-Point an `A`/`AAAA` DNS record for `vein.yourdomain.com` at your VPS and run:
+After building the Linux engine above, point an `A`/`AAAA` DNS record for `vein.yourdomain.com` at your VPS and run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/deploy/vps-setup.sh \
-  | sudo sh -s -- vein.yourdomain.com
+sudo sh deploy/vps-setup.sh vein.yourdomain.com ./bin/vein
 ```
 
 What `deploy/vps-setup.sh` automates:
-- Downloads the SHA-256 verified native binary to `/usr/local/bin/vein`.
+- Installs your trusted local binary to `/usr/local/bin/vein`. Without the second argument it uses the checkout’s `install.sh` for a staged release download and rejects legacy binaries before installation.
 - Creates a locked-down `vein` system user and `/var/lib/vein` data directory.
 - Generates cryptographic `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` in `/etc/vein.env` (`chmod 600`).
 - Installs and enables `/etc/systemd/system/vein.service` with `LimitNOFILE=65536`, `NoNewPrivileges=true`, and `ProtectSystem=strict`.
 - Installs **Caddy** with automatic Let's Encrypt HTTPS reverse-proxying `127.0.0.1:8288`.
-- Prints the exact `INNGEST_BASE_URL`, `INNGEST_SIGNING_KEY`, `INNGEST_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` values to paste into Vercel or your app.
+- Prints the engine URL and setup instructions without printing secrets. Supply the app with its signing and event keys from `/etc/vein.env`. Keep `VEIN_ADMIN_TOKEN` for operator commands such as pull-sync.
 
 ---
 
-## 2. Render (1-Click Blueprint)
+## 2. Render
 
-Vein includes a root `render.yaml` Blueprint that provisions `ghcr.io/theliberal/vein:latest` with a 10 GB persistent disk at `/data`, `/healthz` health checks, `VEIN_PROD=true`, and auto-generated secrets:
+Vein includes a root `render.yaml` Blueprint for your published image with a 10 GB persistent disk at `/data`, `/healthz` health checks, `VEIN_PROD=true`, and auto-generated secrets:
 
-1. Click: `https://render.com/deploy?repo=https://github.com/TheLiberal/vein`
+1. Point the blueprint at your published image and deploy it from your repository.
 2. Render automatically generates `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN`.
-3. Optionally set `VEIN_BACKUP_S3_URL` (+ `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) for continuous S3/R2 WAL replication.
+3. Optionally set `VEIN_BACKUP_S3_URL` with credentials and [provider endpoint settings](/docs/self-hosting/backups-and-monitoring) for continuous S3/R2 WAL replication.
 
 ---
 
@@ -63,7 +84,7 @@ fly deploy --config deploy/fly.toml
 
 ## 4. Coolify & Dokploy
 
-Paste `deploy/coolify-compose.yaml` directly into Coolify or Dokploy as a Docker Compose service:
+Set `VEIN_IMAGE` to your published image and paste `deploy/coolify-compose.yaml` into Coolify or Dokploy as a Docker Compose service:
 
 - Coolify automatically provisions HTTPS via `SERVICE_FQDN_VEIN_8288`.
 - Coolify automatically generates 64-char secrets for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` via `SERVICE_PASSWORD_64_*`.
@@ -74,6 +95,7 @@ Paste `deploy/coolify-compose.yaml` directly into Coolify or Dokploy as a Docker
 ## 5. Docker Compose
 
 ```bash
+export VEIN_IMAGE=vein:local
 export VEIN_SIGNING_KEY="signkey-prod-$(openssl rand -hex 32)"
 export VEIN_EVENT_KEY="evkey-prod-$(openssl rand -hex 24)"
 export VEIN_ADMIN_TOKEN="vein-adm-$(openssl rand -hex 24)"
@@ -87,14 +109,14 @@ The compose stack mounts a named volume `vein_data:/data`, runs with `VEIN_SYNC_
 
 ## 6. DigitalOcean App Platform
 
-Use `deploy/digitalocean-app.yaml` (`apps-s-1vcpu-1gb`, GHCR image `theliberal/vein:latest`, `/healthz` probe):
+In a private copy of `deploy/digitalocean-app.yaml`, fill in distinct random values for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY` and `VEIN_ADMIN_TOKEN`. Configure [backup credentials and your provider endpoint](/docs/self-hosting/backups-and-monitoring) before creating the app (`apps-s-1vcpu-1gb`, your published image, `/healthz` probe):
 
 ```bash
 doctl apps create --spec deploy/digitalocean-app.yaml
 ```
 
 <Callout type="warn">
-  DigitalOcean App Platform container disks are ephemeral. Always set `VEIN_BACKUP_S3_URL` (pointing to DigitalOcean Spaces, AWS S3, or Cloudflare R2) so `deploy/entrypoint.sh` automatically restores `vein.db` on boot and streams WAL changes every 1s.
+  DigitalOcean App Platform container disks are ephemeral. Always set `VEIN_BACKUP_S3_URL` (pointing to DigitalOcean Spaces, AWS S3, or Cloudflare R2) so `deploy/entrypoint.sh` automatically restores `vein.db` on boot and streams WAL changes every 10 seconds by default.
 </Callout>
 
 ---

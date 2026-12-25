@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "vein-sdk",
+      "name": "@vein-dev/sdk",
       "devDependencies": {
         "typescript": "^5.8.2",
       },

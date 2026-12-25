@@ -102,9 +102,10 @@ const TOOLS = [
     description: "Replay a single run from attempt 0 with fresh step state.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       required: ["runId"],
       properties: {
-        runId: { type: "string", description: "Run ID to replay" },
+        runId: { type: "string", minLength: 1, description: "Run ID to replay" },
       },
     },
   },
@@ -113,9 +114,10 @@ const TOOLS = [
     description: "Bulk-replay all FAILED runs in the Dead-Letter Queue (optionally scoped to one functionId and env).",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       properties: {
-        functionId: { type: "string", description: "Optional function ID to scope DLQ replay" },
-        env: { type: "string", description: "Optional environment name (defaults to prod)" },
+        functionId: { type: "string", minLength: 1, description: "Optional function ID to scope DLQ replay" },
+        env: { type: "string", minLength: 1, description: "Optional environment name (defaults to prod)" },
       },
     },
   },
@@ -124,10 +126,11 @@ const TOOLS = [
     description: "Cancel a specific run by runId, OR bulk-cancel all active runs for a functionId.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       properties: {
-        runId: { type: "string", description: "Single run ID to cancel" },
-        functionId: { type: "string", description: "Cancel all active runs for this function ID" },
-        env: { type: "string", description: "Optional environment name when cancelling by functionId (defaults to prod)" },
+        runId: { type: "string", minLength: 1, description: "Single run ID to cancel" },
+        functionId: { type: "string", minLength: 1, description: "Cancel all active runs for this function ID" },
+        env: { type: "string", minLength: 1, description: "Optional environment name when cancelling by functionId (defaults to prod)" },
       },
     },
   },
@@ -198,16 +201,17 @@ const TOOLS = [
     description: "Bulk-cancel all active (QUEUED, RUNNING, SLEEPING, WAITING, DEBOUNCING, BATCHING) runs for a specific functionId.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       required: ["functionId"],
       properties: {
-        functionId: { type: "string", description: "Function ID whose active runs should be cancelled" },
-        env: { type: "string", description: "Optional environment name (defaults to prod)" },
+        functionId: { type: "string", minLength: 1, description: "Function ID whose active runs should be cancelled" },
+        env: { type: "string", minLength: 1, description: "Optional environment name (defaults to prod)" },
       },
     },
   },
   {
     name: "vein_diagnose_run",
-    description: "One-shot failure diagnosis for a run: returns status, error, attempts, triggering event, completed vs failing steps, and replay guidance.",
+    description: "One-shot failure diagnosis for a run: returns status, error, attempts, output, step metadata and replay guidance.",
     inputSchema: {
       type: "object",
       required: ["runId"],
@@ -354,6 +358,27 @@ export async function handleMcpRequest(
     const toolName = req.params?.name as string;
     const args = (req.params?.arguments ?? {}) as Record<string, any>;
     try {
+      // A misspelled optional filter would otherwise widen a bulk mutation.
+      if (["vein_replay_failed", "vein_cancel_function", "vein_cancel_run", "vein_replay_run"].includes(toolName)) {
+        const schema = TOOLS.find(tool => tool.name === toolName)!.inputSchema;
+        for (const key of Object.keys(req.params ?? {})) {
+          if (!["name", "arguments", "_meta"].includes(key)) throw new Error(`Unknown mutation parameter: ${key}`);
+        }
+        if (req.params?.arguments === null || typeof args !== "object" || Array.isArray(args)) {
+          throw new Error("Expected an object of run filters");
+        }
+        for (const [key, value] of Object.entries(args)) {
+          if (!Object.hasOwn(schema.properties, key) || typeof value !== "string" || !value.trim()) {
+            throw new Error(`Invalid run filter: ${key}`);
+          }
+        }
+        for (const key of schema.required ?? []) {
+          if (!Object.hasOwn(args, key)) throw new Error(`Missing run filter: ${key}`);
+        }
+        if (toolName === "vein_cancel_run" && args.runId && (args.functionId || args.env)) {
+          throw new Error("Use runId alone or functionId with an optional env");
+        }
+      }
       let result: unknown;
       switch (toolName) {
         case "vein_status":
@@ -432,12 +457,12 @@ export async function handleMcpRequest(
           });
           break;
         case "vein_replay_failed":
-          result = await apiJson(`${api}/v1/runs/replay-failed`, {
+          result = await apiJson(`${api}/v1/scoped/runs/replay-failed`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              functionId: args.functionId ?? "",
-              ...(args.env ? { env: args.env } : {}),
+              functionId: args.functionId === undefined ? "" : args.functionId,
+              env: args.env === undefined ? "prod" : args.env,
             }),
           });
           break;
@@ -447,12 +472,12 @@ export async function handleMcpRequest(
               method: "POST",
             });
           } else if (args.functionId) {
-            result = await apiJson(`${api}/v1/runs/cancel-fn`, {
+            result = await apiJson(`${api}/v1/scoped/runs/cancel-fn`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 functionId: args.functionId,
-                ...(args.env ? { env: args.env } : {}),
+                env: args.env === undefined ? "prod" : args.env,
               }),
             });
           } else {
@@ -460,12 +485,12 @@ export async function handleMcpRequest(
           }
           break;
         case "vein_cancel_function":
-          result = await apiJson(`${api}/v1/runs/cancel-fn`, {
+          result = await apiJson(`${api}/v1/scoped/runs/cancel-fn`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               functionId: args.functionId,
-              ...(args.env ? { env: args.env } : {}),
+              env: args.env === undefined ? "prod" : args.env,
             }),
           });
           break;
@@ -514,7 +539,7 @@ export async function handleMcpRequest(
         }
         case "vein_diagnose_run": {
           const run = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
-          const steps: any[] = run.steps ?? [];
+          const steps: Record<string, unknown> = run.steps ?? {};
           result = {
             runId: run.id ?? args.runId,
             functionId: run.functionId,
@@ -523,7 +548,7 @@ export async function handleMcpRequest(
             maxAttempts: run.maxAttempts,
             error: run.error ?? null,
             output: run.output ?? null,
-            completedSteps: steps.map((s: any) => ({ id: s.id ?? s.stepId, op: s.op, hasData: s.data !== undefined })),
+            completedSteps: Object.entries(steps).map(([id, value]) => ({ id, hasData: value !== null })),
             replayable: run.status === "FAILED" || run.status === "CANCELLED",
             replayHint: `Call vein_replay_run({ runId: "${run.id ?? args.runId}" }) after fixing the handler.`,
           };

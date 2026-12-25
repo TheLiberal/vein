@@ -14,7 +14,7 @@ export function baseOptions(): BaseLayoutProps {
           />
           <span className="text-[15px] font-bold tracking-[0.06em]">VEIN</span>
           <span className="rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-red-400">
-            v0.4.1
+            v0.4.2
           </span>
         </span>
       ),

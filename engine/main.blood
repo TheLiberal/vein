@@ -21,6 +21,8 @@ priv const R_CANCEL_RUN: u32 = 11
 priv const R_REPLAY_RUN: u32 = 12
 priv const R_REPLAY_FAILED: u32 = 20
 priv const R_BULK_CANCEL: u32 = 21
+priv const R_SCOPED_REPLAY_FAILED: u32 = 28
+priv const R_SCOPED_BULK_CANCEL: u32 = 29
 priv const R_DELETE_ENV: u32 = 22
 priv const R_SEARCH_RUNS: u32 = 23
 priv const R_CONNECT_POLL: u32 = 24
@@ -96,7 +98,7 @@ priv fn json_response(status: u16, body: str) -> http.Response {
     http.Response.bytes(status, std.bytes.of_str(body))
         .with_header("Content-Type", "application/json; charset=utf-8")
         .with_header("Access-Control-Allow-Origin", "*")
-        .with_header("X-Vein-Engine", "blood-0.1.0")
+        .with_header("X-Vein-Engine", "blood-0.4.2")
 }
 
 priv fn html_response(status: u16, body: str) -> http.Response {
@@ -382,6 +384,9 @@ priv layer VeinApp(
         b.add(.Post, "/v1/runs/{id}/replay", R_REPLAY_RUN)?
         b.add(.Post, "/v1/runs/replay-failed", R_REPLAY_FAILED)?
         b.add(.Post, "/v1/runs/cancel-fn", R_BULK_CANCEL)?
+        // Distinct paths let clients fail closed on releases that ignore the environment.
+        b.add(.Post, "/v1/scoped/runs/replay-failed", R_SCOPED_REPLAY_FAILED)?
+        b.add(.Post, "/v1/scoped/runs/cancel-fn", R_SCOPED_BULK_CANCEL)?
         b.add(.Delete, "/v1/envs/{env}", R_DELETE_ENV)?
         b.add(.Get, "/v1/runs/search/{query}", R_SEARCH_RUNS)?
         b.add(.Post, "/v1/connect/poll", R_CONNECT_POLL)?
@@ -417,7 +422,7 @@ priv layer VeinApp(
         }
         let is_epoch_exempt = is_probe_or_cors || req.route_id == R_METRICS
         let is_admin_route = match req.route_id {
-            R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+            R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_SCOPED_REPLAY_FAILED | R_SCOPED_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
 
@@ -1175,9 +1180,16 @@ priv layer VeinApp(
                     json_response(409u16, "{\"ok\":false,\"error\":\"Stale or invalid lease token\",\"status\":409}")
                 }
             }
-            R_REPLAY_FAILED => {
+            R_REPLAY_FAILED | R_SCOPED_REPLAY_FAILED => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                if req.route_id == R_SCOPED_REPLAY_FAILED {
+                    let scope = match parsed.get_view("env") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    let valid_fn = match parsed.get_view("functionId") { .Some(v) => v.as_str().is_some(), .None => false }
+                    if scope.is_empty() || !valid_fn {
+                        return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid bulk operation scope\"}"), cell_epoch)
+                    }
+                }
                 let fn_filter = match parsed.get_view("functionId") {
                     .Some(v) => v.as_str() ?? ""
                     .None => ""
@@ -1203,9 +1215,16 @@ priv layer VeinApp(
                     .Err(e) => storage_unavailable_response(e)
                 }
             }
-            R_BULK_CANCEL => {
+            R_BULK_CANCEL | R_SCOPED_BULK_CANCEL => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
+                if req.route_id == R_SCOPED_BULK_CANCEL {
+                    let scope = match parsed.get_view("env") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    let valid_fn = match parsed.get_view("functionId") { .Some(v) => !(v.as_str() ?? "").is_empty(), .None => false }
+                    if scope.is_empty() || !valid_fn {
+                        return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid bulk operation scope\"}"), cell_epoch)
+                    }
+                }
                 let fn_id = match parsed.get_view("functionId") {
                     .Some(v) => v.as_str() ?? ""
                     .None => ""

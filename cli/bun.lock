@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "vein-jobs",
+      "name": "@vein-dev/cli",
       "devDependencies": {
         "@types/node": "^22.15.0",
         "typescript": "^5.8.2",

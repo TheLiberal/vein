@@ -7,15 +7,13 @@ FROM ubuntu:24.04 AS runtime
 # for local single-arch builds from `bin/vein`, pass `--build-arg BIN_PATH=bin/vein`.
 ARG TARGETARCH
 ARG BIN_PATH=${TARGETARCH}/vein
-ARG LITESTREAM_VERSION=0.3.13
+COPY deploy/install-litestream.sh /tmp/install-litestream.sh
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/v${LITESTREAM_VERSION}/litestream-v${LITESTREAM_VERSION}-linux-${TARGETARCH}.tar.gz" \
-       | tar -xz -C /usr/local/bin litestream \
-    && chmod 755 /usr/local/bin/litestream \
+    && sh /tmp/install-litestream.sh "$TARGETARCH" && rm /tmp/install-litestream.sh \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin vein \
     && mkdir -p /data && chown vein:vein /data
 

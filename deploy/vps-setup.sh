@@ -1,15 +1,15 @@
 #!/usr/bin/env sh
-# One-line production VPS setup for Vein (Ubuntu/Debian Linux x86_64 or arm64).
-# Installs prebuilt Vein binary (SHA-256 verified), Caddy (auto-HTTPS), systemd service,
+# Production VPS setup for Vein (Ubuntu/Debian Linux x86_64 or arm64).
+# Installs a compatible local build or SHA-256 verified release, Caddy (auto-HTTPS), systemd service,
 # and generates random VEIN_SIGNING_KEY, VEIN_EVENT_KEY, and VEIN_ADMIN_TOKEN.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/deploy/vps-setup.sh | sudo sh -s -- vein.yourdomain.com
+#   sudo sh deploy/vps-setup.sh vein.yourdomain.com ./bin/vein
 set -eu
 
 DOMAIN="${1:-}"
 if [ -z "$DOMAIN" ]; then
-  echo "Usage: sudo sh vps-setup.sh <domain>" >&2
+  echo "Usage: sudo sh vps-setup.sh <domain> [trusted-engine-path]" >&2
   echo "Example: sudo sh vps-setup.sh vein.acquisity.ai" >&2
   exit 1
 fi
@@ -20,7 +20,20 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 echo "==> Installing Vein native binary..."
-VEIN_INSTALL_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/install.sh | sh
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+if [ -n "${2:-}" ]; then
+  install -m 755 "$2" "$stage/vein"
+else
+  repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+  VEIN_INSTALL_DIR="$stage" sh "$repo/install.sh"
+fi
+# Older public binaries also lack production worker authentication.
+if ! "$stage/vein" --help 2>&1 | grep -q -- '--litestream'; then
+  echo "error: incompatible engine. Build this checkout and pass ./bin/vein as the second argument." >&2
+  exit 1
+fi
+install -m 755 "$stage/vein" /usr/local/bin/vein
 
 echo "==> Creating vein system user and /var/lib/vein..."
 id -u vein >/dev/null 2>&1 || useradd --system --home-dir /var/lib/vein --create-home --shell /usr/sbin/nologin vein
@@ -32,6 +45,7 @@ if [ ! -f /etc/vein.env ]; then
   SIGNING_KEY="signkey-prod-$(openssl rand -hex 32)"
   EVENT_KEY="evkey-prod-$(openssl rand -hex 24)"
   ADMIN_TOKEN="vein-adm-$(openssl rand -hex 24)"
+  umask 077
   cat > /etc/vein.env <<EOF
 VEIN_PORT=8288
 VEIN_DB=/var/lib/vein/vein.db
@@ -42,11 +56,12 @@ VEIN_SIGNING_KEY=${SIGNING_KEY}
 VEIN_EVENT_KEY=${EVENT_KEY}
 VEIN_ADMIN_TOKEN=${ADMIN_TOKEN}
 EOF
-  chmod 600 /etc/vein.env
-  chown vein:vein /etc/vein.env
+  umask 022
 else
   echo "==> Keeping existing /etc/vein.env"
 fi
+chown root:root /etc/vein.env
+chmod 600 /etc/vein.env
 
 echo "==> Installing systemd unit /etc/systemd/system/vein.service..."
 cat > /etc/systemd/system/vein.service <<'EOF'
@@ -60,7 +75,8 @@ Type=simple
 User=vein
 Group=vein
 EnvironmentFile=/etc/vein.env
-ExecStart=/usr/local/bin/vein
+ExecStartPre=/bin/sh -ec 'test -n "$$VEIN_SIGNING_KEY" && test -n "$$VEIN_EVENT_KEY" && test -n "$$VEIN_ADMIN_TOKEN"'
+ExecStart=/usr/local/bin/vein --prod
 Restart=always
 RestartSec=2s
 LimitNOFILE=65536
@@ -73,7 +89,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now vein
+systemctl enable vein
+systemctl restart vein
 
 echo "==> Installing Caddy for automatic HTTPS (${DOMAIN})..."
 if ! command -v caddy >/dev/null 2>&1; then
@@ -100,7 +117,9 @@ echo "Paste these env vars into Vercel / your app:"
 echo ""
 echo "  INNGEST_BASE_URL=https://${DOMAIN}"
 echo "  VEIN_SERVE_HOST=https://your-app.example.com"
-grep -E '^VEIN_(SIGNING_KEY|EVENT_KEY|ADMIN_TOKEN)=' /etc/vein.env | sed 's/^VEIN_SIGNING_KEY=/  INNGEST_SIGNING_KEY=/; s/^VEIN_EVENT_KEY=/  INNGEST_EVENT_KEY=/; s/^VEIN_ADMIN_TOKEN=/  VEIN_ADMIN_TOKEN=/'
+echo "Read VEIN_SIGNING_KEY and VEIN_EVENT_KEY from /etc/vein.env as root."
+echo "Set them as INNGEST_SIGNING_KEY and INNGEST_EVENT_KEY in your app's secret store."
+echo "Keep VEIN_ADMIN_TOKEN in the operator secret store for administrative commands."
 echo ""
 echo "Health check : curl https://${DOMAIN}/healthz"
 echo "Logs         : journalctl -u vein -f"

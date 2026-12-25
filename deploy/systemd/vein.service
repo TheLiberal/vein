@@ -7,7 +7,10 @@ Type=simple
 User=vein
 Group=vein
 WorkingDirectory=/var/lib/vein
-ExecStart=/usr/local/bin/vein --port 8288 --db /var/lib/vein/vein.db --poll-ms 15 --signing-key ${VEIN_SIGNING_KEY}
+# Root-owned mode 0600. Set VEIN_SIGNING_KEY, VEIN_EVENT_KEY and VEIN_ADMIN_TOKEN.
+EnvironmentFile=/etc/vein.env
+ExecStartPre=/bin/sh -ec 'test -n "$$VEIN_SIGNING_KEY" && test -n "$$VEIN_EVENT_KEY" && test -n "$$VEIN_ADMIN_TOKEN"'
+ExecStart=/usr/local/bin/vein --prod --port 8288 --db /var/lib/vein/vein.db --poll-ms 15
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
