@@ -37,11 +37,18 @@ const machines = new Map<string, string>(
 );
 const edge = dev ? uuid() : env("EDGE_TOKEN");
 const mirrorToken = dev ? uuid() : env("MIRROR_TOKEN");
+const retirementToken = dev ? uuid() : env("RETIREMENT_TOKEN");
 const operator = dev ? uuid() : env("OPERATOR_TOKEN");
 requireThat(
-  [edge, operator, mirrorToken].every((t) => t.length >= 32) &&
-    new Set([edge, operator, mirrorToken, service.root, service.signer])
-      .size === 5,
+  [edge, operator, mirrorToken, retirementToken].every((t) => t.length >= 32) &&
+    new Set([
+      edge,
+      operator,
+      mirrorToken,
+      retirementToken,
+      service.root,
+      service.signer,
+    ]).size === 6,
   500,
 );
 // A Stripe outage must never prevent an authority restart.
@@ -91,6 +98,10 @@ async function api(req: Request) {
     requireThat(isId(b.id), 400);
   if (path === "/route" && hash === (await digest(edge)))
     return json({ token: await service.snapshot(b.id) });
+  if (path === "/retired" && hash === (await digest(retirementToken))) {
+    await service.retire(b.id, b.epoch, b.host);
+    return json({});
+  }
   if (path === "/promote" && hash === (await digest(operator)))
     return json({
       epoch: await service.promote(b.id, b.epoch, b.host, b.version),
@@ -112,10 +123,25 @@ async function api(req: Request) {
     return json({});
   }
   const host = machines.get(hash);
+  if (host && path === "/recovery") {
+    requireThat(
+      (
+        await db.query(
+          "select 1 from recovery r join epochs e using(tenant,epoch) join cell_placement p using(tenant,epoch) where r.tenant=$1 and r.epoch=$2 and r.destination=$3 and e.host=$3",
+          [b.id, b.epoch, host],
+        )
+      ).length,
+    );
+    return json({});
+  }
+  if (host && path === "/staged") {
+    await service.staged(b.id, b.epoch, host, b.lineage, b.sha);
+    return json({});
+  }
   if (host && path === "/assignments")
     return json(
       await db.query(
-        "select p.tenant,p.epoch from cell_placement p join epochs e using(tenant,epoch) where host=$1",
+        "select p.tenant,p.epoch,r.staged_digest from cell_placement p join epochs e using(tenant,epoch) left join recovery r on r.tenant=p.tenant and r.epoch=p.epoch-1 where e.host=$1 and not exists(select 1 from recovery old where old.tenant=p.tenant and old.epoch=p.epoch)",
         [host],
       ),
     );

@@ -7,7 +7,7 @@ import {
   type AttributeValue,
 } from "@aws-sdk/client-dynamodb";
 import { bounded, deliver } from "./worker";
-import { digest, validEventKey, verify, type Route } from "../route";
+import { cellToken, digest, validEventKey, verify, type Route } from "../route";
 import { isId, requireThat } from "../control-plane/service";
 const table = "vein-cloud-journal";
 const region = "us-east-2";
@@ -40,11 +40,13 @@ async function forward(route: Route, body: string) {
   const result = await deliver(
     route,
     () => resolve(route.tenant),
-    (r) =>
+    async (r) =>
       fetch(r.origin + "/ingest/" + r.tenant, {
         method: "POST",
         headers: {
-          authorization: "Bearer " + env("CELL_TOKEN"),
+          authorization:
+            "Bearer " +
+            (await cellToken(r.tenant, r.epoch, env("ROUTE_SECRET"))),
           "x-vein-cell-epoch": String(r.epoch),
           "x-vein-credential-version": String(r.version),
           "content-type": "application/json",
@@ -94,6 +96,7 @@ export async function ingest(
       400,
     );
     const data = JSON.stringify(event);
+    requireThat(Buffer.byteLength(data) <= 98304, 413);
     requireThat(!entries.has(event.id) || entries.get(event.id) === data);
     entries.set(event.id, data);
     ids.push(event.id);
@@ -155,7 +158,7 @@ if (import.meta.main) {
           ])
             if (req.headers.has(name))
               headers.set(name, req.headers.get(name)!);
-          return fetch("http://127.0.0.1:9092" + path, {
+          return fetch("http://" + env("STANDBY_IP") + ":9092" + path, {
             method: "POST",
             body: await req.arrayBuffer(),
             headers,

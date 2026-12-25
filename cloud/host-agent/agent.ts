@@ -1,6 +1,8 @@
+import { receipt } from "./receipts";
+import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
 import { mkdir, chown } from "node:fs/promises";
-import { prefix, inspect } from "./backup";
+import { prefix, inspect, hash } from "./backup";
 import { digest } from "../route";
 import { uuid } from "../control-plane/service";
 export class Lease {
@@ -43,6 +45,7 @@ type Cell = {
   lease: Lease;
   event: string;
   admin: string;
+  ingress: string;
   version: number;
   file: string;
 };
@@ -71,6 +74,7 @@ async function run(
   epoch: number,
   slot: number,
   acquired: () => void,
+  stagedDigest?: string,
 ) {
   const path = prefix(id, epoch);
   const dir = "/var/lib/vein-cloud/" + path;
@@ -80,6 +84,8 @@ async function run(
     throw Error("missing epoch credentials");
   if (epoch > 1 && !(await Bun.file(file).exists()))
     throw Error("restore required");
+  if (epoch > 1 && (await hash(file)) !== stagedDigest)
+    throw Error("staged database changed");
   const session = uuid(),
     lease = new Lease();
   let ready = false;
@@ -131,7 +137,7 @@ async function run(
         AWS_SECRET_ACCESS_KEY: replicaEnv.AWS_SECRET_ACCESS_KEY,
         AWS_SESSION_TOKEN: replicaEnv.AWS_SESSION_TOKEN,
         DB_PATH: file,
-        EPOCH_PREFIX: path,
+        EPOCH_PREFIX: path.slice(0, -1),
         R2_BUCKET: env("R2_BUCKET"),
         R2_ENDPOINT: env("R2_ENDPOINT"),
       },
@@ -146,6 +152,7 @@ async function run(
     lease,
     event: grant.event,
     admin: grant.admin,
+    ingress: grant.ingress,
     version: latest.version,
     file,
   });
@@ -155,6 +162,7 @@ async function run(
       [
         "systemd-run",
         "--wait",
+        "--pipe",
         "--collect",
         "--unit=" + unit,
         "--uid=" + uid,
@@ -177,16 +185,17 @@ async function run(
           "UMask=0077",
           "LimitCORE=0",
           "CapabilityBoundingSet=",
-          "StandardOutput=null",
-          "StandardError=null",
+          "InaccessiblePaths=/run",
         ].map((p) => "--property=" + p),
-        ...Object.keys(secrets).map((k) => "--setenv=" + k),
-        "/usr/local/bin/vein",
-        "--prod",
-        "--litestream",
+        "/bin/sh",
+        "-ec",
+        Object.keys(secrets)
+          .map((k) => "IFS= read -r " + k + " && export " + k + " || exit 1")
+          .join("\n") + "\nexec /usr/local/bin/vein --prod --litestream",
       ],
       {
-        env: { PATH: process.env.PATH, ...secrets },
+        env: { PATH: process.env.PATH },
+        stdin: Buffer.from(Object.values(secrets).join("\n") + "\n"),
         stdout: "ignore",
         stderr: "ignore",
       },
@@ -224,11 +233,29 @@ async function run(
 function leaseStillHeld(cell: Cell) {
   return cells.get(cell.id) === cell && cell.lease.active();
 }
-if (import.meta.main) {
-  const token = env("CELL_TOKEN");
+if (import.meta.main && process.argv[2] === "stage") {
+  const id = env("TENANT"),
+    epoch = Number(env("EPOCH")),
+    lineage = env("LINEAGE");
+  const file = "/var/lib/vein-cloud/" + prefix(id, epoch + 1) + "vein.db";
+  if (process.argv[3] === "--local") {
+    await rpc("recovery", { id, epoch });
+    await mkdir("/var/lib/vein-cloud/" + prefix(id, epoch + 1), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await recoverLocal(
+      "/var/lib/vein-cloud/" + prefix(id, epoch) + "vein.db",
+      file,
+      id,
+      lineage,
+    );
+  }
+  inspect(file, id, lineage);
+  await rpc("staged", { id, epoch, lineage, sha: await hash(file) });
+} else if (import.meta.main) {
   const slots = Number(env("SLOTS"));
-  if (token.length < 32 || !Number.isInteger(slots) || slots < 1 || slots > 254)
-    throw Error();
+  if (!Number.isInteger(slots) || slots < 1 || slots > 254) throw Error();
   Bun.serve({
     port: 9092,
     hostname: "0.0.0.0",
@@ -252,7 +279,7 @@ if (import.meta.main) {
         req.method !== "POST" ||
         (!sync && path !== "/ingest/" + id) ||
         (await digest(req.headers.get("authorization") ?? "")) !==
-          (await digest("Bearer " + (sync ? cell.admin : token)))
+          (await digest("Bearer " + (sync ? cell.admin : cell.ingress)))
       )
         return new Response(null, { status: 403 });
       if (req.headers.get("x-vein-cell-epoch") !== String(epoch))
@@ -264,6 +291,20 @@ if (import.meta.main) {
         req.headers.get("x-vein-credential-version") !== String(cell.version)
       )
         return new Response(null, { status: 412 });
+      const seq = Number(req.headers.get("x-vein-journal-seq"));
+      const raw = new TextDecoder().decode(data);
+      const eventId = sync ? "" : JSON.parse(raw).id;
+      const bodyHash = await digest(raw);
+      if (!sync) {
+        if (!eventId || typeof eventId !== "string")
+          return new Response(null, { status: 400 });
+        const seen = receipt(cell.file, eventId, bodyHash, seq);
+        if (seen !== "pending")
+          return new Response(null, {
+            status: seen === "conflict" ? 422 : 200,
+          });
+      }
+      if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
       const r = await fetch(
         "http://" + ip + ":8288" + (sync ? "/api/v1/apps/sync" : "/e/" + event),
         {
@@ -278,32 +319,8 @@ if (import.meta.main) {
           signal: AbortSignal.timeout(sync ? 14000 : 2500),
         },
       );
-      const seq = Number(req.headers.get("x-vein-journal-seq"));
-      if (
-        !sync &&
-        r.ok &&
-        Number.isSafeInteger(seq) &&
-        seq > 0 &&
-        leaseStillHeld(cell)
-      ) {
-        const db = new Database(cell.file, { readwrite: true, create: false });
-        try {
-          db.run("pragma wal_autocheckpoint=0");
-          db.run(
-            "create table if not exists cloud_replay(seq integer primary key)",
-          );
-          db.run(
-            "insert or ignore into cloud_replay select ? where ?=coalesce((select max(seq) from cloud_replay),0)+1",
-            [seq, seq],
-          );
-          db.run(
-            "delete from cloud_replay where seq<? and exists(select 1 from cloud_replay where seq=?)",
-            [seq, seq],
-          );
-        } finally {
-          db.close();
-        }
-      }
+      if (!sync && r.ok && leaseStillHeld(cell))
+        receipt(cell.file, eventId, bodyHash, seq, true);
       return new Response(null, { status: r.status });
     },
   });
@@ -311,7 +328,7 @@ if (import.meta.main) {
     started = new Set<string>();
   for (;;) {
     const assignments = await rpc("assignments", {}).catch(() => []);
-    for (const { tenant, epoch } of assignments) {
+    for (const { tenant, epoch, staged_digest } of assignments) {
       const key = prefix(tenant, epoch);
       if (
         started.has(key) ||
@@ -325,9 +342,15 @@ if (import.meta.main) {
       started.add(key);
       used.add(slot);
       let claimed = false;
-      run(tenant, epoch, slot, () => {
-        claimed = true;
-      })
+      run(
+        tenant,
+        epoch,
+        slot,
+        () => {
+          claimed = true;
+        },
+        staged_digest,
+      )
         .catch(() => console.error("Fenced", tenant, epoch))
         .finally(() => {
           used.delete(slot);

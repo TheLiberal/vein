@@ -15,6 +15,12 @@ export function prefix(id: string, epoch: number) {
   return "tenants/" + id + "/epoch-" + epoch + "/";
 }
 const segment = /^ltx\/[0-9]\/[a-f0-9]{16}-[a-f0-9]{16}\.ltx$/;
+// Litestream S3 uses zero-padded levels. File replicas use ltx/N.
+export function localSegment(key: string) {
+  const normalized = key.replace(/^\/?000([0-9])\//, "ltx/$1/");
+  if (segment.test(normalized)) return normalized;
+  if (key.endsWith(".ltx")) throw Error("unrecognized LTX object");
+}
 async function* list(client: Bun.S3Client, path: string) {
   let next: string | undefined;
   do {
@@ -25,7 +31,7 @@ async function* list(client: Bun.S3Client, path: string) {
 }
 export async function mirror(
   r2: Bun.S3Client,
-  vault: Bun.S3Client,
+  vault: { write(key: string, data: string | ArrayBuffer): Promise<unknown> },
   path: string,
   checkpoint: Database,
 ) {
@@ -56,8 +62,8 @@ export async function mirror(
     bytes = 0;
   }
   for await (const obj of list(r2, path)) {
-    const name = obj.key.slice(path.length);
-    if (!segment.test(name)) continue;
+    const name = localSegment(obj.key.slice(path.length));
+    if (!name) continue;
     const old = checkpoint
       .query("select etag from copies where name=?")
       .get(obj.key) as { etag: string } | null;
@@ -93,7 +99,7 @@ export async function mirror(
   await flush();
   return wrote;
 }
-async function hash(file: string) {
+export async function hash(file: string) {
   const h = new Bun.CryptoHasher("sha256");
   for await (const chunk of Bun.file(file).stream()) h.update(chunk);
   return h.digest("hex");
@@ -114,7 +120,7 @@ export function inspect(file: string, id: string, lineage: string) {
   }
 }
 export async function stage(
-  r2: Bun.S3Client,
+  r2: Bun.S3Client | null,
   vault: Bun.S3Client,
   path: string,
   dir: string,
@@ -128,11 +134,16 @@ export async function stage(
         throw Error("conflicting segment");
     } else await writeFile(file, data, { flag: "wx" });
   };
-  for await (const obj of list(r2, path)) {
-    const name = obj.key.slice(path.length);
-    if (segment.test(name))
-      await save("r2", name, Buffer.from(await r2.file(obj.key).arrayBuffer()));
-  }
+  if (r2)
+    for await (const obj of list(r2, path)) {
+      const name = localSegment(obj.key.slice(path.length));
+      if (name)
+        await save(
+          "r2",
+          name,
+          Buffer.from(await r2.file(obj.key).arrayBuffer()),
+        );
+    }
   for await (const obj of list(vault, path)) {
     if (obj.key.endsWith(".part")) continue;
     const bundle = await vault.file(obj.key).json();
@@ -221,7 +232,7 @@ export async function choose(dir: string, id: string, lineage: string) {
   return best;
 }
 export async function restore(
-  r2: Bun.S3Client,
+  r2: Bun.S3Client | null,
   vault: Bun.S3Client,
   id: string,
   epoch: number,

@@ -2,13 +2,12 @@ import type {
   DurableObjectNamespace,
   DurableObjectState,
 } from "@cloudflare/workers-types";
-import { digest, verify, validEventKey, type Route } from "../route";
+import { cellToken, digest, verify, validEventKey, type Route } from "../route";
 interface Env {
   JOURNAL: DurableObjectNamespace;
   DIRECTORY: string;
   EDGE_TOKEN: string;
   ROUTE_SECRET: string;
-  CELL_TOKEN: string;
 }
 const fail = (status: number) => new Response(null, { status });
 export async function bounded(req: Request) {
@@ -116,14 +115,24 @@ export class Journal {
     );
     return result;
   }
-  private async route(tenant: string, force = false, initial?: string) {
+  private async route(
+    tenant: string,
+    force = false,
+    initial?: string,
+    journaling = false,
+  ) {
     const floor = (await this.storage.get<number>("floor")) ?? 0;
     const cached = await this.storage.get<string>("route");
     if (!force) {
       for (const token of [cached, initial]) {
         if (!token) continue;
         try {
-          const r = await verify(token, tenant, this.env.ROUTE_SECRET);
+          const r = await verify(
+            token,
+            tenant,
+            this.env.ROUTE_SECRET,
+            journaling && token === cached,
+          );
           if (r.version >= floor) {
             if (
               r.expires - Date.now() < 10000 &&
@@ -191,13 +200,13 @@ export class Journal {
         sql.exec("update events set delivered=0 where seq>?", after);
         return Response.json({});
       }
-      let route = await this.route(tenant, false, token);
+      let route = await this.route(tenant, false, token, true);
       if (!route.keys.includes(key) && Date.now() - this.lastMiss > 1000) {
         this.lastMiss = Date.now();
         route = await this.route(tenant, true);
       }
       if (!route.keys.includes(key)) return fail(401);
-      if (route.expires <= Date.now()) return fail(503);
+      if (route.expires + 120000 <= Date.now()) return fail(503);
       if (!events.length || events.length > 64) return fail(400);
       const rows = new Map<string, string>();
       const ids = [];
@@ -212,6 +221,7 @@ export class Journal {
         if (typeof event.id !== "string" || !/^[-\w.:]{1,128}$/.test(event.id))
           return fail(400);
         const body = JSON.stringify(event);
+        if (new TextEncoder().encode(body).length > 98304) return fail(413);
         const old =
           rows.get(event.id) ??
           sql.exec("select body from events where id=?", event.id).toArray()[0]
@@ -253,12 +263,14 @@ export class Journal {
           route,
           async () =>
             (route = await this.serial(() => this.route(tenant, true))),
-          (r) =>
+          async (r) =>
             fetch(r.origin + "/ingest/" + tenant, {
               method: "POST",
               redirect: "manual",
               headers: {
-                authorization: "Bearer " + this.env.CELL_TOKEN,
+                authorization:
+                  "Bearer " +
+                  (await cellToken(tenant, r.epoch, this.env.ROUTE_SECRET)),
                 "X-Vein-Cell-Epoch": String(r.epoch),
                 "X-Vein-Credential-Version": String(r.version),
                 "X-Vein-Journal-Seq": String(row.seq),

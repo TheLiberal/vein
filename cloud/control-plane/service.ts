@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { DB, Query } from "./db";
-import { digest, sign, sealEventKey } from "../route";
+import { cellToken, digest, sign, sealEventKey } from "../route";
 export function requireThat(ok: unknown, status = 409): asserts ok {
   if (!ok) throw new Response(null, { status });
 }
@@ -205,13 +205,63 @@ export class Service {
       };
     });
   }
-  async locked(q: Query, id: string) {
+  async locked(q: Query, id: string, renewal = false) {
     const [r] = await q(
-      `select p.epoch,e.host,t.credential_version version from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 for update of t,p`,
+      `select p.epoch,e.host,t.credential_version version from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 for update of ${renewal ? "p" : "t,p"}`,
       [id],
     );
     requireThat(r, 404);
     return r;
+  }
+  // The backup broker attests that the old prefix can no longer be written.
+  async retire(id: string, epoch: number, destination: string) {
+    requireThat(Object.hasOwn(this.hosts, destination), 400);
+    return this.db.transaction(async (q) => {
+      const r = await this.locked(q, id);
+      requireThat(r.epoch === epoch);
+      requireThat(
+        !(
+          await q(
+            "select 1 from leases where tenant=$1 and expires>clock_timestamp()",
+            [id],
+          )
+        ).length,
+      );
+      await q(
+        "insert into recovery(tenant,epoch,destination) values($1,$2,$3) on conflict do nothing",
+        [id, epoch, destination],
+      );
+      requireThat(
+        (
+          await q(
+            "select 1 from recovery where tenant=$1 and epoch=$2 and destination=$3",
+            [id, epoch, destination],
+          )
+        ).length,
+      );
+    });
+  }
+  async staged(
+    id: string,
+    epoch: number,
+    host: string,
+    lineage: string,
+    sha: string,
+  ) {
+    requireThat(
+      lineage === this.derive("lineage:" + id) &&
+        typeof sha === "string" &&
+        /^[a-f0-9]{64}$/.test(sha),
+      400,
+    );
+    requireThat(
+      (
+        await this.db.query(
+          "update recovery set staged_digest=$4 where tenant=$1 and epoch=$2 and destination=$3 and (staged_digest is null or staged_digest=$4) returning tenant",
+          [id, epoch, host, sha],
+        )
+      ).length,
+    );
   }
   async promote(id: string, epoch: number, host: string, version: number) {
     requireThat(Object.hasOwn(this.hosts, host), 400);
@@ -223,6 +273,14 @@ export class Service {
           await q(
             "select 1 from leases where tenant=$1 and expires>clock_timestamp()",
             [id],
+          )
+        ).length,
+      );
+      requireThat(
+        (
+          await q(
+            "select 1 from recovery where tenant=$1 and epoch=$2 and destination=$3 and staged_digest is not null",
+            [id, epoch, host],
           )
         ).length,
       );
@@ -247,8 +305,16 @@ export class Service {
   ) {
     requireThat(isId(session), 400);
     return this.db.transaction(async (q) => {
-      const r = await this.locked(q, id);
+      const r = await this.locked(q, id, true);
       requireThat(r.host === host && r.epoch === epoch);
+      requireThat(
+        !(
+          await q("select 1 from recovery where tenant=$1 and epoch=$2", [
+            id,
+            epoch,
+          ])
+        ).length,
+      );
       const [lease] = await q(
         `insert into leases values($1,$2,$3,clock_timestamp()+interval '15 seconds')
  on conflict(tenant) do update set epoch=excluded.epoch,session=excluded.session,expires=excluded.expires
@@ -266,6 +332,7 @@ export class Service {
       return {
         epoch,
         version: r.version,
+        ingress: await cellToken(id, epoch, this.signer),
         signing: secret("signing"),
         event: secret("event:" + epoch),
         admin: secret("admin:" + epoch),

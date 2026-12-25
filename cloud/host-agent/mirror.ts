@@ -1,3 +1,4 @@
+import { vaultWriter } from "./vault";
 import { Database } from "bun:sqlite";
 import { mirror, prefix, restore } from "./backup";
 function required(name: string) {
@@ -5,13 +6,17 @@ function required(name: string) {
   if (!v) throw Error("Missing " + name);
   return v;
 }
-const r2 = new Bun.S3Client({
-  endpoint: required("R2_ENDPOINT"),
-  bucket: required("R2_BUCKET"),
-  accessKeyId: required("R2_ACCESS_KEY_ID"),
-  secretAccessKey: required("R2_SECRET_ACCESS_KEY"),
-  region: "auto",
-});
+const vaultOnly =
+  process.argv[2] === "restore" && process.argv[3] === "--vault-only";
+const r2 = vaultOnly
+  ? null
+  : new Bun.S3Client({
+      endpoint: required("R2_ENDPOINT"),
+      bucket: required("R2_BUCKET"),
+      accessKeyId: required("R2_ACCESS_KEY_ID"),
+      secretAccessKey: required("R2_SECRET_ACCESS_KEY"),
+      region: "auto",
+    });
 const vault = new Bun.S3Client({
   bucket: required("VAULT_BUCKET"),
   region: "us-east-2",
@@ -32,6 +37,8 @@ if (process.argv[2] === "restore") {
     ),
   );
 } else {
+  if (!r2) throw Error();
+  const writer = vaultWriter(required("VAULT_BUCKET"));
   const db = new Database(required("CHECKPOINT"), { create: true });
   const endpoint = new URL("/backup", required("DIRECTORY"));
   if (endpoint.protocol !== "https:") throw Error("HTTPS required");
@@ -40,7 +47,7 @@ if (process.argv[2] === "restore") {
   for (;;) {
     const start = Date.now();
     try {
-      if (await mirror(r2, vault, path, db)) unreported = true;
+      if (await mirror(r2, writer, path, db)) unreported = true;
       if (unreported) {
         const res = await fetch(endpoint, {
           method: "POST",

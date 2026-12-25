@@ -93,8 +93,8 @@ resource "aws_security_group" "edge" {
     cidr_blocks = [aws_subnet.cloud.cidr_block]
   }
 }
-resource "aws_security_group" "standby" {
-  name   = "vein-cloud-standby"
+resource "aws_security_group" "gateway" {
+  name   = "vein-cloud-gateway"
   vpc_id = aws_vpc.cloud.id
   ingress {
     from_port       = 8080
@@ -103,11 +103,54 @@ resource "aws_security_group" "standby" {
     security_groups = [aws_security_group.edge.id]
   }
   egress {
+    from_port   = 9092
+    to_port     = 9092
+    protocol    = "tcp"
+    cidr_blocks = [aws_subnet.cloud.cidr_block]
+  }
+  egress {
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
   }
+}
+variable "gateway_ami" { type = string }
+resource "aws_security_group" "standby" {
+  name   = "vein-cloud-standby"
+  vpc_id = aws_vpc.cloud.id
+  ingress {
+    from_port       = 9092
+    to_port         = 9092
+    protocol        = "tcp"
+    security_groups = [aws_security_group.gateway.id]
+  }
+  egress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+resource "aws_instance" "gateway" {
+  ami                         = var.gateway_ami
+  instance_type               = "c8g.medium"
+  subnet_id                   = aws_subnet.cloud.id
+  associate_public_ip_address = true
+  vpc_security_group_ids      = [aws_security_group.gateway.id]
+  root_block_device { encrypted = true }
+  iam_instance_profile = aws_iam_instance_profile.gateway.name
+  user_data            = <<-SCRIPT
+ #!/bin/sh
+ set -eu
+ mkdir -p /etc/systemd/system/vein-cloud-direct.service.d
+ printf '[Service]\nEnvironment=STANDBY_IP=${aws_instance.standby.private_ip}\n' > /etc/systemd/system/vein-cloud-direct.service.d/standby.conf
+ systemctl daemon-reload
+ systemctl enable --now vein-cloud-direct.service
+ SCRIPT
+  metadata_options { http_tokens = "required" }
+  tags = { Name = "vein-cloud-gateway" }
+  lifecycle { prevent_destroy = true }
 }
 resource "aws_instance" "standby" {
   ami                         = var.standby_ami
@@ -116,8 +159,7 @@ resource "aws_instance" "standby" {
   associate_public_ip_address = true
   vpc_security_group_ids      = [aws_security_group.standby.id]
   root_block_device { encrypted = true }
-  iam_instance_profile = aws_iam_instance_profile.standby.name
-  user_data            = "#!/bin/sh\nset -eu\nsystemctl enable --now vein-cloud-host.service vein-cloud-direct.service\n"
+  user_data = "#!/bin/sh\nset -eu\nsystemctl enable --now vein-cloud-host.service\n"
   metadata_options { http_tokens = "required" }
   tags = { Name = "vein-cloud-standby" }
   lifecycle { prevent_destroy = true }
@@ -139,7 +181,7 @@ resource "aws_lb_target_group" "direct" {
 }
 resource "aws_lb_target_group_attachment" "direct" {
   target_group_arn = aws_lb_target_group.direct.arn
-  target_id        = aws_instance.standby.id
+  target_id        = aws_instance.gateway.id
 }
 resource "aws_lb_listener" "direct" {
   load_balancer_arn = aws_lb.direct.arn
@@ -170,18 +212,18 @@ resource "aws_dynamodb_table" "journal" {
   point_in_time_recovery { enabled = true }
   lifecycle { prevent_destroy = true }
 }
-resource "aws_iam_role" "standby" {
-  name               = "vein-cloud-standby"
+resource "aws_iam_role" "gateway" {
+  name               = "vein-cloud-gateway"
   assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }] })
 }
 resource "aws_iam_role_policy" "journal" {
   name   = "vein-cloud-journal"
-  role   = aws_iam_role.standby.id
+  role   = aws_iam_role.gateway.id
   policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:Query"], Resource = aws_dynamodb_table.journal.arn }] })
 }
-resource "aws_iam_instance_profile" "standby" {
-  name = "vein-cloud-standby"
-  role = aws_iam_role.standby.name
+resource "aws_iam_instance_profile" "gateway" {
+  name = "vein-cloud-gateway"
+  role = aws_iam_role.gateway.name
 }
 resource "aws_s3_bucket_server_side_encryption_configuration" "vault" {
   provider = aws.vault

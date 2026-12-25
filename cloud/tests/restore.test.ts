@@ -124,3 +124,37 @@ test("large snapshots survive bounded vault part uploads", async () => {
     await rm(root, { recursive: true });
   }
 });
+
+import { receipt } from "../host-agent/receipts";
+import { recoverLocal } from "../host-agent/recover";
+test("local recovery includes WAL commits and refuses overwrite", async () => {
+  const root = await mkdtemp(tmpdir() + "/vein-local-");
+  const id = crypto.randomUUID(),
+    lineage = crypto.randomUUID(),
+    source = root + "/db",
+    out = root + "/next";
+  const db = new Database(source, { create: true });
+  try {
+    db.run("pragma journal_mode=WAL");
+    db.run("create table cloud_identity(tenant text,lineage text)");
+    db.run("insert into cloud_identity values(?,?)", [id, lineage]);
+    db.run("create table cloud_replay(seq integer primary key)");
+    db.run("insert into cloud_replay values(17)");
+    expect(receipt(source, "order", "a", 18)).toBe("pending");
+    expect(receipt(source, "order", "a", 18, true)).toBe("delivered");
+    await recoverLocal(source, out, id, lineage);
+    expect(receipt(out, "order", "a", 18)).toBe("delivered");
+    expect(receipt(out, "order", "b", 18)).toBe("conflict");
+    const restored = new Database(out, { readonly: true });
+    expect(restored.query("select seq from cloud_replay").values()).toEqual([
+      [18],
+    ]);
+    restored.close();
+    await expect(recoverLocal(source, out, id, lineage)).rejects.toThrow(
+      "unclean",
+    );
+  } finally {
+    db.close();
+    await rm(root, { recursive: true });
+  }
+});

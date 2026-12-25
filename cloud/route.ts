@@ -44,6 +44,7 @@ export async function verify(
   token: string,
   tenant: string,
   secret: string,
+  allowStale = false,
 ): Promise<Route> {
   const [data, mac] = token.split(".");
   if (
@@ -58,7 +59,10 @@ export async function verify(
   const r = JSON.parse(atob(data));
   if (
     r.tenant !== tenant ||
-    !(r.expires > Date.now() && r.expires <= Date.now() + 60000) ||
+    !(
+      r.expires > Date.now() - (allowStale ? 120000 : 0) &&
+      r.expires <= Date.now() + 60000
+    ) ||
     new URL(r.origin).protocol !== "https:"
   )
     throw Error("invalid route");
@@ -87,4 +91,15 @@ export async function validEventKey(raw: string, mac: string, secret: string) {
     Uint8Array.from(mac.match(/../g) ?? [], (x) => parseInt(x, 16)),
     bytes.encode("ingest:" + raw),
   );
+}
+
+export async function cellToken(tenant: string, epoch: number, secret: string) {
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    await key(secret),
+    bytes.encode("cell:" + tenant + ":" + epoch),
+  );
+  return Array.from(new Uint8Array(mac), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
 }

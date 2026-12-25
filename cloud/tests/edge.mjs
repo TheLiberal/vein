@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 const tenant = crypto.randomUUID(),
   secret = crypto.randomUUID(),
   key = await sealEventKey(tenant + "." + "a".repeat(64), secret);
-let epoch = 1,
+let offline = false,
+  epoch = 1,
   keys = [await digest(key)],
   version = 1;
 const received = [];
@@ -17,9 +18,9 @@ const mf = new Miniflare({
     DIRECTORY: "https://dir.test",
     EDGE_TOKEN: secret,
     ROUTE_SECRET: secret,
-    CELL_TOKEN: secret,
   },
   outboundService: async (req) => {
+    if (offline) return new Response(null, { status: 503 });
     if (new URL(req.url).hostname === "dir.test")
       return Response.json({
         token: await sign(
@@ -29,7 +30,7 @@ const mf = new Miniflare({
             keys,
             version,
             origin: "https://host.test",
-            expires: Date.now() + 25000,
+            expires: Date.now() + 2500,
           },
           secret,
         ),
@@ -68,6 +69,11 @@ try {
     await send(path.slice(0, -2) + (path.endsWith("aa") ? "bb" : "aa"), body),
     401,
   );
+  const expanded = await mf.dispatchFetch("https://api.test/" + path, {
+    method: "POST",
+    body: '{"name":"big","data":[' + "1e20,".repeat(15000) + "0]}",
+  });
+  assert.equal(expanded.status, 413);
   assert.equal(await send(path, body), 202);
   await wait(2);
   assert.deepEqual(received, [
@@ -87,6 +93,10 @@ try {
   );
   await wait(5);
   assert.equal(received.at(-1)[1], "after");
+  offline = true;
+  await new Promise((resolve) => setTimeout(resolve, 2600));
+  assert.equal(await send(path, [{ id: "outage", name: "created" }]), 202);
+  offline = false;
   keys = [];
   version++;
   assert.equal(await send("invalidate", { tenant, version }), 200);

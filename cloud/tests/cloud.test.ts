@@ -72,11 +72,22 @@ test("key isolation, revocation and exclusive ownership", async () => {
   await expect(s.promote(id, 1, "ohio", 2)).rejects.toMatchObject({
     status: 409,
   });
+  await expect(s.promote(id, 1, "ohio", 3)).rejects.toMatchObject({
+    status: 409,
+  });
+  await s.retire(id, 1, "ohio");
+  await expect(s.promote(id, 1, "ohio", 3)).rejects.toMatchObject({
+    status: 409,
+  });
+  await s.staged(id, 1, "ohio", grant.lineage, "a".repeat(64));
   expect(await s.promote(id, 1, "ohio", 3)).toBe(2);
   await expect(s.heartbeat(id, "iad", 1, uuid())).rejects.toMatchObject({
     status: 409,
   });
-  expect((await s.heartbeat(id, "ohio", 2, uuid())).version).toBe(3);
+  const replacement = await s.heartbeat(id, "ohio", 2, uuid());
+  expect(replacement.version).toBe(3);
+  expect(replacement.ingress).not.toBe(grant.ingress);
+  expect(other.ingress).not.toBe(grant.ingress);
 });
 test("signed webhook retries credit one session only", async () => {
   const stripe = new Stripe("sk_test_" + uuid()),

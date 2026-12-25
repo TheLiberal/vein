@@ -26,3 +26,8 @@ CREATE TABLE checkout (id text UNIQUE, owner text NOT NULL REFERENCES accounts, 
 CREATE TABLE audit_log (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  owner text NOT NULL, action text NOT NULL, subject text NOT NULL, created_at timestamptz DEFAULT now());
 CREATE TABLE bootstraps (tenant uuid PRIMARY KEY REFERENCES tenants);
+CREATE TABLE recovery (
+ tenant uuid NOT NULL, epoch integer NOT NULL, destination text NOT NULL,
+ retired_at timestamptz NOT NULL DEFAULT clock_timestamp(), staged_digest text,
+ PRIMARY KEY(tenant,epoch), FOREIGN KEY(tenant,epoch) REFERENCES epochs
+);
