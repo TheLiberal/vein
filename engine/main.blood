@@ -486,7 +486,6 @@ priv layer VeinApp(
                 }
             }
         }
-
         if cur_state == CELL_STATE_STANDBY {
             if req.route_id == R_HEALTHZ {
                 return with_epoch_header(
@@ -642,7 +641,6 @@ priv layer VeinApp(
                             (true, .Ok([]))
                         } else {
                             let saved_ms = st.busy_timeout_ms
-                            let saved_waiters = st.active_waiters
                             st.set_busy_timeout_ms(attempt_busy_ms)
                             defer st.set_busy_timeout_ms(saved_ms)
                             match (try st.begin_tx()) {
@@ -656,7 +654,7 @@ priv layer VeinApp(
                                             aborted = true
                                             break
                                         }
-                                        match (try st.ingest_single_event_in_env(batch_items[i].clone(), env_hdr.clone(), ts_now)) {
+                                        match (try st.ingest_event_in_tx(batch_items[i].clone(), env_hdr.clone(), ts_now)) {
                                             .Ok(id) => {
                                                 if is_blank_unicode(id.clone()) {
                                                     err_opt = .Some(bsqlite.Error.Usage)
@@ -672,18 +670,15 @@ priv layer VeinApp(
                                     }
                                     if aborted || !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                                         st.rollback_if_in_tx()
-                                        st.active_waiters = saved_waiters
                                         (true, .Ok([]))
                                     } else if err_opt is .Some(e) {
                                         st.rollback_if_in_tx()
-                                        st.active_waiters = saved_waiters
                                         (false, .Err(e))
                                     } else {
                                         match (try st.commit_tx()) {
                                             .Ok(()) => (false, .Ok(move out))
                                             .Err(e) => {
                                                 st.rollback_if_in_tx()
-                                                st.active_waiters = saved_waiters
                                                 (false, .Err(e))
                                             }
                                         }
@@ -1005,6 +1000,9 @@ priv layer VeinApp(
                 let supports_claim_tokens = match parsed.get_view("claimTokens") { .Some(v) => v.as_bool() ?? false, .None => false }
                 let supports_lease_token = match parsed.get_view("supportsLeaseToken") { .Some(v) => v.as_bool() ?? false, .None => false }
                 let supports_token = supports_lease_token || supports_claim_tokens || proto_ver >= 2
+                if !supports_token {
+                    return with_epoch_header(move json_response(426u16, "{\"error\":\"Connect requires claimTokens or supportsLeaseToken\",\"status\":426}"), cell_epoch)
+                }
                 let app_id = match parsed.get_view("appId") { .Some(v) => v.as_str() ?? "", .None => "" }
                 let env_raw = match parsed.get_view("env") {
                     .Some(v) => v.as_str() ?? ""
@@ -1016,7 +1014,7 @@ priv layer VeinApp(
                     if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                         (true, .Ok([]))
                     } else {
-                        (false, try { st.claim_connect_runs(app_id.clone(), env_filter.clone(), 0, limit, supports_token)? })
+                        (false, try { st.claim_connect_runs(app_id.clone(), env_filter.clone(), 0, limit)? })
                     }
                 })
                 if fenced { return fenced_response(cell_epoch, observed_epoch) }
@@ -1030,8 +1028,8 @@ priv layer VeinApp(
                 for i in 0..runs.len() {
                     if i > 0 { out.push_str(",") }
                     let r = runs[i].clone()
-                    let ct = "${r.lease_token}"
-                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"leaseToken\":${r.lease_token},\"claimGen\":${r.lease_token},\"claimToken\":${json_quote(ct)},\"payload\":${build_execution_payload(r, prod_mode)}}")
+                    let ct = "${r.claim_gen}"
+                    out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"claimGen\":${r.claim_gen},\"leaseToken\":${r.claim_gen},\"claimToken\":${json_quote(ct)},\"payload\":${build_execution_payload(r, prod_mode)}}")
                 }
                 out.push_str("]}")
                 let body = try { out.to_str()? } catch { _ => "{\"runs\":[]}" }
@@ -1083,15 +1081,12 @@ priv layer VeinApp(
                     }
                     .None => "null"
                 }
-                let req_lease_token = match parsed.get_view("leaseToken") {
+                let generation = match parsed.get_view("claimGen") {
                     .Some(v) => v.as_i64() ?? 0
-                    .None => match parsed.get_view("claimGen") {
-                        .Some(gv) => gv.as_i64() ?? 0
+                    .None => match parsed.get_view("leaseToken") {
+                        .Some(v) => v.as_i64() ?? 0
                         .None => match parsed.get_view("claimToken") {
-                            .Some(cv) => match cv.as_str() {
-                                .Some(cs) => std.num.parse_i64(cs) ?? 0
-                                .None => 0
-                            }
+                            .Some(v) => std.num.parse_i64(v.as_str() ?? "") ?? 0
                             .None => 0
                         }
                     }
@@ -1117,7 +1112,13 @@ priv layer VeinApp(
                         let ack_ts = now_ms()
                         match (try st.get_running_run_record(run_id.clone())) {
                             .Err(_) => 2
-                            .Ok(.None) => 3
+                            .Ok(.None) => {
+                                match (try st.connect_run_exists(run_id.clone(), env_raw.clone(), fn_id_filter.clone())) {
+                                    .Ok(true) => 1
+                                    .Ok(false) => 3
+                                    .Err(_) => 2
+                                }
+                            }
                             .Ok(.Some(rec)) => {
                                 let env_mismatch = !env_raw.is_empty() && rec.env != env_raw
                                 let fn_mismatch = !fn_id_filter.is_empty() && rec.fn_id != fn_id_filter
@@ -1128,69 +1129,33 @@ priv layer VeinApp(
                                         .Ok(()) => 1
                                         .Err(_) => 2
                                     }
+                                } else if generation <= 0 || generation != rec.claim_gen {
+                                    1
                                 } else {
-                                    let valid = if req_lease_token > 0 {
-                                        req_lease_token == rec.lease_token
-                                    } else if !rec.token_required && !rec.reclaimed {
-                                        if status == 206u16 && rec.steps_json != "{}" {
-                                            let dup_206 = match (try { std.json.decode<std.json.Value>(resp_body.clone())? } catch { _ => std.json.Value.Null }) {
-                                                .List { items: ops } => {
-                                                    if ops.len() > 0u64 {
-                                                        let cur_steps = try { std.json.decode<std.json.Value>(rec.steps_json.clone())? } catch { _ => std.json.Value.Null }
-                                                        let all_seen = true
-                                                        for oi in 0..ops.len() {
-                                                            let sid = match ops[oi].get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
-                                                            if sid.is_empty() || cur_steps.get_view(sid).is_none() {
-                                                                all_seen = false
-                                                                break
-                                                            }
-                                                        }
-                                                        all_seen
-                                                    } else {
-                                                        false
-                                                    }
-                                                }
-                                                _ => false
-                                            }
-                                            !dup_206
-                                        } else {
-                                            true
-                                        }
-                                    } else {
-                                        false
+                                    let synthetic_resp = http.ClientResponse {
+                                        status,
+                                        headers: headers.clone(),
+                                        body: std.bytes.of_str(resp_body.clone()),
                                     }
-                                    if valid {
-                                        let synthetic_resp = http.ClientResponse {
-                                            status,
-                                            headers: headers.clone(),
-                                            body: std.bytes.of_str(resp_body.clone()),
-                                        }
-                                        let saved_waiters = st.active_waiters
-                                        if (try st.begin_tx()) is .Err(_) {
-                                            2
-                                        } else {
-                                            let applied = apply_run_response(mut st, rec, synthetic_resp, ack_ts)
-                                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                                                st.rollback_if_in_tx()
-                                                st.active_waiters = saved_waiters
-                                                4
-                                            } else if applied {
-                                                match (try st.commit_tx()) {
-                                                    .Ok(()) => 0
-                                                    .Err(_) => {
-                                                        st.rollback_if_in_tx()
-                                                        st.active_waiters = saved_waiters
-                                                        2
-                                                    }
-                                                }
-                                            } else {
-                                                st.rollback_if_in_tx()
-                                                st.active_waiters = saved_waiters
-                                                2
-                                            }
-                                        }
+                                    if (try st.begin_tx()) is .Err(_) {
+                                        2
                                     } else {
-                                        1
+                                        let applied = apply_run_response(mut st, rec, synthetic_resp, ack_ts)
+                                        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                            st.rollback_if_in_tx()
+                                            4
+                                        } else if applied {
+                                            match (try st.commit_tx()) {
+                                                .Ok(()) => 0
+                                                .Err(_) => {
+                                                    st.rollback_if_in_tx()
+                                                    2
+                                                }
+                                            }
+                                        } else {
+                                            st.rollback_if_in_tx()
+                                            2
+                                        }
                                     }
                                 }
                             }

@@ -78,10 +78,13 @@ async function spawnVein(
   return proc;
 }
 
-async function registerApp(port: number, appName: string, url: string, functions: any[]) {
+async function registerApp(port: number, appName: string, url: string, functions: any[], token?: string) {
   const res = await fetch(`http://127.0.0.1:${port}/fn/register`, {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
     body: JSON.stringify({ appName, url, functions }),
   });
   expect(res.ok).toBe(true);
@@ -968,4 +971,72 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
     expect(seen.deb).toBe(1);
     expect(seen.bat).toBe(1);
   });
+});
+
+test("Connect requires admin auth and rejects missing, stale and duplicate generations", async () => {
+  const port = 19327;
+  const token = "connect-test-token";
+  await spawnVein(port, makeTempDb("vein-ack-"), [], { VEIN_ADMIN_TOKEN: token });
+  await registerApp(port, "test-ack", "connect://", [
+    { id: "ack", triggers: [{ event: "ack/start" }] },
+  ], token);
+  await sendEvents(port, { name: "ack/start", data: {} });
+  const post = (route: string, data: object, auth = true) =>
+    fetch(`http://127.0.0.1:${port}/v1/connect/${route}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(auth ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(data),
+    });
+  const poll = { appId: "test-ack", claimTokens: true };
+  expect((await post("poll", poll, false)).status).toBe(401);
+  expect((await post("poll", { appId: "test-ack" })).status).toBe(426);
+  const first: any = await (await post("poll", poll)).json();
+  const { runId, claimGen } = first.runs[0];
+  const ack = { runId, status: 200, body: "true" };
+  expect((await post("ack", { ...ack, claimGen }, false)).status).toBe(401);
+  expect((await post("ack", ack)).status).toBe(409);
+  expect((await post("ack", {
+    runId, claimGen, status: 206, body: JSON.stringify([{ op: "Step", id: "a", data: 1 }]),
+  })).status).toBe(200);
+  const second: any = await (await post("poll", poll)).json();
+  expect(second.runs[0].claimGen).toBeGreaterThan(claimGen);
+  expect(second.runs[0].payload.steps.a).toBe(1);
+  expect((await post("ack", { ...ack, claimGen })).status).toBe(409);
+  const fresh = { ...ack, claimGen: second.runs[0].claimGen };
+  expect((await post("ack", fresh)).status).toBe(200);
+  expect((await post("ack", fresh)).status).toBe(409);
+});
+
+test("upgrading an active Connect lease preserves its generation and renewal time", async () => {
+  const port = 19328;
+  const path = makeTempDb("vein-lease-upgrade-");
+  const engine = await spawnVein(port, path);
+  engine.kill("SIGTERM");
+  await engine.exited;
+  const legacy = new Database(path);
+  const now = Date.now();
+  try {
+    legacy.exec(`
+      ALTER TABLE runs RENAME COLUMN claim_gen TO lease_token;
+      ALTER TABLE runs RENAME COLUMN claimed_at_ms TO leased_at_ms;
+      ALTER TABLE runs DROP COLUMN waiting_child_id;
+      INSERT INTO runs (id, fn_id, app_url, event_id, event_json, events_json, status,
+                        run_after_ms, created_at_ms, started_at_ms, leased_at_ms, lease_token)
+      VALUES ('old', 'job', 'connect://', 'event', '{}', '[]', 'RUNNING',
+              1, 1, 1, ${now}, 17);
+    `);
+  } finally {
+    legacy.close();
+  }
+  await spawnVein(port, path);
+  const migrated = new Database(path, { readonly: true });
+  try {
+    expect(migrated.query("SELECT status, claim_gen, claimed_at_ms, started_at_ms FROM runs WHERE id = 'old'").get())
+      .toEqual({ status: "RUNNING", claim_gen: 17, claimed_at_ms: now, started_at_ms: 1 });
+  } finally {
+    migrated.close();
+  }
 });

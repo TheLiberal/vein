@@ -3,7 +3,7 @@ namespace vein
 /// Parse an Inngest duration string such as "500ms", "10s", "5m", "2h", "7d", "1w",
 /// or combined forms like "1h30m", or a plain integer (milliseconds).
 /// Returns duration in milliseconds.
-pub fn parse_duration_ms(raw: str) -> i64 fails { std.Malformed } {
+pub fn parse_duration_ms(raw: str) -> i64 fails { std.Malformed } ensures { ms => ms >= 0 } {
     let s = raw.trim()
     if s.is_empty() {
         fail std.Malformed { at: 0 }
@@ -25,7 +25,9 @@ pub fn parse_duration_ms(raw: str) -> i64 fails { std.Malformed } {
         let num_start = i
         let val: i64 = 0
         while i < n && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
-            val = val * 10 + (bytes[i] - 48u8).to_i64()
+            let digit = (bytes[i] - 48u8).to_i64()
+            if val > (9223372036854775807 - digit) / 10 { fail std.Malformed { at: i } }
+            val = val * 10 + digit
             i = i + 1
         }
         if i == num_start {
@@ -53,6 +55,7 @@ pub fn parse_duration_ms(raw: str) -> i64 fails { std.Malformed } {
         } else {
             fail std.Malformed { at: unit_start }
         }
+        if val > (9223372036854775807 - total_ms) / mult { fail std.Malformed { at: num_start } }
         total_ms = total_ms + val * mult
         parsed_any = true
     }
@@ -64,7 +67,7 @@ pub fn parse_duration_ms(raw: str) -> i64 fails { std.Malformed } {
 }
 
 /// Convert raw bytes to lowercase hex string.
-pub fn bytes_to_hex(data: [u8]) -> str {
+pub fn bytes_to_hex(data: [u8]) -> str ensures { result => result.len() == data.len() * 2 } {
     let hex_chars: [u8; 16] = [
         48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
         56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
@@ -101,12 +104,25 @@ pub fn sign_request(signing_key: str, body: str, ts_secs: i64) -> str {
 pub fn parse_iso8601_ms(raw: str) -> i64 fails { std.Malformed } {
     let s = raw.trim()
     // If it's a pure integer string, treat as epoch ms directly
-    if !s.is_empty() && !s.contains("-") && !s.contains("T") {
+    if !s.is_empty() && !s.contains("T") {
         let parsed = try { std.num.parse_i64(s)? } catch { _ => fail std.Malformed { at: 0 } }
         return parsed
     }
-    if s.len() < 19 {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    if n < 20 || b[n - 1] != 90u8 || b[4] != 45u8 || b[7] != 45u8 || b[10] != 84u8 || b[13] != 58u8 || b[16] != 58u8 {
         fail std.Malformed { at: 0 }
+    }
+    // Validate bytes before slicing UTF-8 by fixed offsets.
+    let fraction: i64 = 0
+    if n != 20 && (n < 22 || n > 30 || b[19] != 46u8) { fail std.Malformed { at: 19 } }
+    for i in 0..(n - 1) {
+        if i == 4 || i == 7 || i == 10 || i == 13 || i == 16 || i == 19 { continue }
+        if b[i] < 48u8 || b[i] > 57u8 { fail std.Malformed { at: i } }
+        if i >= 20 && i < 23 {
+            let scale: i64 = if i == 20 { 100 } else if i == 21 { 10 } else { 1 }
+            fraction = fraction + (b[i] - 48u8).to_i64() * scale
+        }
     }
     let year = try { std.num.parse_i64(s[0..4])? } catch { _ => fail std.Malformed { at: 0 } }
     let month = try { std.num.parse_i64(s[5..7])? } catch { _ => fail std.Malformed { at: 5 } }
@@ -115,6 +131,12 @@ pub fn parse_iso8601_ms(raw: str) -> i64 fails { std.Malformed } {
     let minute = try { std.num.parse_i64(s[14..16])? } catch { _ => fail std.Malformed { at: 14 } }
     let second = try { std.num.parse_i64(s[17..19])? } catch { _ => fail std.Malformed { at: 17 } }
 
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let last: i64 = if month == 2 { if leap { 29 } else { 28 } }
+        else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if month < 1 || month > 12 || day < 1 || day > last || hour > 23 || minute > 59 || second > 59 {
+        fail std.Malformed { at: 5 }
+    }
     // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01)
     let y = if month <= 2 { year - 1 } else { year }
     let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
@@ -124,7 +146,7 @@ pub fn parse_iso8601_ms(raw: str) -> i64 fails { std.Malformed } {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
     let days = era * 146097 + doe - 719468
     let secs = days * 86400 + hour * 3600 + minute * 60 + second
-    secs * 1000
+    secs * 1000 + fraction
 }
 
 test "parse durations" {

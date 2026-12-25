@@ -1,0 +1,79 @@
+namespace vein
+
+// A power cut may lose a whole transaction. Reopening must expose a prefix
+// of ingest -> claim -> complete, including the corresponding lease fields.
+priv layer EngineCuts(): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sim.TapeCtrl } {
+    fn setup() fails { std.sys.IoError } {
+        std.sim.TapeCtrl.seed(91)
+        try {
+            let st = Store.open_with_sync("/vein.db", true)?
+            defer Store.close(move st)
+            let _ = st.register_app(TEST_APP, 1000)?
+        } catch { _ => fail std.sys.io(.Invalid, "/setup") }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        try {
+            let st = Store.open_with_sync("/vein.db", true)?
+            defer Store.close(move st)
+            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(START_EVENT)?, 1000)?
+            let due = st.claim_due_runs(1010, 1)?
+            if due.len() != 1 { fail bsqlite.Error.Usage }
+            let resp = http.ClientResponse { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("42") }
+            execute_batch(mut st, [.Response { run: due[0].clone(), resp }], [], 1020)?
+        } catch { _ => fail std.sys.io(.Invalid, "/run") }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        try {
+            let st = Store.open_with_sync("/vein.db", true)?
+            defer Store.close(move st)
+            let events = cell_i64(st.db.query_params("SELECT COUNT(*) FROM events", [])?, 0, 0)
+            let rows = st.db.query_params("SELECT status, claim_gen, claimed_at_ms, started_at_ms, output_json, ended_at_ms FROM runs", [])?
+            if events == 0 { return rows.rows.len() == 0 }
+            if events != 1 || rows.rows.len() != 1 { return false }
+            let gen = cell_i64(rows, 0, 1)
+            let claim = cell_i64(rows, 0, 2)
+            let start = cell_i64(rows, 0, 3)
+            let output = cell_str(rows, 0, 4)
+            let end = cell_i64(rows, 0, 5)
+            match cell_str(rows, 0, 0) {
+                "QUEUED" => gen == 0 && claim == 0 && start == 0 && end == 0 && output == "null"
+                "RUNNING" => gen == 1 && claim == 1010 && start == 1010 && end == 0 && output == "null"
+                "COMPLETED" => gen == 1 && claim == 0 && start == 1010 && end == 1020 && output == "42"
+                _ => false
+            }
+        } catch { _ => false }
+    }
+}
+
+@timeout(ms: 240000)
+test "power cuts leave an atomic WAL prefix across ingest claim and completion" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sim.SimDisk(), std.sys.SimFs, EngineCuts() } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0
+        assert sweep.passed()
+    }
+}
+
+test "file backed WAL rollback survives closing and reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-reopen")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let path = std.path.join(dir.path(), "store.db")
+        rollback_fixture(path)?
+        let reopened = Store.open_with_sync(path, true)?
+        defer Store.close(move reopened)
+        assert cell_i64(reopened.db.query_params("SELECT COUNT(*) FROM events", [])?, 0, 0) == 0
+        assert reopened.claim_due_runs(1010, 1)?.len() == 0
+    }
+}
+
+priv fn rollback_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.r#test.Asserts } fails { bsqlite.Error, std.json.Bad } {
+    let st = Store.open_with_sync(path, true)?
+    defer Store.close(move st)
+    let _ = st.register_app(TEST_APP, 1000)?
+    let ev = std.json.decode<std.json.Value>(START_EVENT)?
+    assert (try st.ingest_events_batch([ev.clone(), .Null], "prod", 1000)).is_err()
+}

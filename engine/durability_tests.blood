@@ -1,0 +1,141 @@
+namespace vein
+
+priv const TEST_APP: str = r#"{"appName":"demo","url":"http://demo.test/run","functions":[{"id":"job","triggers":[{"event":"start"}],"retries":2}]}"#
+priv const START_EVENT: str = r#"{"name":"start","data":{}}"#
+
+
+test "duration and UTC parsing preserve units and reject overflow or invalid dates" {
+    verify.property(seed: 55, trials: 200) { mut t =>
+        let a = t.pick(100000)
+        let b = t.pick(60)
+        let ms = t.uint_span(100, 999)
+        (parse_duration_ms("${a}m${b}s") ?? -1) == a.to_i64() * 60000 + b.to_i64() * 1000 &&
+            (parse_iso8601_ms("1969-12-31T23:59:59.${ms}Z") ?? 0) == ms.to_i64() - 1000 &&
+            (try parse_duration_ms("9223372036854775807ms${ms}s")).is_err() &&
+            (try parse_iso8601_ms("2025-02-29T00:00:00.${ms}Z")).is_err()
+    }
+    assert parse_iso8601_ms("-1")? == -1
+    assert parse_iso8601_ms("1970-01-01T00:00:00.1Z")? == 100
+    assert parse_iso8601_ms("1970-01-01T00:00:00.012345Z")? == 12
+    assert (try parse_iso8601_ms("2000-02-29T00:00:00Z")).is_ok()
+    for bad in ["1900-02-29T00:00:00Z","2020-04-31T00:00:00Z","2020-01-01T24:00:00Z","2020-01-01T00:00:00.Z","2020-01-01T00:00:00.1xZ","🤔🤔🤔🤔🤔Z"] {
+        assert (try parse_iso8601_ms(bad)).is_err()
+    }
+    for bad in ["9223372036854775808","9999999999999999999999999w","9223372036854775807s"] {
+        assert (try parse_duration_ms(bad)).is_err()
+    }
+}
+
+test "expression depth fails closed and memo merges preserve other keys" {
+    verify.property(seed: 42, trials: 100) { mut t =>
+        let count = t.uint_span(64, 150)
+        let expr = "true"
+        for i in 0..count { expr = "!$expr" }
+        let key = json_quote("step-$count")
+        let data = "[${t.pick(1000)},null,true,$key]"
+        let merged = merge_step_json(r#"{"previous":42}"#, key.clone(), data.clone())
+        let obj = std.json.decode<std.json.Value>(merged) ?? std.json.Value.Null
+        let actual = obj.get(key) ?? std.json.Value.Null
+        !eval_expr_bool(expr, .Null, .None) && (obj.get("previous") ?? std.json.Value.Null).as_i64() == .Some(42) && "$actual" == data
+    }
+}
+
+test "stub sync and reactor batch apply mixed sibling opcodes once" {
+    provide { std.sys.Host } {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, http.DnsLookup, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sim.TapeCtrl.seed(17)
+        http.ClientStubCtrl.on_put("/run", 200u16, TEST_APP)
+        let shared = std.sync.Shared.new_mutex<Store>(move Store.open_memory()?)
+        defer std.sync.Shared.release_mutex_with<Store>(move shared, { move store => Store.close(move store) })
+        let cell_state = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(CELL_STATE_ACTIVE))
+        defer std.sync.Shared.release<std.sync.Atomic<u64>>(move cell_state)
+        let lease_deadline = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        defer std.sync.Shared.release<std.sync.Atomic<u64>>(move lease_deadline)
+        assert sync_app_url(shared, "http://demo.test/run", "", false, "", 0u64, cell_state, lease_deadline, false, 0u64) is .Ok(1)
+        http.ClientStubCtrl.on_post("/run", 206u16, r#"[{"op":"Sleep","id":"nap","opts":{"duration":"1s"}},{"op":"StepRun","id":"a","data":1},{"op":"Step","id":"b","data":2}]"#)
+        let result: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex(shared, { mut st =>
+            try {
+                let _ = st.ingest_single_event(std.json.decode<std.json.Value>(START_EVENT) ?? .Null, 1000)?
+                let runs = st.claim_due_runs(1000, 1)?
+                assert runs.len() == 1
+                let run = runs[0].clone()
+                if build_run_request(run, "", 1000, false, "", 0u64) is .Some(req) {
+                    let resp = try { http.Client.execute(req)? } catch { _ => fail bsqlite.Error.Usage }
+                    execute_batch(mut st, [.Response { run, resp }], [], 1000)?
+                }
+                assert st.claim_due_runs(1999, 1)?.len() == 0
+                let next = st.claim_due_runs(2000, 1)?
+                assert next.len() == 1
+                assert steps_json_has_key(next[0].steps_json, "a")
+                assert steps_json_has_key(next[0].steps_json, "b")
+                ()
+            }
+        })
+        assert result.is_ok()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    }
+}
+
+test "bad 206 responses fail explicitly and never suspend a sibling control" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty } {
+        std.sim.TapeCtrl.seed(73)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let _ = st.register_app(TEST_APP, 1000)?
+        for bad in [r#"[{"op":"Sleep","id":"s","opts":{"duration":"1s"}},{"op":"Future","id":"x"}]"#,
+            r#"[{"op":"StepRun"}]"#, r#"[{"op":"Sleep","id":"x","opts":{"duration":"9223372036854775807"}}]"#, "{}", "bad"] {
+            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(START_EVENT)?, 1000)?
+            let due = st.claim_due_runs(1000, 1)?
+            assert due.len() == 1
+            let resp = http.ClientResponse { status: 206u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(bad) }
+            execute_batch(mut st, [.Response { run: due[0].clone(), resp }], [], 1010)?
+            let rows = st.db.query_params("SELECT status, error_json FROM runs WHERE id = ?", [txt(due[0].id)])?
+            assert cell_str(rows, 0, 0) == "FAILED"
+            assert cell_str(rows, 0, 1).contains("206")
+        }
+    }
+}
+
+test "child result, cancellation and finish timeout preserve parent steps and clear waiters" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty } {
+        std.sim.TapeCtrl.seed(22)
+        for mode in ["output", "timeout", "cancel", "bulk", "delete"] {
+            let st = Store.open_memory()?
+            defer Store.close(move st)
+            let env = if mode == "delete" { "other" } else { "prod" }
+            let _ = st.register_app("{\"appName\":\"demo\",\"env\":\"$env\",\"url\":\"http://demo.test/run\",\"functions\":[{\"id\":\"job\",\"triggers\":[{\"event\":\"start\"}],\"retries\":2},{\"id\":\"child\",\"timeouts\":{\"finish\":\"50ms\"},\"triggers\":[]}]}", 1000)?
+            let _ = st.ingest_single_event_in_env(std.json.decode<std.json.Value>(START_EVENT)?, env, 1000)?
+            let root = st.claim_due_runs(1000, 1)?
+            assert root.len() == 1
+            let id = root[0].id.clone()
+            assert st.invoke_child_with_steps(id, root[0].claim_gen, r#"{"saved":42}"#, "call", "child", "{}", 1010)?
+            let child = st.claim_due_runs(1020, 1)?
+            assert child.len() == 1
+            let run = child[0].clone()
+            if mode == "output" {
+                let resp = http.ClientResponse { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("plain text") }
+                execute_batch(mut st, [.Response { run: run.clone(), resp }], [], 1030)?
+            } else {
+                assert st.wait_for_event_with_steps(run.id, run.claim_gen, "{}", "w", "go", "", 5000, 1030)?
+                match mode {
+                    "timeout" => st.tick_timers(1070)?
+                    "cancel" => { assert st.cancel_run(run.id, 1070)? == 1 }
+                    "bulk" => { assert st.cancel_fn_runs("prod", "child", 1070)? == 1 }
+                    _ => { assert st.delete_env("other", 1070)? == 2 }
+                }
+            }
+            assert st.db.query_params("SELECT id FROM event_waiters", [])?.rows.len() == 0
+            let resumed = st.claim_due_runs(1100, 1)?
+            if mode == "delete" {
+                assert resumed.len() == 0
+            } else {
+                assert resumed.len() == 1 && resumed[0].id == id
+                let steps = resumed[0].steps_json.clone()
+                assert steps_json_has_key(steps, "saved") && steps_json_has_key(steps, "call")
+                assert steps.contains(if mode == "output" { "plain text" } else { "CancelledError" })
+            }
+            assert !st.complete_run_fast(run.id, run.claim_gen, id, "call", "null", 1200)?
+        }
+    }
+}

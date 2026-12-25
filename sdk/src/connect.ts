@@ -117,9 +117,9 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
             runs: Array<{
               runId: string;
               fnId: string;
+              claimGen?: number;
               leaseToken?: number;
               claimToken?: string;
-              claimGen?: number;
               payload: any;
             }>;
           };
@@ -166,8 +166,8 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 maxAttempts: item.payload?.ctx?.max_attempts ?? 4,
               });
               const canRetryAck =
-                item.leaseToken !== undefined ||
                 item.claimGen !== undefined ||
+                item.leaseToken !== undefined ||
                 (typeof item.claimToken === "string" && item.claimToken.length > 0);
               let ackDeadline = Date.now() + 60_000;
               let ackBackoffMs = 50;
