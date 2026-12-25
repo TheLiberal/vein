@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { runMcpStdioServer } from "./mcp.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CLI_VERSION = "0.4.1";
+const CLI_VERSION = "0.4.2";
 const REPO = "TheLiberal/vein";
 const DEFAULT_URL = process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
 

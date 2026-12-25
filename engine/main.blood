@@ -594,7 +594,7 @@ pub fn main() -> u8 {
         let retention_ms = (retention_days * 86_400_000u64).to_i64()
         let sync_label = if full_sync { "FULL" } else { "NORMAL" }
         let auth_label = if !admin_token.is_empty() { "auth=ON" } else { "auth=OFF" }
-        std.sys.Stdio.eprintln("vein 0.4.1 (blood · async reactor · sync=$sync_label · $auth_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
         let key_worker = signing_key.clone()
         let poll_worker = poll_ms

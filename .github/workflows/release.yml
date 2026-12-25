@@ -159,8 +159,8 @@ jobs:
           mkdir -p ctx/amd64 ctx/arm64 ctx/deploy
           cp deploy/Dockerfile ctx/Dockerfile
           cp deploy/entrypoint.sh ctx/deploy/entrypoint.sh
-          cp "$RUNNER_TEMP/docker-bins/bin-linux-x86_64/vein" ctx/amd64/vein
-          cp "$RUNNER_TEMP/docker-bins/bin-linux-arm64/vein" ctx/arm64/vein
+          tar -xzf "$RUNNER_TEMP/docker-bins/bin-linux-x86_64/vein-linux-x86_64.tar.gz" -C ctx/amd64 vein
+          tar -xzf "$RUNNER_TEMP/docker-bins/bin-linux-arm64/vein-linux-arm64.tar.gz" -C ctx/arm64 vein
           chmod 755 ctx/amd64/vein ctx/arm64/vein ctx/deploy/entrypoint.sh
 
       - name: Set up Docker Buildx
