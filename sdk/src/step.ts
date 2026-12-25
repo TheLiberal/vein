@@ -31,6 +31,8 @@ export interface StepRunnerContext {
   memoizedSteps: Record<string, any>;
   sendEvents: (payloads: EventPayload[]) => Promise<{ ids: string[] }>;
   appId: string;
+  runId?: string;
+  replayCount?: number;
 }
 
 export interface StepTurnController {
@@ -213,15 +215,42 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       payload: EventPayload | EventPayload[]
     ): Promise<{ ids: string[] }> {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
+      const occ = seenCounts.get(rawId) ?? 0;
       const id = nextId(rawId);
       if (hasMemoized(id)) {
         return unwrapMemoized(id);
       }
 
       const task = (async () => {
-        const payloads = Array.isArray(payload) ? payload : [payload];
-        const res = await ctx.sendEvents(payloads);
-        pendingOpcodes.push({ op: "StepRun", id, name, data: res });
+        try {
+          const rawPayloads = Array.isArray(payload) ? payload : [payload];
+          const payloads = rawPayloads.map((p, idx) => {
+            if (typeof p.id === "string" && p.id.trim().length > 0) {
+              return p;
+            }
+            if (ctx.runId && typeof ctx.replayCount === "number") {
+              return {
+                ...p,
+                id: `${ctx.runId}:g${ctx.replayCount}:${encodeURIComponent(rawId)}#${occ}:${idx}`,
+              };
+            }
+            return p;
+          });
+          const res = await ctx.sendEvents(payloads);
+          pendingOpcodes.push({ op: "StepRun", id, name, data: res });
+        } catch (err) {
+          if (
+            err instanceof NonRetriableError ||
+            (err instanceof Error && (err as any).noRetry === true)
+          ) {
+            noRetry = true;
+          }
+          const errObj =
+            err instanceof Error
+              ? { name: err.name, message: err.message, stack: err.stack }
+              : { name: "Error", message: String(err) };
+          pendingOpcodes.push({ op: "StepError", id, name, error: errObj });
+        }
       })();
       pendingTasks.push(task);
       scheduleFlush();

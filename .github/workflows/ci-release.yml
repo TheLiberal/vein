@@ -51,6 +51,13 @@ jobs:
           mkdir -p ../bin
           blood build vein.main -o ../bin/vein --release
           ls -lh ../bin/vein
+      - name: Install Litestream v0.3.13
+        run: |
+          LS_ARCH="${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}"
+          curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-${LS_ARCH}.tar.gz" -o /tmp/litestream.tar.gz
+          tar -xzf /tmp/litestream.tar.gz -C /tmp
+          sudo mv /tmp/litestream /usr/local/bin/litestream
+          litestream version
       - name: Run full SDK E2E, MCP, and kill -9 Chaos suites
         run: |
           cd sdk && bun install && bun test

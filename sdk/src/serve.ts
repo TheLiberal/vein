@@ -192,6 +192,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         run_id?: string;
         attempt?: number;
         max_attempts?: number;
+        replay_count?: number;
       };
     };
     try {
@@ -215,10 +216,14 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         ? Number(req.headers.get("x-inngest-max-attempts"))
         : (fn.opts.retries ?? 3) + 1);
 
+    const replayCount =
+      typeof body.ctx?.replay_count === "number" ? body.ctx.replay_count : undefined;
     const stepTurn = createStepTurn({
       memoizedSteps,
       sendEvents: (payloads) => client.send(payloads),
       appId: client.id,
+      runId,
+      replayCount,
     });
     const step = stepTurn.step;
 

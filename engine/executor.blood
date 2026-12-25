@@ -13,7 +13,7 @@ namespace vein
 /// Build the JSON request body sent to an app endpoint for a single execution turn.
 pub fn build_execution_payload(run: RunRecord) -> str {
     let steps_str = if run.steps_json.is_empty() { "{}" } else { run.steps_json.clone() }
-    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"env\":\"dev\",\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
+    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"replay_count\":${run.replay_count},\"env\":\"dev\",\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
 }
 
 /// Append `?fnId=...&stepId=step` (or `&fnId=...` if query exists) to `app_url`.
@@ -35,14 +35,14 @@ pub fn apply_run_response(
     run: RunRecord,
     resp: http.ClientResponse,
     finish_ms: i64,
-) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
     let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
     let trimmed = body_str.trim()
 
-    // 200 OK -> Run completed! (0 extra SELECTs via complete_run_fast!)
+    // 200 OK -> Run completed! Reload parent relationship from DB inside commit tx so detached children never wake replayed parents.
     if resp.status == 200u16 {
         let out_json = if trimmed.is_empty() { "null" } else { trimmed }
-        let _ = try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), out_json, finish_ms)
+        st.complete_run(run.id.clone(), out_json, finish_ms)?
         return
     }
 
@@ -50,16 +50,66 @@ pub fn apply_run_response(
     if resp.status == 206u16 {
         let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch {
             _ => {
-                let _ = try st.retry_or_fail_run(run, "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)
+                st.retry_or_fail_run(run, "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)?
                 return
             }
         }
         match parsed {
             .List { items } => {
                 if items.len() == 0 {
-                    let _ = try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), "null", finish_ms)
+                    st.complete_run(run.id.clone(), "null", finish_ms)?
                 } else {
                     let cur_steps = run.steps_json.clone()
+                    let handled_any = false
+                    // Pass 1: memoize all completed StepRun/Step opcodes first so a sibling StepError
+                    // in a parallel Promise.all turn never discards already-completed steps.
+                    for i in 0..items.len() {
+                        let op_obj = items[i].clone()
+                        let op_kind = match op_obj.get_view("op") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        if op_kind == "StepRun" || op_kind == "Step" {
+                            let step_id = match op_obj.get_view("id") {
+                                .Some(v) => v.as_str() ?? ""
+                                .None => ""
+                            }
+                            let data_val = match op_obj.get_view("data") {
+                                .Some(v) => { let own = v.to_owned(); "$own" }
+                                .None => "null"
+                            }
+                            cur_steps = st.save_step_fast(run.id.clone(), cur_steps.clone(), step_id, data_val, finish_ms)?
+                            handled_any = true
+                        }
+                    }
+                    // Pass 2: process StepError first so parallel control-flow opcodes (Sleep, WaitForEvent, InvokeFunction)
+                    // can never suppress a step failure / NonRetriableError in the same Promise.all turn.
+                    let had_step_error = false
+                    for i in 0..items.len() {
+                        let op_obj = items[i].clone()
+                        let op_kind = match op_obj.get_view("op") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        if op_kind == "StepError" {
+                            let err_msg = match op_obj.get_view("error") {
+                                .Some(ev) => match ev.get_view("message") {
+                                    .Some(mv) => mv.as_str() ?? "Step error"
+                                    .None => "Step error"
+                                }
+                                .None => "Step error"
+                            }
+                            let no_retry = match resp.headers.get("x-inngest-no-retry") {
+                                .Some(v) => v == "true"
+                                .None => false
+                            }
+                            st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)?
+                            had_step_error = true
+                            break
+                        }
+                    }
+                    if had_step_error { return }
+                    // Pass 3: process control-flow opcodes (Sleep, WaitForEvent, InvokeFunction)
                     for i in 0..items.len() {
                         let op_obj = items[i].clone()
                         let op_kind = match op_obj.get_view("op") {
@@ -71,12 +121,8 @@ pub fn apply_run_response(
                             .None => ""
                         }
 
-                        if op_kind == "StepRun" || op_kind == "Step" {
-                            let data_val = match op_obj.get_view("data") {
-                                .Some(v) => { let own = v.to_owned(); "$own" }
-                                .None => "null"
-                            }
-                            cur_steps = try { st.save_step_fast(run.id.clone(), cur_steps.clone(), step_id, data_val, finish_ms)? } catch { _ => cur_steps }
+                        if op_kind == "StepRun" || op_kind == "Step" || op_kind == "StepError" {
+                            continue
                         } else if op_kind == "Sleep" {
                             let dur_str = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("duration") {
@@ -91,7 +137,8 @@ pub fn apply_run_response(
                                 let delta = try { parse_duration_ms(dur_str)? } catch { _ => 0 }
                                 finish_ms + delta
                             }
-                            let _ = try st.sleep_run(run.id.clone(), step_id, wake_ms)
+                            st.sleep_run(run.id.clone(), step_id, wake_ms)?
+                            handled_any = true
                             break
                         } else if op_kind == "WaitForEvent" {
                             let ev_name = match op_obj.get_view("opts") {
@@ -116,7 +163,8 @@ pub fn apply_run_response(
                                 .None => "1h"
                             }
                             let timeout_ms = try { parse_duration_ms(timeout_str)? } catch { _ => 3_600_000 }
-                            let _ = try st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)
+                            st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)?
+                            handled_any = true
                             break
                         } else if op_kind == "InvokeFunction" {
                             let target_fn = match op_obj.get_view("opts") {
@@ -136,28 +184,18 @@ pub fn apply_run_response(
                                 }
                                 .None => "{}"
                             }
-                            let _ = try st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)
-                            break
-                        } else if op_kind == "StepError" {
-                            let err_msg = match op_obj.get_view("error") {
-                                .Some(ev) => match ev.get_view("message") {
-                                    .Some(mv) => mv.as_str() ?? "Step error"
-                                    .None => "Step error"
-                                }
-                                .None => "Step error"
-                            }
-                            let no_retry = match resp.headers.get("x-inngest-no-retry") {
-                                .Some(v) => v == "true"
-                                .None => false
-                            }
-                            let _ = try st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)
+                            st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)?
+                            handled_any = true
                             break
                         }
+                    }
+                    if !handled_any {
+                        st.retry_or_fail_run(run, "Unsupported 206 opcode from SDK", true, 0, finish_ms)?
                     }
                 }
             }
             _ => {
-                let _ = try st.complete_run(run.id.clone(), trimmed, finish_ms)
+                st.complete_run(run.id.clone(), trimmed, finish_ms)?
             }
         }
         return
@@ -177,7 +215,7 @@ pub fn apply_run_response(
     } else {
         trimmed
     }
-    let _ = try st.retry_or_fail_run(run, err_msg, no_retry, retry_after_ms, finish_ms)
+    st.retry_or_fail_run(run, err_msg, no_retry, retry_after_ms, finish_ms)?
 }
 
 /// Execute a batch of claimed runs concurrently on Blood's non-blocking `http.Client.Reactor`.
@@ -186,6 +224,7 @@ pub fn execute_batch(
     move runs: Vec<RunRecord>,
     signing_key: str,
     max_in_flight: u64,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if runs.len() == 0 { return }
     let ts_now = now_ms()
@@ -218,9 +257,40 @@ pub fn execute_batch(
                 valid_runs.push(move run)
             }
             .None => {
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    let _ = try st.retry_or_fail_run(run.clone(), "Failed to build HTTP request", false, 0, ts_now)
-                })
+                let fail_deadline = now_ms() + 10_000
+                let backoff_ms: i64 = 25
+                loop {
+                    let r_res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                        let saved_waiters = st.active_waiters
+                        try {
+                            st.begin_tx()?
+                            let committed = false
+                            defer {
+                                if !committed {
+                                    st.rollback_if_in_tx()
+                                    st.active_waiters = saved_waiters
+                                }
+                            }
+                            if st.consume_http_run_claim(run.id.clone(), run.claim_token.clone())? {
+                                st.retry_or_fail_run(run.clone(), "Failed to build HTTP request", false, 0, ts_now)?
+                            }
+                            st.commit_tx()?
+                            committed = true
+                            ()
+                        }
+                    })
+                    match r_res {
+                        .Ok(_) => break
+                        .Err(bsqlite.Error.Busy) => {
+                            if now_ms() >= fail_deadline || std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
+                            backoff_ms = std.num.min(backoff_ms * 2, 250)
+                        }
+                        .Err(_) => break
+                    }
+                }
             }
         }
     }
@@ -231,30 +301,116 @@ pub fn execute_batch(
     let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
     let finish_ms = now_ms()
 
-    // Commit all results back to SQLite WAL in ONE Group-Commit transaction!
-    std.sync.Shared.with_mutex(store_lock, { mut st =>
-        let _ = try st.begin_tx()
+    // Commit all results back to SQLite WAL in ONE Group-Commit transaction.
+    // Release `store_lock` between short `Busy` retries so we never starve health checks or HTTP ingestion,
+    // and never silently drop completed run results under prolonged lock contention.
+    // If a non-Busy error occurs inside the group transaction, fall back to per-run transactions so one
+    // failing run cannot roll back unrelated successful runs.
+    let commit_deadline = now_ms() + 30_000
+    let backoff_ms: i64 = 25
+    let need_per_run_fallback = false
+    loop {
+        let commit_res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+            let saved_waiters = st.active_waiters
+            try {
+                st.begin_tx()?
+                let committed = false
+                defer {
+                    if !committed {
+                        st.rollback_if_in_tx()
+                        st.active_waiters = saved_waiters
+                    }
+                }
+                for i in 0..results.len() {
+                    if i >= valid_runs.len() { break }
+                    let run = valid_runs[i].clone()
+                    // Validate & consume claim token so cancelled, reclaimed, or replayed runs are never overwritten
+                    if !st.consume_http_run_claim(run.id.clone(), run.claim_token.clone())? { continue }
+                    match results[i].clone() {
+                        .Ok(resp) => apply_run_response(mut st, run, resp, finish_ms)?
+                        .Err(_) => {
+                            st.retry_or_fail_run(run, "Failed to connect to app endpoint", false, 0, finish_ms)?
+                        }
+                    }
+                }
+                st.commit_tx()?
+                committed = true
+                ()
+            }
+        })
+        match commit_res {
+            .Ok(_) => return
+            .Err(bsqlite.Error.Busy) => {
+                if now_ms() >= commit_deadline || std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
+                    return
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
+                backoff_ms = std.num.min(backoff_ms * 2, 250)
+            }
+            .Err(_) => {
+                need_per_run_fallback = true
+                break
+            }
+        }
+    }
+
+    if need_per_run_fallback {
         for i in 0..results.len() {
             if i >= valid_runs.len() { break }
             let run = valid_runs[i].clone()
-            match results[i].clone() {
-                .Ok(resp) => apply_run_response(mut st, run, resp, finish_ms)
-                .Err(_) => {
-                    let _ = try st.retry_or_fail_run(run, "Failed to connect to app endpoint", false, 0, finish_ms)
+            let item_backoff_ms: i64 = 25
+            loop {
+                let item_res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    let saved_waiters = st.active_waiters
+                    try {
+                        st.begin_tx()?
+                        let committed = false
+                        defer {
+                            if !committed {
+                                st.rollback_if_in_tx()
+                                st.active_waiters = saved_waiters
+                            }
+                        }
+                        if !st.consume_http_run_claim(run.id.clone(), run.claim_token.clone())? {
+                            st.commit_tx()?
+                            committed = true
+                            ()
+                        } else {
+                            match results[i].clone() {
+                                .Ok(resp) => apply_run_response(mut st, run.clone(), resp, finish_ms)?
+                                .Err(_) => {
+                                    st.retry_or_fail_run(run.clone(), "Failed to connect to app endpoint", false, 0, finish_ms)?
+                                }
+                            }
+                            st.commit_tx()?
+                            committed = true
+                            ()
+                        }
+                    }
+                })
+                match item_res {
+                    .Ok(_) => break
+                    .Err(bsqlite.Error.Busy) => {
+                        if now_ms() >= commit_deadline || std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Relaxed) }) {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.Duration { ns: item_backoff_ms * 1_000_000 })
+                        item_backoff_ms = std.num.min(item_backoff_ms * 2, 250)
+                    }
+                    .Err(_) => break
                 }
             }
         }
-        let _ = try st.commit_tx()
-    })
+    }
 }
 
 /// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
-/// Returns number of functions registered if the app responded with a registration payload.
+/// Returns `.Ok(count)` on success or `.Err("storage:...")` / `.Err("upstream:...")` on failure.
 pub fn sync_app_url(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     app_url: str,
     signing_key: str,
-) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } {
+) -> Result<u64, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let ts_now = now_ms()
     let sig = sign_request(signing_key, "", ts_now / 1_000)
     let req = try {
@@ -264,19 +420,87 @@ pub fn sync_app_url(
             .with_header("X-Vein-Pull-Sync", "1")?
             .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
     } catch {
-        _ => return 0
+        _ => return .Err("upstream:failed to build sync request")
     }
     let resp = match (try http.Client.execute(req)) {
         .Ok(r) => r
-        .Err(_) => return 0
+        .Err(_) => return .Err("upstream:failed to reach app endpoint")
     }
-    if resp.status >= 200u16 && resp.status < 300u16 {
-        let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
-        if body.contains("functions") {
-            return std.sync.Shared.with_mutex(store_lock, { mut st =>
-                try { st.register_app(body.clone(), ts_now)? } catch { _ => 0 }
-            })
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("upstream:app returned HTTP ${resp.status}")
+    }
+    let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => return .Err("bad_json") }
+    let parsed_manifest = try { std.json.decode<std.json.Value>(body.clone())? } catch { _ => return .Err("bad_json") }
+    let manifest_valid = match parsed_manifest {
+        .Object { .. } => {
+            let has_url = match parsed_manifest.get_view("url") {
+                .Some(uv) => match uv.as_str() {
+                    .Some(s) => !s.trim().is_empty()
+                    .None => false
+                }
+                .None => false
+            }
+            if !has_url {
+                false
+            } else {
+                match parsed_manifest.get_view("functions") {
+                    .Some(v) => match v.to_owned() {
+                        .List { items } => {
+                            let all_ok = true
+                            for i in 0..items.len() {
+                                let fn_ok = match items[i] {
+                                    .Object { .. } => match items[i].get_view("id") {
+                                        .Some(idv) => match idv.as_str() {
+                                            .Some(s) => !s.trim().is_empty()
+                                            .None => false
+                                        }
+                                        .None => false
+                                    }
+                                    _ => false
+                                }
+                                if !fn_ok {
+                                    all_ok = false
+                                    break
+                                }
+                            }
+                            all_ok
+                        }
+                        _ => false
+                    }
+                    .None => false
+                }
+            }
+        }
+        _ => false
+    }
+    if !manifest_valid {
+        return .Err("bad_json")
+    }
+    let deadline = now_ms() + 250
+    let backoff_ms: i64 = 15
+    loop {
+        let reg_res: Result<u64, str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+            try {
+                .Ok(st.register_app(body.clone(), ts_now)?)
+            } catch {
+                std.json.Bad { .. } => .Err("bad_json")
+                bsqlite.Error.Busy => .Err("busy")
+                e => .Err("storage:${bsqlite.error_text(e)}")
+            }
+        })
+        match reg_res {
+            .Ok(n) => return .Ok(n)
+            .Err(code) => {
+                if code == "busy" {
+                    if now_ms() >= deadline {
+                        return .Err("storage:database is locked")
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
+                    backoff_ms = std.num.min(backoff_ms * 2, 150)
+                } else {
+                    return .Err(code)
+                }
+            }
         }
     }
-    0
 }
