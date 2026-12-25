@@ -173,7 +173,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push multi-arch GHCR image
+      - name: Log in to Docker Hub (optional multi-registry mirror)
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/theliberal/vein:${VEIN_VERSION}"
+            echo "ghcr.io/theliberal/vein:latest"
+            if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+              echo "docker.io/${DOCKERHUB_USERNAME}/vein:${VEIN_VERSION}"
+              echo "docker.io/${DOCKERHUB_USERNAME}/vein:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image(s)
         uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.16.0
         with:
           context: ctx
@@ -182,9 +206,7 @@ jobs:
           push: true
           build-args: |
             BIN_PATH=${TARGETARCH}/vein
-          tags: |
-            ghcr.io/theliberal/vein:${{ inputs.version }}
-            ghcr.io/theliberal/vein:latest
+          tags: ${{ steps.tags.outputs.tags }}
 
   build-packages:
     runs-on: ubuntu-24.04

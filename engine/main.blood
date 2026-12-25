@@ -53,6 +53,8 @@ priv struct Cli {
     retention_days: u64,
     @cli.Command(last_wins: true, default: "900000", value_name: "MS", help: "Reclaim stale RUNNING leases older than MS (default 900000 = 15m)")
     stale_lease_ms: i64,
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Monotonic split-brain fencing epoch; 0 disables fencing (env: VEIN_CELL_EPOCH)")
+    cell_epoch: u64,
     @cli.Command(help: "Production mode: enforce SSRF protection (block RFC1918 private IPs) and full fsync")
     prod: bool,
     @cli.Command(last_wins: true, value_name: "URL", help: "Optional app URL to sync on boot (e.g. http://localhost:3000/api/inngest)")
@@ -95,12 +97,28 @@ priv fn check_admin_auth(req: view http.Request, admin_token: str) -> bool {
     false
 }
 
+priv fn request_cell_epoch(req: view http.Request) -> Option<str> {
+    if req.header("x-vein-cell-epoch") is .Some(v) { return .Some(v) }
+    if req.header("X-Vein-Cell-Epoch") is .Some(v) { return .Some(v) }
+    if req.header("X-VEIN-CELL-EPOCH") is .Some(v) { return .Some(v) }
+    .None
+}
+
+priv fn with_epoch_header(move resp: http.Response, cell_epoch: u64) -> http.Response {
+    if cell_epoch > 0u64 {
+        resp.with_header("X-Vein-Cell-Epoch", "$cell_epoch")
+    } else {
+        resp
+    }
+}
+
 priv layer VeinApp(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     work_gen: view std.sync.Shared<std.sync.Atomic<u64>>,
     signing_key: str,
     event_key: str,
     admin_token: str,
+    cell_epoch: u64,
 ): http.App needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", R_UI)?
@@ -133,17 +151,49 @@ priv layer VeinApp(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if http.unmatched_response(req) is .Some(answer) {
+            return with_epoch_header(move answer, cell_epoch)
+        }
+        if cell_epoch > 0u64 {
+            if request_cell_epoch(req) is .Some(raw_epoch) {
+                let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(raw_epoch.trim())?) } catch { _ => .None }
+                match parsed_opt {
+                    .Some(req_epoch) => {
+                        if req_epoch > cell_epoch {
+                            return with_epoch_header(
+                                move json_response(412u16, "{\"error\":\"Stale cell epoch — cell fenced\",\"localEpoch\":$cell_epoch,\"requestEpoch\":$req_epoch}"),
+                                cell_epoch,
+                            )
+                        }
+                        if req_epoch < cell_epoch {
+                            return with_epoch_header(
+                                move json_response(409u16, "{\"error\":\"Outdated router epoch\",\"localEpoch\":$cell_epoch,\"requestEpoch\":$req_epoch}"),
+                                cell_epoch,
+                            )
+                        }
+                    }
+                    .None => {
+                        return with_epoch_header(
+                            move json_response(400u16, "{\"error\":\"Invalid X-Vein-Cell-Epoch header\"}"),
+                            cell_epoch,
+                        )
+                    }
+                }
+            }
+        }
         let ts_now = now_ms()
         let is_admin_route = match req.route_id {
             R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
         if is_admin_route && !check_admin_auth(req, admin_token.clone()) {
-            return json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN>\",\"status\":401}")
+            return with_epoch_header(
+                move json_response(401u16, "{\"error\":\"Unauthorized: provide Authorization: Bearer <VEIN_ADMIN_TOKEN>\",\"status\":401}"),
+                cell_epoch,
+            )
         }
 
-        match req.route_id {
+        let resp = match req.route_id {
             R_CORS_1 | R_CORS_2 | R_CORS_3 => {
                 http.Response.text(204u16, "")
                     .with_header("Access-Control-Allow-Origin", "*")
@@ -159,7 +209,7 @@ priv layer VeinApp(
             }
             R_METRICS => {
                 if !check_admin_auth(req, admin_token.clone()) {
-                    return json_response(401u16, "{\"error\":\"Unauthorized\",\"status\":401}")
+                    return with_epoch_header(move json_response(401u16, "{\"error\":\"Unauthorized\",\"status\":401}"), cell_epoch)
                 }
                 let body = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     try { st.metrics_text()? } catch { _ => "vein_up 0\n" }
@@ -171,13 +221,13 @@ priv layer VeinApp(
                 if !event_key.is_empty() {
                     let provided = req.param(0) ?? ""
                     if provided != event_key {
-                        return json_response(401u16, "{\"error\":\"Invalid event key\",\"status\":401}")
+                        return with_epoch_header(move json_response(401u16, "{\"error\":\"Invalid event key\",\"status\":401}"), cell_epoch)
                     }
                 }
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
                 let env_hdr = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
-                    _ => return json_response(400u16, "{\"error\":\"Invalid JSON event payload\",\"status\":400}")
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON event payload\",\"status\":400}"), cell_epoch)
                 }
                 let ids: Vec<str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     let out: Vec<str> = []
@@ -222,14 +272,14 @@ priv layer VeinApp(
             R_APP_SYNC => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
-                    _ => return json_response(400u16, "{\"error\":\"Invalid JSON\"}")
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON\"}"), cell_epoch)
                 }
                 let url = match parsed.get_view("url") {
                     .Some(v) => v.as_str() ?? ""
                     .None => ""
                 }
                 if url.is_empty() {
-                    return json_response(400u16, "{\"error\":\"Missing url\"}")
+                    return with_epoch_header(move json_response(400u16, "{\"error\":\"Missing url\"}"), cell_epoch)
                 }
                 let count = sync_app_url(store_lock, url, signing_key.clone())
                 json_response(200u16, "{\"status\":200,\"synced\":$count}")
@@ -387,7 +437,7 @@ priv layer VeinApp(
             R_RT_PUBLISH => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
-                    _ => return json_response(400u16, "{\"error\":\"Invalid JSON\"}")
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON\"}"), cell_epoch)
                 }
                 let channel = match parsed.get_view("channel") {
                     .Some(v) => v.as_str() ?? "default"
@@ -415,6 +465,7 @@ priv layer VeinApp(
             }
             _ => json_response(404u16, "{\"error\":\"Not found\"}")
         }
+        with_epoch_header(move resp, cell_epoch)
     }
 }
 
@@ -556,6 +607,14 @@ pub fn main() -> u8 {
                 .None => args.stale_lease_ms,
             }
         }
+        let cell_epoch = if args.cell_epoch != 0u64 {
+            args.cell_epoch
+        } else {
+            match env_nonempty("VEIN_CELL_EPOCH") {
+                .Some(v) => std.num.parse_u64(v) ?? 0u64,
+                .None => 0u64,
+            }
+        }
         let app_url_opt: Option<str> = match args.app_url {
             .Some(u) => Option.Some(u),
             .None => env_nonempty("VEIN_APP_URL"),
@@ -594,7 +653,8 @@ pub fn main() -> u8 {
         let retention_ms = (retention_days * 86_400_000u64).to_i64()
         let sync_label = if full_sync { "FULL" } else { "NORMAL" }
         let auth_label = if !admin_token.is_empty() { "auth=ON" } else { "auth=OFF" }
-        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+        let epoch_label = if cell_epoch > 0u64 { " · epoch=$cell_epoch" } else { "" }
+        std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
         let key_worker = signing_key.clone()
         let poll_worker = poll_ms
@@ -654,7 +714,7 @@ pub fn main() -> u8 {
                 }
             }
 
-            provide { VeinApp(store_shared, work_shared, signing_key.clone(), event_key.clone(), admin_token.clone()) } {
+            provide { VeinApp(store_shared, work_shared, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch) } {
                 let opts = http.ServeOptions { addr: http.ANY_ADDR }
                 let bind_attempts: u64 = 0u64
                 while bind_attempts < 20u64 {
