@@ -336,6 +336,12 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     }
     const event = body.event;
     const events = body.events && body.events.length > 0 ? body.events : [event];
+    if (body.steps !== undefined && (!body.steps || typeof body.steps !== "object" || Array.isArray(body.steps))) {
+      return Response.json(
+        { error: "Invalid step map" },
+        { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
     const memoizedSteps = body.steps ?? {};
     const runId = body.ctx?.run_id ?? req.headers.get("x-inngest-run-id") ?? "";
     const attempt =

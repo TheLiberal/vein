@@ -680,3 +680,36 @@ test("caught child failures resume in control order before repeated step IDs", a
   }
   throw new Error("Child failures did not settle");
 });
+
+test("malformed plaintext replay aborts before catch blocks, sibling writes or controls", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  let effects = 0;
+  let caught = 0;
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step, event }) => {
+    const read = () => {
+      switch (event.data) {
+        case "send": return step.sendEvent("a", { name: "done", data: {} });
+        case "wait": return step.waitForEvent("a", { event: "done", timeout: "1h" });
+        case "sleep": return step.sleep("a", 1);
+        case "until": return step.sleepUntil("a", 0);
+        case "invoke": return step.invoke("a", { function: "child" });
+        default: return step.run("a", () => 1);
+      }
+    };
+    return Promise.all([
+      step.run("effect", () => ++effects),
+      step.sleep("control", "7d"),
+      read().catch(() => ++caught),
+    ]);
+  });
+  const { POST } = serve({ client, functions: [fn] });
+  for (const data of ["run", "send", "wait", "sleep", "until", "invoke"]) {
+    const a = data === "sleep" || data === "until" ? { data: "not null" } : "legacy";
+    const res = await POST(post({ name: "start", data }, { a }));
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+  }
+  expect((await POST(post({ name: "start" }, []))).status).toBe(400);
+  expect(effects).toBe(0);
+  expect(caught).toBe(0);
+});

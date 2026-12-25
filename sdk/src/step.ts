@@ -104,7 +104,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       while (!disposed) {
         const observed = replayQueue;
         await observed;
-        if (codec || pendingControl || controlContinuations.length || laterContinuations.length) {
+        if (codec || replayStarted || pendingControl || controlContinuations.length || laterContinuations.length) {
           await new Promise<void>(resolve => setTimeout(resolve, 0));
         }
         if (disposed) return;
@@ -190,12 +190,14 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     return `__vein:step:${count}:${rawId}`;
   }
 
-  // Release all queued decryptions together in registration order. This keeps
+  // Release all queued replay results together in registration order. This keeps
   // duplicate IDs stable regardless of WebCrypto completion order.
   let replayQueue = Promise.resolve();
+  let replayStarted = false;
   let decoding = false;
   const decoders: Array<() => Promise<() => void>> = [];
-  function replay<T>(decode: () => Promise<T>): Promise<T> {
+  function replay<T>(decode: () => T | Promise<T>): Promise<T> {
+    replayStarted = true;
     return new Promise<T>((resolve, reject) => {
       decoders.push(async () => {
         try {
@@ -242,11 +244,18 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     throw new NonRetriableError(`Invalid step envelope for ${id}`);
   }
 
+  function replayData(id: string) {
+    return replay(() => {
+      const data = unwrapMemoized(id);
+      return codec ? codec.decode(id, data) : data;
+    });
+  }
+
   function replaySleep(id: string) {
     const validate = () => {
       if (unwrapMemoized(id) !== null) throw new NonRetriableError("Invalid sleep result");
     };
-    return resumeControl(() => codec ? replay(async () => validate()) : validate());
+    return resumeControl(() => replay(validate));
   }
 
   const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
@@ -262,7 +271,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const id = idOrOptions === fetchStep ? `__vein:fetch:${fetchCount++}` : nextId(rawId);
 
       if (hasMemoized(id)) {
-        return codec ? replay(() => codec!.decode(id, unwrapMemoized(id))) : unwrapMemoized(id);
+        return replayData(id);
       }
 
       enqueue(async () => {
@@ -322,12 +331,11 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (hasMemoized(id)) {
-        if (!codec) return resumeControl(() => unwrapMemoized(id));
         return resumeControl(() => replay(async () => {
           const event = unwrapMemoized(id);
-          if (event === null) return null;
+          if (!codec || event === null) return event;
           if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
-          return await codec!.event(event) as TEvent;
+          return await codec.event(event) as TEvent;
         }));
       }
 
@@ -357,7 +365,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const occ = seenCounts.get(rawId) ?? 0;
       const id = nextId(rawId);
       if (hasMemoized(id)) {
-        return codec ? replay(() => codec!.decode(id, unwrapMemoized(id))) : unwrapMemoized(id);
+        return replayData(id);
       }
 
       enqueue(async () => {
@@ -392,7 +400,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (codec) throw new NonRetriableError("Encrypted step.invoke is unsupported");
-      if (hasMemoized(id)) return resumeControl(() => unwrapMemoized(id));
+      if (hasMemoized(id)) return resumeControl(() => replayData(id));
 
       const targetFn = opts.function as any;
       const fnId =
