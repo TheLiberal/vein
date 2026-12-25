@@ -25,6 +25,9 @@ for (const load of [require, path => import(path)]) {
     await once(server, "listening");
     const result = await fetch("http://127.0.0.1:" + server.address().port + path, init);
     assert.equal(await result.json(), 123);
+    const emptyPost = await fetch(result.url, { method: "POST" });
+    assert.equal(emptyPost.status, 400);
+    assert.equal((await emptyPost.json()).error, "Invalid JSON body");
   } finally {
     server.close();
   }
@@ -33,6 +36,10 @@ for (const load of [require, path => import(path)]) {
     const request = new Request("http://localhost" + path, init);
     const result = await serve(opts)(name === "bun" ? request : { request });
     assert.equal(await result.json(), 123);
+    const emptyRequest = new Request(request.url, { method: "POST" });
+    const emptyPost = await serve(opts)(name === "bun" ? emptyRequest : { request: emptyRequest });
+    assert.equal(emptyPost.status, 400);
+    assert.equal((await emptyPost.json()).error, "Invalid JSON body");
   }
   const lambda = await load(pkg.name + "/lambda");
   const result = await lambda.serve(opts)({
@@ -51,4 +58,8 @@ for (const load of [require, path => import(path)]) {
     code() {}, header() {}, send(value) { sent = value; },
   });
   assert.equal(sent, "123");
+  await fastify.serve(opts)({ url: path, headers: {}, method: "POST" }, {
+    code(status) { assert.equal(status, 400); }, header() {}, send(value) { sent = value; },
+  });
+  assert.equal(JSON.parse(sent).error, "Invalid JSON body");
 }

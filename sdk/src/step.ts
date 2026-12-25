@@ -80,7 +80,9 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   let disposed = false;
   let resolveTurn!: (interrupt: StepInterrupt) => void;
 
-  const turnInterrupt = new Promise<StepInterrupt>((resolve) => {
+  let rejectTurn!: (error: unknown) => void;
+  const turnInterrupt = new Promise<StepInterrupt>((resolve, reject) => {
+    rejectTurn = reject;
     resolveTurn = resolve;
   });
 
@@ -129,7 +131,17 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   let replayQueue = Promise.resolve();
   function replay<T>(decode: () => Promise<T>): Promise<T> {
     const result = replayQueue.then(decode);
-    replayQueue = result.then(() => {}, () => {});
+    replayQueue = result.then(
+      () => {},
+      error => {
+        if (!disposed) {
+          disposed = true;
+          rejectTurn(error);
+        }
+      }
+    );
+    // Let awaiting branches register follow-up steps before committing a sibling control.
+    pendingTasks.push(replayQueue.then(() => {}));
     return result;
   }
 
@@ -162,12 +174,17 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const id = idOrOptions === fetchStep ? `__vein:fetch:${fetchCount++}` : nextId(rawId);
 
       if (hasMemoized(id)) {
-        const data = unwrapMemoized(id);
-        return codec ? replay(() => codec!.decode(id, data)) : data;
+        return codec ? replay(() => codec!.decode(id, unwrapMemoized(id))) : unwrapMemoized(id);
       }
 
       const task = (async () => {
         try {
+          if (codec) {
+            // Authenticate memoized siblings in this batch before starting side effects.
+            await Promise.resolve();
+            await replayQueue;
+            if (disposed) return;
+          }
           const result = await activeStep.run(ctx, () => fn(...input));
           const serialized = result === undefined ? null : JSON.parse(JSON.stringify(result));
           pendingOpcodes.push({ op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized });
@@ -228,10 +245,13 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (hasMemoized(id)) {
-        const event = unwrapMemoized(id);
-        if (!codec || event === null) return event;
-        if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
-        return replay(() => codec!.event(event)) as Promise<TEvent>;
+        if (!codec) return unwrapMemoized(id);
+        return replay(async () => {
+          const event = unwrapMemoized(id);
+          if (event === null) return null;
+          if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
+          return await codec!.event(event) as TEvent;
+        });
       }
 
       const ifExpr =
@@ -261,12 +281,17 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const occ = seenCounts.get(rawId) ?? 0;
       const id = nextId(rawId);
       if (hasMemoized(id)) {
-        const data = unwrapMemoized(id);
-        return codec ? replay(() => codec!.decode(id, data)) : data;
+        return codec ? replay(() => codec!.decode(id, unwrapMemoized(id))) : unwrapMemoized(id);
       }
 
       const task = (async () => {
         try {
+          if (codec) {
+            // Authenticate memoized siblings in this batch before starting side effects.
+            await Promise.resolve();
+            await replayQueue;
+            if (disposed) return;
+          }
           const rawPayloads = Array.isArray(payload) ? payload : [payload];
           const payloads = rawPayloads.map((p, idx) => {
             if (typeof p.id === "string" && p.id.trim().length > 0) {

@@ -331,3 +331,47 @@ test("mixed-client serve uses the function client's encryption and transport for
   expect(sent[1].data.__vein_enc_v1).toBe(true);
   expect(JSON.stringify(sent)).not.toContain("sensitive");
 });
+
+test("encrypted replay authenticates before parallel control, side effects and errors", async () => {
+  let event: any;
+  let effects = 0;
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await client.send({ name: "start", data: {} });
+  const task = (kind: string, fail = false) => {
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+      const first = async () => {
+        if (kind === "wait") await step.waitForEvent("a", { event: "start", timeout: "1h" });
+        else if (kind === "send") await step.sendEvent("a", { name: "done", data: {} });
+        else await step.run("a", () => "value");
+        await step.run("follow", () => ++effects);
+      };
+      return Promise.all([
+        fail ? step.run("fail", () => { effects++; throw new Error("transient"); }) : step.sleep("b", "7d"),
+        first(),
+      ]);
+    });
+    return serve({ client, functions: [fn] }).POST;
+  };
+  const run = task("run");
+  const ops = await (await run(post(event))).json();
+  const data = ops.find((op: any) => op.id === "a").data;
+  const invalid = { ...data, ct: "bad" };
+  for (const kind of ["run", "wait", "send"]) {
+    for (const fail of [true, false]) {
+      const value = kind === "wait" ? { ...event, data: invalid } : invalid;
+      const res = await task(kind, fail)(post(event, { a: { data: value } }));
+      expect(res.status).toBe(400);
+      expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+    }
+  }
+  expect(effects).toBe(0);
+  const next = await run(post(event, { a: { data } }));
+  expect((await next.json()).map((op: any) => op.id).sort()).toEqual(["b", "follow"]);
+  expect(effects).toBe(1);
+});

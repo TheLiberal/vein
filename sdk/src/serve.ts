@@ -328,6 +328,12 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       );
     }
 
+    if (typeof body?.event?.name !== "string") {
+      return Response.json(
+        { error: "Missing event name" },
+        { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
     const event = body.event;
     const events = body.events && body.events.length > 0 ? body.events : [event];
     const memoizedSteps = body.steps ?? {};
