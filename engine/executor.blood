@@ -440,6 +440,7 @@ priv fn build_run_request(
     ts_now: i64,
     prod_mode: bool,
     outbound_proxy: str,
+    cell_epoch: u64,
 ) -> Option<http.ClientRequest> {
     let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
     let payload = build_execution_payload(run.clone(), prod_mode)
@@ -463,7 +464,12 @@ priv fn build_run_request(
         } else {
             move r
         }
-        Option.Some(move r2)
+        let r3 = if cell_epoch > 0u64 {
+            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r2
+        }
+        Option.Some(move r3)
     } catch {
         _ => Option.None
     }
@@ -484,8 +490,9 @@ priv fn submit_resolved_run(
     retried_stale: bool,
     prod_mode: bool,
     outbound_proxy: str,
+    cell_epoch: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
-    let req_opt = build_run_request(run.clone(), signing_key, ts_now, prod_mode, outbound_proxy)
+    let req_opt = build_run_request(run.clone(), signing_key, ts_now, prod_mode, outbound_proxy, cell_epoch)
     let .Some(req) = move req_opt else {
         completed.push(CompletedRun.Error { run, msg: "Failed to build HTTP request", no_retry: false })
         return
@@ -558,6 +565,7 @@ priv fn dispatch_run_nonblocking(
     prod_mode: bool,
     outbound_proxy: str,
     proxy_addrs: Vec<str>,
+    cell_epoch: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
     let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
     if check_outbound_url_syntax(invoke_url.clone(), prod_mode) is .Some(reason) {
@@ -593,6 +601,7 @@ priv fn dispatch_run_nonblocking(
             retried_stale,
             prod_mode,
             outbound_proxy,
+            cell_epoch,
         )
         return
     }
@@ -621,6 +630,7 @@ priv fn dispatch_run_nonblocking(
                         retried_stale,
                         prod_mode,
                         outbound_proxy,
+                        cell_epoch,
                     )
                 }
                 .None => {
@@ -699,6 +709,11 @@ pub fn run_dispatcher(
     prod_mode: bool,
     outbound_proxy: str,
     proxy_addrs: Vec<str>,
+    cell_epoch: u64,
+    cell_state: std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     drain_done: std.sync.Shared<std.sync.Atomic<bool>>,
     dns_req_sink: view std.sync.Sink<str>,
@@ -720,6 +735,17 @@ pub fn run_dispatcher(
 
     while true {
         let stopping = std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) })
+        let _ = cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant)
+        let cur_state = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+        if cur_state == CELL_STATE_FENCED {
+            break
+        }
+        if cur_state == CELL_STATE_STANDBY {
+            if stopping { break }
+            let sb_ms = std.num.max(poll_ms, 10u64)
+            let _ = try core.poll_once(Option.Some(sb_ms * 1_000_000u64))
+            continue
+        }
         let ts = now_ms()
 
         if stopping && !draining {
@@ -743,15 +769,21 @@ pub fn run_dispatcher(
                     if pending_dns.remove(res.host) is .Some(waiters) {
                         for w in move waiters {
                             if pending_dns_count > 0u64 { pending_dns_count = pending_dns_count - 1u64 }
-                            if draining {
+                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                // Cell fenced while waiting for DNS; drop without dispatching or writing SQLite!
+                            } else if draining {
                                 requeue_runs.push(w.run)
                             } else if ts - w.run.leased_at_ms > stale_lease_ms || (w.run.finish_deadline_ms > 0 && ts >= w.run.finish_deadline_ms) {
                                 // Lease or finish deadline already expired while waiting for DNS; drop without dispatching!
                             } else {
                                 let still_leased = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                                    try { st.is_http_lease_active(w.run.id.clone(), w.run.lease_token)? } catch { _ => false }
+                                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                        false
+                                    } else {
+                                        try { st.is_http_lease_active(w.run.id.clone(), w.run.lease_token)? } catch { _ => false }
+                                    }
                                 })
-                                if still_leased {
+                                if still_leased && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                                     match res.addrs.clone() {
                                         .Some(addrs) => {
                                             if check_outbound_addrs(addrs.view_of(), prod_mode) is .Some(reason) {
@@ -772,6 +804,7 @@ pub fn run_dispatcher(
                                                     w.retried_stale,
                                                     prod_mode,
                                                     outbound_proxy.clone(),
+                                                    cell_epoch,
                                                 )
                                             }
                                         }
@@ -803,14 +836,20 @@ pub fn run_dispatcher(
             pending_dns_count = 0u64
         }
 
+        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+            break
+        }
+
         // Flush any requeue_runs BEFORE checking drain exit conditions so no run is ever dropped on break!
         if requeue_runs.len() > 0u64 {
             std.sync.Shared.with_mutex(store_lock, { mut st =>
-                if (try st.begin_tx()) is .Ok(()) {
+                if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
                     for ri in 0..requeue_runs.len() {
                         let _ = try st.requeue_run_if_leased(requeue_runs[ri].id.clone(), requeue_runs[ri].lease_token, ts)
                     }
-                    if (try st.commit_tx()) is .Err(_) {
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        st.rollback_tx()
+                    } else if (try st.commit_tx()) is .Err(_) {
                         st.rollback_tx()
                     }
                 }
@@ -862,32 +901,52 @@ pub fn run_dispatcher(
 
             if claim_cap > 0 || need_timer || need_reclaim || need_maint {
                 due_to_dispatch = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    if need_timer {
-                        let _ = try st.tick_timers(ts)
-                        last_timer_ms = ts
-                        ran_timer = true
-                    }
-                    if need_reclaim {
-                        reclaimed_count = try { st.reclaim_stale_runs(ts, stale_lease_ms)? } catch { _ => 0 }
-                        last_reclaim_ms = ts
-                        ran_reclaim = true
-                        if in_flight.len() > 0u64 || pending_dns_count > 0u64 {
-                            active_leases_opt = try { Option.Some(st.active_http_leases()?) } catch { _ => .None }
-                        }
-                    }
-                    if need_maint {
-                        let _ = try st.maintain_wal_and_prune(ts, retention_ms)
-                        last_maint_ms = ts
-                    }
-                    let claimed = if claim_cap > 0 && !(prod_mode && is_default_signing_key(signing_key.clone())) {
-                        try { st.claim_due_runs(0, claim_cap)? } catch { _ => [] }
-                    } else {
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                         []
+                    } else {
+                        if need_timer && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            let _ = try st.tick_timers(ts)
+                            last_timer_ms = ts
+                            ran_timer = true
+                        }
+                        if need_reclaim && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            if (try st.begin_tx()) is .Ok(()) {
+                                let rec_opt: Option<i64> = try { Option.Some(st.reclaim_stale_runs(ts, stale_lease_ms)?) } catch { _ => Option.None }
+                                match rec_opt {
+                                    .Some(rc) => {
+                                        if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                            if (try st.commit_tx()) is .Ok(()) {
+                                                reclaimed_count = rc
+                                                last_reclaim_ms = ts
+                                                ran_reclaim = true
+                                                if in_flight.len() > 0u64 || pending_dns_count > 0u64 {
+                                                    active_leases_opt = try { Option.Some(st.active_http_leases()?) } catch { _ => .None }
+                                                }
+                                            } else {
+                                                st.rollback_tx()
+                                            }
+                                        } else {
+                                            st.rollback_tx()
+                                        }
+                                    }
+                                    .None => st.rollback_tx()
+                                }
+                            }
+                        }
+                        if need_maint && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            let _ = try st.maintain_wal_and_prune(ts, retention_ms)
+                            last_maint_ms = ts
+                        }
+                        let claimed = if claim_cap > 0 && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && !(prod_mode && is_default_signing_key(signing_key.clone())) {
+                            try { st.claim_due_runs(0, claim_cap)? } catch { _ => [] }
+                        } else {
+                            []
+                        }
+                        if claimed.len() == 0u64 && in_flight.len() == 0u64 && pending_dns_count == 0u64 {
+                            next_wake_opt = try { st.next_wakeup_ms(stale_lease_ms)? } catch { _ => .None }
+                        }
+                        claimed
                     }
-                    if claimed.len() == 0u64 && in_flight.len() == 0u64 && pending_dns_count == 0u64 {
-                        next_wake_opt = try { st.next_wakeup_ms(stale_lease_ms)? } catch { _ => .None }
-                    }
-                    claimed
                 })
             }
         }
@@ -952,7 +1011,13 @@ pub fn run_dispatcher(
 
         // Now dispatch newly claimed runs (after Step 1.5 reconciliation!)
         if due_to_dispatch.len() > 0u64 {
+            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                break
+            }
             for run in move due_to_dispatch {
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    break
+                }
                 dispatch_run_nonblocking(
                     mut core,
                     reactor_cfg,
@@ -972,18 +1037,21 @@ pub fn run_dispatcher(
                     prod_mode,
                     outbound_proxy.clone(),
                     proxy_addrs.clone(),
+                    cell_epoch,
                 )
             }
         }
 
         // Requeue any runs deferred due to DNS queue saturation in Step 1
-        if requeue_runs.len() > 0u64 {
+        if requeue_runs.len() > 0u64 && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
             std.sync.Shared.with_mutex(store_lock, { mut st =>
-                if (try st.begin_tx()) is .Ok(()) {
+                if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
                     for r in move requeue_runs {
                         let _ = try st.requeue_run_if_leased(r.id.clone(), r.lease_token, ts)
                     }
-                    if (try st.commit_tx()) is .Err(_) {
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        st.rollback_tx()
+                    } else if (try st.commit_tx()) is .Err(_) {
                         st.rollback_tx()
                     }
                 }
@@ -1154,9 +1222,12 @@ pub fn run_dispatcher(
 
         // Re-submit any stale keep-alive connection failures once on a fresh socket
         let retry_requeue: Vec<RunRecord> = []
-        if retry_stale_runs.len() > 0u64 {
+        if retry_stale_runs.len() > 0u64 && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
             let retry_ts = now_ms()
             for r in move retry_stale_runs {
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    break
+                }
                 dispatch_run_nonblocking(
                     mut core,
                     reactor_cfg,
@@ -1176,14 +1247,18 @@ pub fn run_dispatcher(
                     prod_mode,
                     outbound_proxy.clone(),
                     proxy_addrs.clone(),
+                    cell_epoch,
                 )
             }
         }
 
         // 5. Commit all responses completed on THIS tick atomically!
         // Enforces `timeouts.finish` before applying responses, and rolls back on any storage error
-        // so partial state (e.g. WAITING without event_waiters) is never committed and SQLite never wedges.
+        // or if the cell became fenced before commit.
         if completed.len() > 0u64 || retry_requeue.len() > 0u64 {
+            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                break
+            }
             let finish_ms = now_ms()
             let need_finish_check = false
             for ci in 0..completed.len() {
@@ -1200,111 +1275,139 @@ pub fn run_dispatcher(
                     }
                 }
             }
-            std.sync.Shared.with_mutex(store_lock, { mut st =>
-                let finish_tick_ok = if need_finish_check {
-                    (try st.tick_timers(finish_ms)).is_ok()
-                } else {
+            let fenced_during_commit = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                     true
-                }
-                let batch_committed = if finish_tick_ok && (try st.begin_tx()) is .Ok(()) {
-                    let all_ok = true
-                    for ci in 0..completed.len() {
-                        match completed[ci].clone() {
-                            CompletedRun.Response { run, resp } => {
-                                if !apply_run_response(mut st, run, resp, finish_ms) {
-                                    all_ok = false
-                                    break
-                                }
-                            }
-                            CompletedRun.Error { run, msg, no_retry } => {
-                                if (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)) is .Err(_) {
-                                    all_ok = false
-                                    break
-                                }
-                            }
-                        }
+                } else {
+                    let finish_tick_ok = if need_finish_check {
+                        (try st.tick_timers(finish_ms)).is_ok()
+                    } else {
+                        true
                     }
-                    if all_ok {
-                        for ri in 0..retry_requeue.len() {
-                            if (try st.requeue_run_if_leased(retry_requeue[ri].id.clone(), retry_requeue[ri].lease_token, finish_ms)) is .Err(_) {
+                    let batch_aborted = false
+                    let batch_committed = if finish_tick_ok && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
+                        let all_ok = true
+                        for ci in 0..completed.len() {
+                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                batch_aborted = true
                                 all_ok = false
                                 break
                             }
-                        }
-                    }
-                    if all_ok {
-                        match (try st.commit_tx()) {
-                            .Ok(()) => true
-                            .Err(_) => {
-                                st.rollback_tx()
-                                false
-                            }
-                        }
-                    } else {
-                        st.rollback_tx()
-                        false
-                    }
-                } else {
-                    false
-                }
-
-                // Fallback: if one item in the group commit hit a storage error (e.g. transient lock),
-                // commit each healthy item in its own isolated transaction and retain uncommitted items
-                // in `pending_commits` to retry on the next tick (while their lease is still valid)!
-                if !batch_committed {
-                    for item in move completed {
-                        let finish_expired = match item {
-                            CompletedRun.Response { run, .. } => run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms
-                            CompletedRun.Error { run, .. } => run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms
-                        }
-                        // Never commit an expired run if `tick_timers` failed to cancel it first
-                        let committed_one = if finish_expired && !finish_tick_ok {
-                            false
-                        } else if (try st.begin_tx()) is .Ok(()) {
-                            let ok = match item.clone() {
-                                CompletedRun.Response { run, resp } => apply_run_response(mut st, run, resp, finish_ms)
-                                CompletedRun.Error { run, msg, no_retry } => (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)).is_ok()
-                            }
-                            if ok {
-                                match (try st.commit_tx()) {
-                                    .Ok(()) => true
-                                    .Err(_) => {
-                                        st.rollback_tx()
-                                        false
+                            match completed[ci].clone() {
+                                CompletedRun.Response { run, resp } => {
+                                    if !apply_run_response(mut st, run, resp, finish_ms) {
+                                        all_ok = false
+                                        break
                                     }
                                 }
-                            } else {
-                                st.rollback_tx()
-                                false
+                                CompletedRun.Error { run, msg, no_retry } => {
+                                    if (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)) is .Err(_) {
+                                        all_ok = false
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if all_ok {
+                            for ri in 0..retry_requeue.len() {
+                                if (try st.requeue_run_if_leased(retry_requeue[ri].id.clone(), retry_requeue[ri].lease_token, finish_ms)) is .Err(_) {
+                                    all_ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if batch_aborted || !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            st.rollback_tx()
+                            batch_aborted = true
+                            true
+                        } else if all_ok {
+                            match (try st.commit_tx()) {
+                                .Ok(()) => true
+                                .Err(_) => {
+                                    st.rollback_tx()
+                                    false
+                                }
                             }
                         } else {
+                            st.rollback_tx()
                             false
                         }
-                        if !committed_one {
-                            let still_fresh = match item {
-                                CompletedRun.Response { run, .. } => finish_ms - run.leased_at_ms < stale_lease_ms
-                                CompletedRun.Error { run, .. } => finish_ms - run.leased_at_ms < stale_lease_ms
-                            }
-                            if still_fresh && pending_commits.len() < 1024u64 {
-                                pending_commits.push(move item)
-                            }
-                        }
+                    } else {
+                        false
                     }
-                    for r in move retry_requeue {
-                        if (try st.begin_tx()) is .Ok(()) {
-                            if (try st.requeue_run_if_leased(r.id.clone(), r.lease_token, finish_ms)).is_ok() {
-                                if (try st.commit_tx()) is .Err(_) { st.rollback_tx() }
+
+                    // Fallback: if one item in the group commit hit a storage error (e.g. transient lock),
+                    // commit each healthy item in its own isolated transaction and retain uncommitted items
+                    // in `pending_commits` to retry on the next tick (while their lease is still valid)!
+                    if !batch_committed && !batch_aborted && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        for item in move completed {
+                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                batch_aborted = true
+                                break
+                            }
+                            let finish_expired = match item {
+                                CompletedRun.Response { run, .. } => run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms
+                                CompletedRun.Error { run, .. } => run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms
+                            }
+                            // Never commit an expired run if `tick_timers` failed to cancel it first
+                            let committed_one = if finish_expired && !finish_tick_ok {
+                                false
+                            } else if (try st.begin_tx()) is .Ok(()) {
+                                let ok = match item.clone() {
+                                    CompletedRun.Response { run, resp } => apply_run_response(mut st, run, resp, finish_ms)
+                                    CompletedRun.Error { run, msg, no_retry } => (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)).is_ok()
+                                }
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    st.rollback_tx()
+                                    batch_aborted = true
+                                    true
+                                } else if ok {
+                                    match (try st.commit_tx()) {
+                                        .Ok(()) => true
+                                        .Err(_) => {
+                                            st.rollback_tx()
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    st.rollback_tx()
+                                    false
+                                }
                             } else {
-                                st.rollback_tx()
+                                false
+                            }
+                            if batch_aborted { break }
+                            if !committed_one {
+                                let still_fresh = match item {
+                                    CompletedRun.Response { run, .. } => finish_ms - run.leased_at_ms < stale_lease_ms
+                                    CompletedRun.Error { run, .. } => finish_ms - run.leased_at_ms < stale_lease_ms
+                                }
+                                if still_fresh && pending_commits.len() < 1024u64 {
+                                    pending_commits.push(move item)
+                                }
+                            }
+                        }
+                        if !batch_aborted && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            for r in move retry_requeue {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) { break }
+                                if (try st.begin_tx()) is .Ok(()) {
+                                    if (try st.requeue_run_if_leased(r.id.clone(), r.lease_token, finish_ms)).is_ok() && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                        if (try st.commit_tx()) is .Err(_) { st.rollback_tx() }
+                                    } else {
+                                        st.rollback_tx()
+                                    }
+                                }
                             }
                         }
                     }
+                    batch_aborted
                 }
             })
+            if fenced_during_commit { break }
         }
     }
 
-    // Shutdown cleanup: abort remaining sockets, requeue any stragglers we still own, and close linear handles
+    // Shutdown cleanup: abort remaining sockets, requeue any stragglers we still own (ONLY if not fenced!), and close linear handles
     let cancel_ns = std.sys.Clock.now()
     Vec.drain_with<Option<http.BodyHandle>>(move handles, |move bh_opt: Option<http.BodyHandle>| {
         if move bh_opt is .Some(bh) {
@@ -1318,10 +1421,10 @@ pub fn run_dispatcher(
         std.sync.Shared.release<tls.TrustStore>(move r)
     }
 
-    if in_flight.len() > 0u64 || pending_dns_count > 0u64 {
+    if (in_flight.len() > 0u64 || pending_dns_count > 0u64) && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
         let requeue_ts = now_ms()
         std.sync.Shared.with_mutex(store_lock, { mut st =>
-            if (try st.begin_tx()) is .Ok(()) {
+            if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
                 in_flight.for_each(|_k: u64, entry: InFlightRun| {
                     let _ = try st.requeue_run_if_leased(entry.run.id.clone(), entry.run.lease_token, requeue_ts)
                 })
@@ -1330,7 +1433,9 @@ pub fn run_dispatcher(
                         let _ = try st.requeue_run_if_leased(w.run.id.clone(), w.run.lease_token, requeue_ts)
                     }
                 })
-                if (try st.commit_tx()) is .Err(_) {
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    st.rollback_tx()
+                } else if (try st.commit_tx()) is .Err(_) {
                     st.rollback_tx()
                 }
             }
@@ -1352,6 +1457,7 @@ pub fn verify_app_url_ownership(
     signing_key: str,
     prod_mode: bool,
     outbound_proxy: str,
+    cell_epoch: u64,
 ) -> Option<str> needs { http.Client, http.HostLookup, std.sys.Random, std.sys.Clock } {
     let clean_url = app_url.trim()
     if prod_mode && is_default_signing_key(signing_key.clone()) {
@@ -1374,10 +1480,15 @@ pub fn verify_app_url_ownership(
             .with_header("X-Vein-Pull-Sync", "1")?
             .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
             .with_timeout(http.ClientTimeout { connect_ms: 1_500, headers_ms: 2_000, idle_ms: 2_000, total_ms: 3_000 })
-        if use_proxy {
+        let r2 = if use_proxy {
             r.with_header("X-Vein-Target-Url", clean_url.clone())?
         } else {
             move r
+        }
+        if cell_epoch > 0u64 {
+            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r2
         }
     } catch {
         _ => return .Some("Failed to construct ownership challenge request")
@@ -1430,14 +1541,22 @@ pub fn verify_app_url_ownership(
 
 /// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
 /// In `--prod` mode, also requires valid `X-Vein-Ownership-Proof` and exact `"url"` match.
-/// Returns `.Ok(count)` on success or `.Err("policy:...")` / `.Err("storage:...")` / `.Err("upstream:...")` / `.Err("bad_json")` on failure.
+/// Returns `.Ok(count)` on success or `.Err("fenced")` / `.Err("policy:...")` / `.Err("storage:...")` / `.Err("upstream:...")` / `.Err("bad_json")` on failure.
 pub fn sync_app_url(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     app_url: str,
     signing_key: str,
     prod_mode: bool,
     outbound_proxy: str,
+    cell_epoch: u64,
+    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
 ) -> Result<u64, str> needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return .Err("fenced")
+    }
     let clean_url = app_url.trim()
     if prod_mode && is_default_signing_key(signing_key.clone()) {
         return .Err("policy:VEIN_SIGNING_KEY must be set to a non-default key in --prod mode")
@@ -1458,10 +1577,15 @@ pub fn sync_app_url(
             .with_header("X-Vein-Pull-Sync", "1")?
             .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
             .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
-        if use_proxy {
+        let r2 = if use_proxy {
             r.with_header("X-Vein-Target-Url", clean_url.clone())?
         } else {
             move r
+        }
+        if cell_epoch > 0u64 {
+            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r2
         }
     } catch {
         _ => return .Err("upstream:failed to build sync request")
@@ -1469,6 +1593,9 @@ pub fn sync_app_url(
     let resp = match (try http.Client.execute(req)) {
         .Ok(r) => r
         .Err(_) => return .Err("upstream:failed to reach app endpoint")
+    }
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return .Err("fenced")
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         return .Err("upstream:app returned HTTP ${resp.status}")
@@ -1537,13 +1664,20 @@ pub fn sync_app_url(
     let deadline = now_ms() + 250
     let backoff_ms: i64 = 15
     loop {
+        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+            return .Err("fenced")
+        }
         let reg_res: Result<u64, str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-            try {
-                .Ok(st.register_app(body.clone(), ts_now)?)
-            } catch {
-                std.json.Bad { .. } => .Err("bad_json")
-                bsqlite.Error.Busy => .Err("busy")
-                e => .Err("storage:${bsqlite.error_text(e)}")
+            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                .Err("fenced")
+            } else {
+                try {
+                    .Ok(st.register_app(body.clone(), ts_now)?)
+                } catch {
+                    std.json.Bad { .. } => .Err("bad_json")
+                    bsqlite.Error.Busy => .Err("busy")
+                    e => .Err("storage:${bsqlite.error_text(e)}")
+                }
             }
         })
         match reg_res {
