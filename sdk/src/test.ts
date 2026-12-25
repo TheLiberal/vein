@@ -70,7 +70,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         ? this.opts.events
         : [this.opts.events]
       : [{ name: "test/event", data: {} }];
-    const event = rawEvents[0]!;
+    const inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });
     const runId = this.opts.runId ?? `test-run-${Math.random().toString(36).slice(2, 10)}`;
     const maxTurns = this.opts.maxTurns ?? 100;
 
@@ -83,8 +83,11 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
     const sleeps: Array<{ id: string; duration?: string }> = [];
 
     for (let turn = 1; turn <= maxTurns; turn++) {
+      // Each HTTP delivery parses a fresh copy, including separate event and batch objects.
+      const { event, events } = JSON.parse(inputs);
+      const steps = JSON.parse(JSON.stringify(memoized));
       const controller = createStepTurn({
-        memoizedSteps: memoized,
+        memoizedSteps: steps,
         appId: client.id,
         runId,
         replayCount: 0,
@@ -98,14 +101,14 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
 
       const ctx: any = {
         event,
-        events: rawEvents,
+        events,
         step: controller.step,
         runId,
         attempt, maxAttempts,
         logger: this.opts.logger ?? silentLogger,
       };
 
-      const { interrupt, result } = await executeTurn(this.opts.function, ctx, memoized, controller);
+      const { interrupt, result } = await executeTurn(this.opts.function, ctx, steps, controller);
       if (!interrupt) {
         const error = result.error;
         if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;

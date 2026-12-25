@@ -87,28 +87,53 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     resolveTurn = resolve;
   });
 
+  // Ordinary memoized work always resumes before a control continuation.
+  // This lets a ready branch progress alongside a new sleep, but prevents a
+  // completed sleep from overtaking an earlier unresolved control on retry.
+  let pendingControl: StepOpcode | undefined;
+  const controlContinuations: Array<() => void> = [];
+
   function scheduleFlush() {
     if (flushScheduled || disposed) return;
     flushScheduled = true;
-    // Allow all synchronous calls in `Promise.all([...])` to register before flushing
     queueMicrotask(async () => {
-      if (disposed) return;
-      if (codec) {
-        // Drain continuations too. A successful replay can discover another
-        // ciphertext several promise continuations later.
-        let observed;
-        do {
-          observed = replayQueue;
-          await observed;
+      while (!disposed) {
+        const observed = replayQueue;
+        await observed;
+        if (codec || pendingControl || controlContinuations.length) {
           await new Promise<void>(resolve => setTimeout(resolve, 0));
-        } while (!disposed && observed !== replayQueue);
+        }
+        if (disposed) return;
+        if (observed !== replayQueue) continue;
+        if (!controlContinuations.length) break;
+        if (pendingControl) batchClosed = true;
+        for (const resume of controlContinuations.splice(0)) resume();
       }
       if (disposed) return;
+      if (pendingControl) pendingOpcodes.push(pendingControl);
+      if (!pendingTasks.length && !pendingOpcodes.length) {
+        flushScheduled = false;
+        return;
+      }
       await Promise.all(pendingTasks.map(task => task()));
       if (!disposed && pendingOpcodes.length > 0) {
         disposed = true;
         resolveTurn(new StepInterrupt(pendingOpcodes, noRetry, retryAfter));
       }
+    });
+  }
+
+  function control(op: StepOpcode) {
+    // The engine commits only the first control from a turn.
+    if (batchClosed || pendingControl) return;
+    pendingControl = op;
+    scheduleFlush();
+  }
+
+  function resumeControl<T>(value: T): Promise<T> {
+    return new Promise(resolve => {
+      controlContinuations.push(() => resolve(value));
+      scheduleFlush();
     });
   }
 
@@ -195,7 +220,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     const validate = () => {
       if (unwrapMemoized(id) !== null) throw new NonRetriableError("Invalid sleep result");
     };
-    return codec ? replay(async () => validate()) : validate();
+    return codec ? replay(async () => validate()).then(resumeControl) : resumeControl(validate());
   }
 
   const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
@@ -232,13 +257,12 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const id = nextId(rawId);
       if (hasMemoized(id)) return replaySleep(id);
 
-      pendingOpcodes.push({
+      control({
         op: "Sleep",
         id,
         name,
         opts: { duration: durationToString(duration) },
       });
-      scheduleFlush();
       return neverResolve<void>();
     },
 
@@ -255,13 +279,12 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
             ? new Date(time).toISOString()
             : String(time);
 
-      pendingOpcodes.push({
+      control({
         op: "Sleep",
         id,
         name,
         opts: { duration: iso },
       });
-      scheduleFlush();
       return neverResolve<void>();
     },
 
@@ -273,20 +296,20 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (hasMemoized(id)) {
-        if (!codec) return unwrapMemoized(id);
+        if (!codec) return resumeControl(unwrapMemoized(id));
         return replay(async () => {
           const event = unwrapMemoized(id);
           if (event === null) return null;
           if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
           return await codec!.event(event) as TEvent;
-        });
+        }).then(resumeControl);
       }
 
       const ifExpr =
         opts.if ??
         (opts.match ? `event.${opts.match} == async.${opts.match}` : undefined);
 
-      pendingOpcodes.push({
+      control({
         op: "WaitForEvent",
         id,
         name,
@@ -296,7 +319,6 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
           ...(ifExpr ? { if: ifExpr } : {}),
         },
       });
-      scheduleFlush();
       return neverResolve<TEvent | null>();
     },
 
@@ -344,7 +366,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (codec) throw new NonRetriableError("Encrypted step.invoke is unsupported");
-      if (hasMemoized(id)) return unwrapMemoized(id);
+      if (hasMemoized(id)) return resumeControl(unwrapMemoized(id));
 
       const targetFn = opts.function as any;
       const fnId =
@@ -354,7 +376,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
             ? targetFn.id(ctx.appId)
             : targetFn?.opts?.id ?? String(targetFn);
 
-      pendingOpcodes.push({
+      control({
         op: "InvokeFunction",
         id,
         name,
@@ -368,7 +390,6 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
           ...(opts.timeout ? { timeout: durationToString(opts.timeout) } : {}),
         },
       });
-      scheduleFlush();
       return neverResolve<any>();
     },
 

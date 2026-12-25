@@ -513,3 +513,80 @@ test("encrypted replay keeps protocol StepError catchable and rejects malformed 
     expect(effects).toBe(0);
   }
 });
+
+test("failed prerequisites cannot reorder parallel invocations or encrypted sleep branches", async () => {
+  const client = new Inngest({ id: "app" });
+  const invoke = client.createFunction({ id: "invoke", retries: 1 }, { event: "start" }, ({ step, attempt }) =>
+    Promise.all(["A", "B"].map(async key => {
+      await step.run("prep-" + key, () => {
+        if (!attempt && key === "A") throw new Error("retry");
+      });
+      return step.invoke("child", { function: key });
+    })));
+  const result = await new TestEngine({ function: invoke }).execute();
+  expect(result.opcodes.filter(op => op.op === "InvokeFunction").map(op => op.opts?.function_id)).toEqual(["A", "B"]);
+
+  let event: any;
+  const encrypted = new Inngest({
+    id: "app", middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await encrypted.send({ name: "start", data: {} });
+  const calls: string[] = [];
+  const sleep = encrypted.createFunction({ id: "sleep", retries: 1 }, { event: "start" }, ({ step, attempt }) =>
+    Promise.all(["A", "B"].map(async key => {
+      await step.run("prep-" + key, () => {
+        if (!attempt && key === "A") throw new Error("retry");
+      });
+      await step.sleep("nap-" + key, 1);
+      return step.run("effect", () => { calls.push(key); return key; });
+    })));
+  const slept = await new TestEngine({ function: sleep, events: event }).execute();
+  expect(slept.result).toEqual(["A", "B"]);
+  expect(calls).toEqual(["A", "B"]);
+});
+
+test("encrypted handlers require a run identity before any work", async () => {
+  let event: any;
+  let calls = 0;
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await client.send({ name: "start", data: {} });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, () => ++calls);
+  const { POST } = serve({ client, functions: [fn] });
+  for (const runId of ["", "  "]) {
+    expect((await POST(post(event, {}, runId))).status).toBe(400);
+  }
+  expect(calls).toBe(0);
+});
+
+test("TestEngine isolates middleware mutations between deliveries and from caller fixtures", async () => {
+  const client = new Inngest({ id: "app", middleware: [
+    new InngestMiddleware({ name: "mutate", init: () => ({ onFunctionRun: () => ({
+      transformInput: ({ ctx, steps }) => {
+        ctx.event.data.n++;
+        steps.cached.data.n++;
+      },
+    }) }) }),
+  ] });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ event, events, step }) => {
+    const cached = await step.run("cached", () => ({ n: 0 }));
+    await step.run("first", () => 1);
+    await step.run("second", () => 2);
+    return [event.data.n, events[0].data.n, cached.n];
+  });
+  const events = { name: "start", data: { n: 0 } };
+  const steps = { cached: { data: { n: 0 } } };
+  const run = await new TestEngine({ function: fn, events, steps }).execute();
+  expect(run.result).toEqual([1, 0, 1]);
+  expect(events.data.n).toBe(0);
+  expect(steps.cached.data.n).toBe(0);
+});

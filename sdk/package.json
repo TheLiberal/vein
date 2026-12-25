@@ -243,7 +243,7 @@
     "build": "node build.mjs",
     "test": "bun test",
     "typecheck": "tsc --noEmit && tsc --strict --noEmit --target es2022 --module nodenext type-tests/*.ts",
-    "check:package": "node check-package.mjs"
+    "check:package": "node check-package.mjs && tsc --strict --noEmit --target es2022 --module nodenext type-tests/mixed.mts"
   },
   "devDependencies": {
     "@types/node": "22",

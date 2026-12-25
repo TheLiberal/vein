@@ -79,14 +79,17 @@ export function encryptionMiddleware(opts: EncryptionMiddlewareOptions): Inngest
         }),
       }),
       onFunctionRun: ({ ctx, fn }) => {
+        const runId = ctx.runId;
+        if (typeof runId !== "string" || !runId.trim()) {
+          throw new NonRetriableError("Missing encrypted step run ID");
+        }
         const triggers = new Set(fn.opts.triggers?.map((t: { event?: string }) => t.event));
         const triggerEvent = (input: EventPayload) => {
           if (!triggers.has(input?.name)) throw new NonRetriableError("Unexpected encrypted event type");
           return event(input);
         };
         const context = (id: string) => {
-          if (!ctx.runId) throw new NonRetriableError("Missing encrypted step run ID");
-          return aad("step.data", fn.id(fn.client.id), ctx.runId, id);
+          return aad("step.data", fn.id(fn.client.id), runId, id);
         };
         return {
           stepCodec: {
