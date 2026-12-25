@@ -237,7 +237,7 @@ test("encrypted replay assigns duplicate IDs in registration order across parall
   const keys = Array.from({ length: 8 }, (_, i) => String(i));
   const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
     Promise.all(keys.map(async key => {
-      await step.run(key, () => key);
+      await step.run(key, () => key.repeat(1 + Number(key) * 1024));
       return step.run("effect", () => key);
     })));
   const { POST } = serve({ client, functions: [fn] });
@@ -304,4 +304,30 @@ test("TestEngine shares retry budget between middleware and handler failures", a
   const run = await new TestEngine({ function: fn }).execute();
   expect(run.result).toBe(2);
   expect(run.turns).toBe(3);
+});
+
+test("mixed-client serve uses the function client's encryption and transport for step.sendEvent", async () => {
+  const sent: any[] = [];
+  const encrypted = new Inngest({
+    id: "private", middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      const [event] = JSON.parse(String(init?.body));
+      sent.push(event);
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  const plain = new Inngest({
+    id: "public", isDev: true,
+    fetch: async () => { throw new Error("Unexpected send through registration client"); },
+  });
+  const fn = encrypted.createFunction({ id: "task" }, { event: "start" }, ({ step, event }) =>
+    step.sendEvent("emit", { name: "done", data: event.data }));
+  const { POST } = serve({ client: plain, functions: [fn] });
+  await encrypted.send({ name: "start", data: { secret: "sensitive" } });
+  const response = await POST(post(sent[0]));
+  expect(response.status).toBe(206);
+  expect((await response.json())[0].op).toBe("StepRun");
+  expect(sent[1].name).toBe("done");
+  expect(sent[1].data.__vein_enc_v1).toBe(true);
+  expect(JSON.stringify(sent)).not.toContain("sensitive");
 });

@@ -21,16 +21,18 @@ export type TimeStr =
 type Omitted = void | symbol | ((...args: any[]) => any);
 type IsAny<T> = 0 extends 1 & T ? true : false;
 type JsonObject<T> = {
-  [K in keyof T as K extends symbol ? never : IsAny<T[K]> extends true ? K :
+  [K in keyof T as K extends symbol ? never : unknown extends T[K] ? K :
     [Extract<T[K], Omitted>] extends [never] ? undefined extends T[K] ? never : K : never]:
       Jsonify<T[K]>
 } & {
-  [K in keyof T as K extends symbol ? never : IsAny<T[K]> extends true ? never : [T[K]] extends [Omitted] ? never :
+  [K in keyof T as K extends symbol ? never : unknown extends T[K] ? never : [T[K]] extends [Omitted] ? never :
     undefined extends T[K] ? K : [Extract<T[K], Omitted>] extends [never] ? never : K]?:
       Jsonify<Exclude<T[K], Omitted>>
 };
 
-export type Jsonify<T> = IsAny<T> extends true ? any : T extends Date ? string
+export type Jsonify<T> = IsAny<T> extends true ? any
+  : T extends string | number | boolean | null ? T
+  : T extends Date ? string
   : T extends Omitted ? null
   : T extends bigint ? never
   : T extends { toJSON(): infer U } ? Jsonify<U>

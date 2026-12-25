@@ -344,7 +344,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       typeof body.ctx?.replay_count === "number" ? body.ctx.replay_count : undefined;
     const stepTurn = createStepTurn({
       memoizedSteps,
-      sendEvents: (payloads) => client.sendWithTransport(payloads, undefined, fn),
+      sendEvents: (payloads) => fn.client.sendWithTransport(payloads, undefined, fn),
       appId: client.id,
       runId,
       replayCount,

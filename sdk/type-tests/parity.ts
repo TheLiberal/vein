@@ -47,3 +47,14 @@ declare const json: JsonValue;
 const recursive: StepReturn<JsonValue> = json;
 client.createFunction({ id: "recursive" }, { event: "created" }, ({ step }) =>
   step.run("json", (): JsonValue => json));
+
+type UserId = string & { readonly __brand: "user" };
+type Amount = number & { readonly __brand: "amount" };
+type User = { id: UserId; amount: Amount; metadata: unknown; tag?: unknown };
+declare const user: User;
+client.createFunction({ id: "branded" }, { event: "created" }, async ({ step }) => {
+  const saved: User = await step.run("user", () => user);
+  const id: string = saved.id;
+  const amount: number = saved.amount;
+  return { id, amount };
+});
