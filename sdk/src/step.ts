@@ -92,6 +92,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   // completed sleep from overtaking an earlier unresolved control on retry.
   let pendingControl: StepOpcode | undefined;
   const controlContinuations: Array<() => void> = [];
+  const laterContinuations: Array<() => void> = [];
 
   function scheduleFlush() {
     if (flushScheduled || disposed) return;
@@ -100,14 +101,19 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       while (!disposed) {
         const observed = replayQueue;
         await observed;
-        if (codec || pendingControl || controlContinuations.length) {
+        if (codec || pendingControl || controlContinuations.length || laterContinuations.length) {
           await new Promise<void>(resolve => setTimeout(resolve, 0));
         }
         if (disposed) return;
         if (observed !== replayQueue) continue;
-        if (!controlContinuations.length) break;
-        if (pendingControl) batchClosed = true;
-        for (const resume of controlContinuations.splice(0)) resume();
+        // Earlier completed controls can produce ready work alongside a later
+        // sleep. Only continuations behind the unresolved control must wait.
+        if (controlContinuations.length) {
+          for (const resume of controlContinuations.splice(0)) resume();
+        } else if (laterContinuations.length) {
+          batchClosed = true;
+          for (const resume of laterContinuations.splice(0)) resume();
+        } else break;
       }
       if (disposed) return;
       if (pendingControl) pendingOpcodes.push(pendingControl);
@@ -130,10 +136,14 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     scheduleFlush();
   }
 
-  function resumeControl<T>(value: T): Promise<T> {
-    return new Promise(resolve => {
-      controlContinuations.push(() => resolve(value));
-      scheduleFlush();
+  function resumeControl<T>(value: T | Promise<T>): Promise<T> {
+    // Capture registration order before WebCrypto settles.
+    const queue = pendingControl ? laterContinuations : controlContinuations;
+    return new Promise<T>((resolve, reject) => {
+      Promise.resolve(value).then(result => {
+        queue.push(() => resolve(result));
+        scheduleFlush();
+      }, reject);
     });
   }
 
@@ -171,9 +181,10 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     return `__vein:step:${count}:${rawId}`;
   }
 
-  // Release each synchronous batch together in registration order. This keeps
+  // Release all queued decryptions together in registration order. This keeps
   // duplicate IDs stable regardless of WebCrypto completion order.
   let replayQueue = Promise.resolve();
+  let decoding = false;
   const decoders: Array<() => Promise<() => void>> = [];
   function replay<T>(decode: () => Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
@@ -191,13 +202,18 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
           return () => reject(error);
         }
       });
-      if (decoders.length === 1) {
-        replayQueue = replayQueue.then(async () => {
-          const release = await Promise.all(decoders.splice(0).map(run => run()));
-          if (disposed) return;
-          for (const complete of release) complete();
-        });
-      }
+      if (decoding) return;
+      decoding = true;
+      replayQueue = replayQueue.then(async () => {
+        const release: Array<() => void> = [];
+        while (decoders.length && !disposed) {
+          const batch = decoders.splice(0);
+          release.push(...await Promise.all(batch.map(run => run())));
+        }
+        decoding = false;
+        if (disposed) return;
+        for (const complete of release) complete();
+      });
     });
   }
 
@@ -221,7 +237,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     const validate = () => {
       if (unwrapMemoized(id) !== null) throw new NonRetriableError("Invalid sleep result");
     };
-    return codec ? replay(async () => validate()).then(resumeControl) : resumeControl(validate());
+    return resumeControl(codec ? replay(async () => validate()) : validate());
   }
 
   const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
@@ -298,12 +314,12 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       const id = nextId(rawId);
       if (hasMemoized(id)) {
         if (!codec) return resumeControl(unwrapMemoized(id));
-        return replay(async () => {
+        return resumeControl(replay(async () => {
           const event = unwrapMemoized(id);
           if (event === null) return null;
           if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
           return await codec!.event(event) as TEvent;
-        }).then(resumeControl);
+        }));
       }
 
       const ifExpr =

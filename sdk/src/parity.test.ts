@@ -602,16 +602,49 @@ test("failed batch authentication never releases a valid sibling continuation", 
   });
   await client.send({ name: "start", data: {} });
   const released: string[] = [];
-  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
-    Promise.all(["a", "b"].map(async key => {
-      const value = await step.run(key, () => key);
-      released.push(value);
-    })));
-  const { POST } = serve({ client, functions: [fn] });
-  const ops = await (await POST(post(event))).json();
-  const a = ops.find((op: any) => op.id === "a").data;
-  const res = await POST(post(event, { a: { data: a }, b: { data: a } }));
-  expect(res.status).toBe(400);
-  await Bun.sleep(10);
-  expect(released).toEqual([]);
+  for (const stagger of [false, true]) {
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+      Promise.all(["a", "b"].map(async key => {
+        if (stagger && key === "b") await Promise.resolve();
+        const value = await step.run(key, () => key);
+        released.push(value);
+      })));
+    const { POST } = serve({ client, functions: [fn] });
+    const ops = await (await POST(post(event))).json();
+    const a = ops.find((op: any) => op.id === "a").data;
+    const res = await POST(post(event, { a: { data: a }, b: { data: a } }));
+    expect(res.status).toBe(400);
+    await Bun.sleep(10);
+    expect(released).toEqual([]);
+  }
+});
+
+test("a completed short sleep can deliver a reminder before a parallel long sleep", async () => {
+  for (const encrypted of [true, false]) {
+    const sent: any[] = [];
+    const client = new Inngest({
+      id: "app", isDev: true,
+      middleware: encrypted ? [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })] : [],
+      fetch: async (_, init) => {
+        const [event] = JSON.parse(String(init?.body));
+        sent.push(event);
+        return Response.json({ ids: [event.id] });
+      },
+    });
+    await client.send({ name: "start", data: {}, id: "start" });
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+      Promise.all([
+        (async () => {
+          await step.sleep("short", "1m");
+          await step.sendEvent("reminder", { name: "reminder", id: "reminder", data: {} });
+        })(),
+        step.sleep("long", "7d"),
+      ]));
+    const { POST } = serve({ client, functions: [fn] });
+    const initial = await POST(post(sent[0]));
+    expect((await initial.json()).map((op: any) => op.id)).toEqual(["short"]);
+    const next = await POST(post(sent[0], { short: { data: null } }));
+    expect((await next.json()).map((op: any) => op.id).sort()).toEqual(["long", "reminder"]);
+    expect(sent.map(e => e.name)).toEqual(["start", "reminder"]);
+  }
 });
