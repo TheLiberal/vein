@@ -375,3 +375,99 @@ test("encrypted replay authenticates before parallel control, side effects and e
   expect((await next.json()).map((op: any) => op.id).sort()).toEqual(["b", "follow"]);
   expect(effects).toBe(1);
 });
+
+test("retrying a prerequisite preserves branch identity for duplicate steps and fetch", async () => {
+  const calls: string[] = [];
+  const server = Bun.serve({ port: 0, fetch(req) {
+    const key = new URL(req.url).pathname.slice(1);
+    calls.push(key);
+    return new Response(key);
+  } });
+  try {
+    for (const encrypted of [true, false]) {
+      let event: any;
+      const client = new Inngest({
+        id: "app", middleware: encrypted ? [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })] : [],
+        fetch: async (_, init) => {
+          [event] = JSON.parse(String(init?.body));
+          return Response.json({ ids: [event.id] });
+        },
+      });
+      await client.send({ name: "start", data: {}, id: "start" });
+      const fn = client.createFunction({ id: "task", retries: 1 }, { event: "start" }, ({ step, attempt }) =>
+        Promise.all(["A", "B"].map(async key => {
+          await step.run(key, () => {
+            if (key === "A" && !attempt) throw new Error("retry");
+          });
+          const saved = await step.run("effect", () => key);
+          return [saved, await (await step.fetch(new URL(key, server.url))).text()];
+        })));
+      const run = await new TestEngine({ function: fn, events: event }).execute();
+      expect(run.result).toEqual([["A", "A"], ["B", "B"]]);
+      expect(calls.splice(0).sort()).toEqual(["A", "B"]);
+    }
+  } finally { server.stop(true); }
+});
+
+test("chained encrypted replay rejects before fresh callbacks or sends", async () => {
+  let event: any;
+  let effects = 0;
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      [event] = JSON.parse(String(init?.body));
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  await client.send({ name: "start", data: {} });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => Promise.all([
+    step.run("fresh", () => ++effects),
+    step.sendEvent("emit", { name: "done", data: {} }),
+    (async () => {
+      await step.run("a", () => 1);
+      await step.run("b", () => 2);
+    })(),
+  ]));
+  const { POST } = serve({ client, functions: [fn] });
+  const initial = event;
+  const ops = await (await POST(post(initial))).json();
+  const data = ops.find((op: any) => op.id === "a").data;
+  effects = 0;
+  event = initial;
+  expect((await POST(post(initial, { a: { data }, b: { data } }))).status).toBe(400);
+  expect(effects).toBe(0);
+  expect(event).toBe(initial);
+});
+
+test("function send transforms are encrypted before transport", async () => {
+  const sent: any[] = [];
+  const client = new Inngest({
+    id: "app", isDev: true, middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      const [event] = JSON.parse(String(init?.body));
+      sent.push(event);
+      return Response.json({ ids: [event.id] });
+    },
+  });
+  const add = new InngestMiddleware({ name: "add", init: () => ({ onSendEvent: () => ({
+    transformInput: ({ payloads }) => ({
+      payloads: payloads.map(p => ({ ...p, data: { ...p.data, note: "confidential" } })),
+    }),
+  }) }) });
+  const fn = client.createFunction({ id: "task", middleware: [add] }, { event: "start" }, ({ step }) =>
+    step.sendEvent("emit", { name: "done", data: {} }));
+  await client.send({ name: "start", data: {} });
+  await serve({ client, functions: [fn] }).POST(post(sent[0]));
+  expect(JSON.stringify(sent[1])).not.toContain("confidential");
+  const receiver = client.createFunction({ id: "task" }, { event: "done" }, ({ event }) => event.data.note);
+  expect(await (await serve({ client, functions: [receiver] }).POST(post(sent[1]))).json()).toBe("confidential");
+});
+
+test("empty retry messages still yield valid StepError opcodes", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+    step.run("fail", () => { throw new RetryAfterError("", 1500); }));
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "start", data: {} }));
+  expect(res.headers.get("retry-after")).toBe("2");
+  expect((await res.json())[0].error.message).toBe("RetryAfterError");
+});

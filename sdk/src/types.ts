@@ -317,6 +317,8 @@ export interface MiddlewareRunHooks<TCtx extends Record<string, any> = Record<st
 }
 
 export interface MiddlewareSendHooks {
+  /** @internal Runs after all client and function input transformations. */
+  encryptPayloads?: (args: SendEventHookInput) => Promise<{ payloads: EventPayload[] }>;
   transformInput?: (
     args: SendEventHookInput
   ) => Promise<{ payloads?: EventPayload[] } | void> | { payloads?: EventPayload[] } | void;

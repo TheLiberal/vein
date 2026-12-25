@@ -63,3 +63,22 @@ for (const load of [require, path => import(path)]) {
   });
   assert.equal(JSON.parse(sent).error, "Invalid JSON body");
 }
+
+// An ESM application can be served by a CommonJS framework adapter and vice versa.
+const esm = await import(pkg.name);
+const cjs = require(pkg.name);
+assert.equal(esm.StepError, cjs.StepError);
+assert.equal(esm.Inngest, cjs.Inngest);
+const { getAsyncCtx } = await import(pkg.name + "/experimental");
+let initCount = 0;
+const client = new esm.Inngest({ id: "mixed", isDev: true, middleware: [
+  new esm.InngestMiddleware({ name: "once", init() { initCount++; return {}; } }),
+] });
+const fn = client.createFunction({ id: "task" }, { event: "go" }, async () => (await getAsyncCtx()).runId);
+for (const adapter of [require(pkg.name + "/next"), await import(pkg.name + "/next")]) {
+  const result = await adapter.serve({ client, functions: [fn] }).POST(new Request("http://localhost/?fnId=task", {
+    method: "POST", body: JSON.stringify({ event: { name: "go", data: {} }, ctx: { run_id: "mixed" } }),
+  }));
+  assert.equal(await result.json(), "mixed");
+}
+assert.equal(initCount, 1);

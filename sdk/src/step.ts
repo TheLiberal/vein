@@ -73,7 +73,8 @@ export interface StepTurnController {
 export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   const seenCounts = new Map<string, number>();
   const pendingOpcodes: StepOpcode[] = [];
-  const pendingTasks: Promise<void>[] = [];
+  const pendingTasks: Array<() => Promise<void>> = [];
+  let batchClosed = false;
   let noRetry = false;
   let retryAfter: string | undefined;
   let flushScheduled = false;
@@ -92,15 +93,33 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     // Allow all synchronous calls in `Promise.all([...])` to register before flushing
     queueMicrotask(async () => {
       if (disposed) return;
-      // Replaying an encrypted sibling can register more work while another task settles.
-      while (pendingTasks.length > 0) {
-        await Promise.allSettled(pendingTasks.splice(0));
+      if (codec) {
+        // Drain continuations too. A successful replay can discover another
+        // ciphertext several promise continuations later.
+        let observed;
+        do {
+          observed = replayQueue;
+          await observed;
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+        } while (!disposed && observed !== replayQueue);
       }
+      if (disposed) return;
+      await Promise.all(pendingTasks.map(task => task()));
       if (!disposed && pendingOpcodes.length > 0) {
         disposed = true;
         resolveTurn(new StepInterrupt(pendingOpcodes, noRetry, retryAfter));
       }
     });
+  }
+
+  function enqueue(task: () => Promise<void>) {
+    // Only execute the first wave of fresh callbacks. A branch whose prerequisite
+    // succeeded on a previous attempt must not claim the next occurrence before
+    // a sibling has retried its failed prerequisite.
+    if (batchClosed) return;
+    if (!pendingTasks.length) queueMicrotask(() => { batchClosed = true; });
+    pendingTasks.push(task);
+    scheduleFlush();
   }
 
   function recordFailure(id: string, name: string, err: unknown) {
@@ -114,6 +133,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     const error = err instanceof Error
       ? { name: err.name, message: err.message, stack: err.stack }
       : { name: "Error", message: String(err) };
+    if (!error.message) error.message = error.name || "Step failed";
     pendingOpcodes.push({ op: "StepError", id, name, error });
   }
 
@@ -126,23 +146,31 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     return `__vein:step:${count}:${rawId}`;
   }
 
-  // Register decryptions in call order. WebCrypto completion order must never
-  // decide which parallel branch receives the next duplicate step ID.
+  // Release each synchronous batch together in registration order. This keeps
+  // duplicate IDs stable regardless of WebCrypto completion order.
   let replayQueue = Promise.resolve();
+  const decoders: Array<() => Promise<() => void>> = [];
   function replay<T>(decode: () => Promise<T>): Promise<T> {
-    const result = replayQueue.then(decode);
-    replayQueue = result.then(
-      () => {},
-      error => {
-        if (!disposed) {
-          disposed = true;
-          rejectTurn(error);
+    return new Promise<T>((resolve, reject) => {
+      decoders.push(async () => {
+        try {
+          const value = await decode();
+          return () => resolve(value);
+        } catch (error) {
+          if (!disposed) {
+            disposed = true;
+            rejectTurn(error);
+          }
+          return () => reject(error);
         }
+      });
+      if (decoders.length === 1) {
+        replayQueue = replayQueue.then(async () => {
+          const release = await Promise.all(decoders.splice(0).map(run => run()));
+          for (const complete of release) complete();
+        });
       }
-    );
-    // Let awaiting branches register follow-up steps before committing a sibling control.
-    pendingTasks.push(replayQueue.then(() => {}));
-    return result;
+    });
   }
 
   function hasMemoized(id: string): boolean {
@@ -177,24 +205,15 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
         return codec ? replay(() => codec!.decode(id, unwrapMemoized(id))) : unwrapMemoized(id);
       }
 
-      const task = (async () => {
+      enqueue(async () => {
         try {
-          if (codec) {
-            // Authenticate memoized siblings in this batch before starting side effects.
-            await Promise.resolve();
-            await replayQueue;
-            if (disposed) return;
-          }
           const result = await activeStep.run(ctx, () => fn(...input));
           const serialized = result === undefined ? null : JSON.parse(JSON.stringify(result));
           pendingOpcodes.push({ op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized });
         } catch (err) {
           recordFailure(id, name, err);
         }
-      })();
-
-      pendingTasks.push(task);
-      scheduleFlush();
+      });
       return neverResolve<StepReturn<Awaited<T>>>();
     },
 
@@ -284,14 +303,8 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
         return codec ? replay(() => codec!.decode(id, unwrapMemoized(id))) : unwrapMemoized(id);
       }
 
-      const task = (async () => {
+      enqueue(async () => {
         try {
-          if (codec) {
-            // Authenticate memoized siblings in this batch before starting side effects.
-            await Promise.resolve();
-            await replayQueue;
-            if (disposed) return;
-          }
           const rawPayloads = Array.isArray(payload) ? payload : [payload];
           const payloads = rawPayloads.map((p, idx) => {
             if (typeof p.id === "string" && p.id.trim().length > 0) {
@@ -310,9 +323,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
         } catch (err) {
           recordFailure(id, name, err);
         }
-      })();
-      pendingTasks.push(task);
-      scheduleFlush();
+      });
       return neverResolve<{ ids: string[] }>();
     },
 

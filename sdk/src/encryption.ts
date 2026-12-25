@@ -71,7 +71,7 @@ export function encryptionMiddleware(opts: EncryptionMiddlewareOptions): Inngest
     name: "vein-e2e-encryption",
     init: () => ({
       onSendEvent: () => ({
-        transformInput: async ({ payloads }) => ({
+        encryptPayloads: async ({ payloads }) => ({
           payloads: await Promise.all(payloads.map(async p => {
             const id = p.id?.trim() ? p.id : crypto.randomUUID();
             return { ...p, id, data: await encrypt(p.data ?? {}, aad("event.data", p.name, id)) };

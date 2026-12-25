@@ -186,6 +186,10 @@ export class Inngest<
       }
     }
 
+    for (const hooks of initializedSendHooks) {
+      if (hooks.encryptPayloads) payloads = (await hooks.encryptPayloads({ payloads })).payloads;
+    }
+
     const url = `${this.baseUrl}/e/${encodeURIComponent(this.eventKey || "local")}`;
     const res = await transport(url, {
       method: "POST",
