@@ -180,7 +180,12 @@ async function main() {
   }
 
   if (cmd === "functions") {
-    const res = (await fetch(`${baseUrl}/v1/functions`).then((r) => r.json())) as { data: any[] };
+    const resp = await fetch(`${baseUrl}/v1/functions`, { headers: adminHeaders() });
+    const res = (await resp.json()) as { data: any[] };
+    if (!resp.ok) {
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(1);
+    }
     for (const f of res.data ?? []) {
       console.log(`${f.id.padEnd(42)} retries=${f.retries} triggers=${JSON.stringify(f.triggers)}`);
     }
@@ -191,7 +196,12 @@ async function main() {
     const status = getFlag(args, "--status");
     const fn = getFlag(args, "--fn");
     const limit = Number(getFlag(args, "--limit", "25"));
-    const res = (await fetch(`${baseUrl}/v1/runs`).then((r) => r.json())) as { data: any[] };
+    const resp = await fetch(`${baseUrl}/v1/runs`, { headers: adminHeaders() });
+    const res = (await resp.json()) as { data: any[] };
+    if (!resp.ok) {
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(1);
+    }
     let list = res.data ?? [];
     if (status) list = list.filter((r) => r.status === status);
     if (fn) list = list.filter((r) => r.functionId.includes(fn));
@@ -207,60 +217,81 @@ async function main() {
       console.error("Usage: vein inspect <runId>");
       process.exit(1);
     }
-    const res = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}`).then((r) => r.json());
+    const resp = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}`, {
+      headers: adminHeaders(),
+    });
+    const res = await resp.json();
     console.log(JSON.stringify(res, null, 2));
+    if (!resp.ok) process.exit(1);
     return;
   }
 
   if (cmd === "replay") {
     if (hasFlag(args, "--failed")) {
       const fn = getFlag(args, "--fn", "");
-      const res = await fetch(`${baseUrl}/v1/runs/replay-failed`, {
+      const env = getFlag(args, "--env", "");
+      const resp = await fetch(`${baseUrl}/v1/runs/replay-failed`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ functionId: fn }),
-      }).then((r) => r.json());
+        headers: adminHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ functionId: fn, ...(env ? { env } : {}) }),
+      });
+      const res = await resp.json();
       console.log(JSON.stringify(res, null, 2));
+      if (!resp.ok) process.exit(1);
       return;
     }
     const runId = args[1];
     if (!runId) {
-      console.error("Usage: vein replay <runId> | vein replay --failed [--fn <id>]");
+      console.error("Usage: vein replay <runId> | vein replay --failed [--fn <id>] [--env <env>]");
       process.exit(1);
     }
-    const res = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}/replay`, {
+    const resp = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}/replay`, {
       method: "POST",
-    }).then((r) => r.json());
+      headers: adminHeaders(),
+    });
+    const res = await resp.json();
     console.log(JSON.stringify(res, null, 2));
+    if (!resp.ok) process.exit(1);
     return;
   }
 
   if (cmd === "cancel") {
     const fn = getFlag(args, "--fn");
     if (fn) {
-      const res = await fetch(`${baseUrl}/v1/runs/cancel-fn`, {
+      const env = getFlag(args, "--env", "");
+      const resp = await fetch(`${baseUrl}/v1/runs/cancel-fn`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ functionId: fn }),
-      }).then((r) => r.json());
+        headers: adminHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ functionId: fn, ...(env ? { env } : {}) }),
+      });
+      const res = await resp.json();
       console.log(JSON.stringify(res, null, 2));
+      if (!resp.ok) process.exit(1);
       return;
     }
     const runId = args[1];
     if (!runId) {
-      console.error("Usage: vein cancel <runId> | vein cancel --fn <id>");
+      console.error("Usage: vein cancel <runId> | vein cancel --fn <id> [--env <env>]");
       process.exit(1);
     }
-    const res = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+    const resp = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}/cancel`, {
       method: "POST",
-    }).then((r) => r.json());
+      headers: adminHeaders(),
+    });
+    const res = await resp.json();
     console.log(JSON.stringify(res, null, 2));
+    if (!resp.ok) process.exit(1);
     return;
   }
 
   if (cmd === "events") {
     const limit = Number(getFlag(args, "--limit", "25"));
-    const res = (await fetch(`${baseUrl}/v1/events`).then((r) => r.json())) as { data: any[] };
+    const resp = await fetch(`${baseUrl}/v1/events`, { headers: adminHeaders() });
+    const res = (await resp.json()) as { data: any[] };
+    if (!resp.ok) {
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(1);
+    }
     for (const e of (res.data ?? []).slice(0, limit)) {
       console.log(`${e.id}  ${e.name.padEnd(32)}  ${JSON.stringify(e.data)}`);
     }

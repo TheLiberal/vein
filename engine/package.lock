@@ -44,6 +44,7 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
       commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
       hash: "blake3:12c50ad9d1261ebc4885e29dbe527d06834a53ca903b84920c37878ddfd6dd18"
       path: "pkg/tls"

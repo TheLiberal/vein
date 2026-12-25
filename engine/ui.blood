@@ -120,6 +120,9 @@ async function saveToken() {
   document.getElementById('authModal').style.display = 'none';
   refresh();
 }
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 async function refresh() {
   const [stRes, runsRes, fnsRes] = await Promise.all([
     fetch('/health'),
@@ -135,10 +138,10 @@ async function refresh() {
   document.getElementById('s-q').textContent = st.runs.queued + st.runs.running;
   document.getElementById('s-fail').textContent = st.runs.failed;
   document.getElementById('runs').innerHTML = (runs.data || []).slice(0, 25).map(r =>
-    `<tr><td>${r.functionId}</td><td><span class="pill ${r.status}">${r.status}</span></td><td>${r.attempt}/${r.maxAttempts}</td><td style="color:var(--muted)">${r.id.slice(0,12)}</td></tr>`
+    `<tr><td>${esc(r.functionId)}</td><td><span class="pill ${esc(r.status)}">${esc(r.status)}</span></td><td>${esc(r.attempt)}/${esc(r.maxAttempts)}</td><td style="color:var(--muted)">${esc(String(r.id || '').slice(0,12))}</td></tr>`
   ).join('');
   document.getElementById('fns').innerHTML = (fns.data || []).slice(0, 50).map(f =>
-    `<tr><td>${f.id}</td><td style="color:var(--muted)">${f.appId}</td><td>${f.retries}</td></tr>`
+    `<tr><td>${esc(f.id)}</td><td style="color:var(--muted)">${esc(f.appId)}</td><td>${esc(f.retries)}</td></tr>`
   ).join('');
 }
 async function syncApp() {

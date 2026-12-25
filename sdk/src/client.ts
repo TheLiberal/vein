@@ -187,15 +187,60 @@ export class Inngest<
       throw new Error(`Vein event send failed (${res.status}): ${text}`);
     }
 
-    const result = (await res.json()) as { ids: string[]; status?: number };
+    const result = (await res.json()) as {
+      ids?: unknown;
+      status?: number;
+      error?: string;
+    };
+
+    if (typeof result?.status === "number" && result.status >= 400) {
+      throw new Error(
+        `Vein event send failed (${result.status}): ${result.error ?? JSON.stringify(result)}`
+      );
+    }
+
+    if (!Array.isArray(result?.ids)) {
+      throw new Error(
+        `Vein event send returned invalid response: missing ids array for ${payloads.length} submitted event(s)`
+      );
+    }
+
+    if (payloads.length > 0 && result.ids.length !== payloads.length) {
+      throw new Error(
+        `Vein event send acknowledged ${result.ids.length} of ${payloads.length} submitted event(s)`
+      );
+    }
+
+    const ids: string[] = [];
+    for (let i = 0; i < result.ids.length; i++) {
+      const id = result.ids[i];
+      if (typeof id !== "string" || id.trim().length === 0) {
+        throw new Error(
+          `Vein event send returned empty or non-string event ID in acknowledgement`
+        );
+      }
+      const expectedId = payloads[i]?.id;
+      if (
+        typeof expectedId === "string" &&
+        expectedId.trim().length > 0 &&
+        id !== expectedId
+      ) {
+        throw new Error(
+          `Vein event send acknowledged mismatched event ID at index ${i}: expected ${JSON.stringify(expectedId)}, got ${JSON.stringify(id)}`
+        );
+      }
+      ids.push(id);
+    }
+
+    const normalizedResult = { ...result, ids };
 
     for (const hooks of initializedSendHooks) {
       if (hooks.transformOutput) {
-        await hooks.transformOutput({ result });
+        await hooks.transformOutput({ result: normalizedResult });
       }
     }
 
-    return { ids: result.ids ?? [] };
+    return { ids };
   }
 }
 

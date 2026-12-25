@@ -1,10 +1,15 @@
 # Hardened minimal runtime Dockerfile for Vein (Blood Durable Execution Engine)
+# Uses ubuntu:24.04 (glibc 2.39) to match the Linux release build runners (glibc >= 2.38).
 # Includes optional zero-config Litestream WAL replication when VEIN_BACKUP_S3_URL is set.
-FROM debian:bookworm-slim AS runtime
+FROM ubuntu:24.04 AS runtime
 
-ARG TARGETARCH=arm64
-ARG BIN_PATH=bin/vein
+# Release multi-arch builds place binaries at amd64/vein and arm64/vein;
+# for local single-arch builds from `bin/vein`, pass `--build-arg BIN_PATH=bin/vein`.
+ARG TARGETARCH
+ARG BIN_PATH=${TARGETARCH}/vein
 ARG LITESTREAM_VERSION=0.3.13
+
+ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \

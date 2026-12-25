@@ -25,13 +25,11 @@ All engine state — apps, functions, events, runs, memoized step outputs, concu
 - **Local Dev (`vein dev`):** Defaults to `--sync-mode normal` (`PRAGMA synchronous = NORMAL`) for ultra-fast local iteration.
 - **Group-Committed Event Ingestion:** When `POST /e/{eventKey}` receives an array of events, Vein wraps the entire batch in a single `BEGIN` / `COMMIT` WAL transaction so thousands of events ingest in milliseconds with a single `fsync`.
 
-### `kill -9` Crash-Recovery Guarantees
+### `kill -9` OS Process Crash-Recovery Guarantees
 
-Every durable step (`206 Partial Content`) is committed to SQLite WAL **before** the engine advances the run or acknowledges the step. In our Linux ARM64 ext4 chaos suite (`15× bun test bench/chaos-kill9.test.ts` with `synchronous=FULL`), Vein is repeatedly killed with `SIGKILL` (`kill -9`) mid-flight across 600 concurrent multi-step workflows:
-- **15/15 chaos runs pass**
-- **600/600 workflows recovered**
-- **0 lost runs**
-- **0 duplicate executions of already-committed step 1**
+Every durable step (`206 Partial Content`) is committed to SQLite WAL **before** the engine advances the run or acknowledges the step. In our Linux ARM64 ext4 chaos suite (`bench/chaos-kill9.test.ts` with `synchronous=FULL`), Vein is killed with `SIGKILL` (`kill -9`) mid-flight and restarted against the same local SQLite WAL file (testing OS process crash recovery and stale-lease reclamation — note that `SIGKILL` preserves the OS page cache and does not test power-loss `fsync` or off-host backup recovery):
+- Historical `v0.4.0` OrbStack verification: **15/15 chaos runs pass**, **600/600 workflows recovered**, **0 lost runs**
+- Hardened `bench/chaos-kill9.test.ts` additionally asserts **total `step-1` invocations == distinct workflow IDs** for committed steps and verifies `RUNNING` stale-lease reclamation (`--stale-lease-ms 250`)
 
 ## 3. Branch Environments (PR Previews)
 
@@ -61,10 +59,10 @@ While a single self-hosted Vein binary scales to thousands of steps/sec on one V
         ┌─────────────────┼─────────────────┐
         ▼                 ▼                 ▼
 ┌──────────────┐  ┌──────────────┐  ┌───────────────────┐
-│ Tenant Cell A│  │ Tenant Cell B│  │ Enterprise Cell C │
-│ 1× Vein bin  │  │ 1× Vein bin  │  │ Sharded (K=4..16) │
-│ 1× SQLite WAL│  │ 4× epoll     │  │ Consistent hash on│
-│ R2 WAL stream│  │ R2 WAL stream│  │ (tenant, conc_key)│
+│ Tenant Cell A│  │ Tenant Cell B│  │ Enterprise HA     │
+│ 1× Vein bin  │  │ 1× Vein bin  │  │ 3-Domain Quorum   │
+│ 1× SQLite WAL│  │ 4× epoll     │  │ (planned $299+/mo)│
+│ R2 LTX stream│  │ R2 LTX stream│  │ Fly + AWS + #3    │
 └──────────────┘  └──────────────┘  └───────────────────┘
                           │
                           ▼
@@ -74,7 +72,6 @@ While a single self-hosted Vein binary scales to thousands of steps/sec on one V
         └───────────────────────────────────┘
 ```
 
-### Key Properties of Cellular Multi-Tenancy
-- **Zero Noisy Neighbors:** Because each tenant runs its own isolated Blood process (~11.6 MB idle, ~26 MB during a 600-run burst) and its own SQLite WAL file, a single 64 GB RAM / 2×1 TB NVMe bare-metal host packs **150–400 active tenants** with strict cgroup isolation.
-- **Lock-Free Horizontal Sharding for Massive Tenants:** Enterprise tenants exceeding ~5,000 concurrent runs shard across `K` cells (`K = 4..16`) hashed by `(tenant_id, concurrency_key || run_id)`, delivering **50,000+ concurrent in-flight runs** and **100,000+ steps/sec** with zero distributed locks.
-- **Sub-Second HA Failover:** Warm standby cells tail primary WAL streams from Cloudflare R2 and promote in `< 500 ms`.
+### Key Properties of Cellular Multi-Tenancy (Planned Roadmap)
+- **Strict Per-Tenant Isolation:** Every tenant runs **1 isolated `vein` process + 1 SQLite WAL DB + 1 unique `signing_key`** (no shared-DB `X-Inngest-Env` multi-tenant packing). Free/Pro tenants pack onto pooled NVMe hosts (Fly `performance-2x/4x` + warm AWS `c8gd` standby in `us-east-2`), while `$149+/mo` tiers get dedicated cells.
+- **Durable Async-DR & Honest HA Phasing:** 5–10s LTX compaction to Cloudflare R2 + bundled 60s R2→S3 Object Lock (WORM) mirror + Edge/Regional Event Journal. Vein Cloud launches first as an isolated async-DR design-partner tier, with true 3-domain synchronous/consensus Enterprise HA priced at `$299+/mo`. See `docs/CLOUD_ARCHITECTURE.md` for full details and launch prerequisites.

@@ -210,6 +210,7 @@ write_litestream_cfg() {
   cat > "$_cfg" <<EOF
 dbs:
   - path: ${DB_PATH}
+    max-checkpoint-page-count: 0
     replicas:
       - name: primary
         url: ${_primary_url}
@@ -913,7 +914,8 @@ if [ -n "${VEIN_BACKUP_S3_URL:-}" ]; then
     # Launch Vein in ACTIVE mode with VEIN_EXIT_ON_FENCE=1 so Litestream terminates immediately on lease loss/fencing.
     VEIN_START_FENCED=0
     VEIN_EXIT_ON_FENCE=1
-    export VEIN_START_FENCED VEIN_EXIT_ON_FENCE
+    VEIN_LITESTREAM=1
+    export VEIN_START_FENCED VEIN_EXIT_ON_FENCE VEIN_LITESTREAM
     EXEC_CMD="$(build_exec_cmd 1 "$@")"
     exec "$LITESTREAM_BIN" replicate -config "$CFG" -exec "$EXEC_CMD"
   fi
@@ -966,7 +968,8 @@ if [ -n "${VEIN_BACKUP_S3_URL:-}" ]; then
   fi
 
   VEIN_EXIT_ON_FENCE=1
-  export VEIN_EXIT_ON_FENCE
+  VEIN_LITESTREAM=1
+  export VEIN_EXIT_ON_FENCE VEIN_LITESTREAM
   EXEC_CMD="$(build_exec_cmd 0 "$@")"
   exec "$LITESTREAM_BIN" replicate -config "$CFG" -exec "$EXEC_CMD"
 fi

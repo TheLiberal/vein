@@ -3,17 +3,48 @@ namespace vein
 // Durable execution worker: invokes registered app endpoints using the Inngest HTTP execution
 // protocol, processes 200 / 206 opcode streams / 4xx-5xx retries, and supports pull-syncing apps.
 //
-// High-concurrency design:
-// - Uses `http.Client.execute_all(reqs, max_in_flight)` over Blood's non-blocking kqueue/epoll
-//   `http.Client.Reactor` so 600–2,000+ slow HTTP runs execute simultaneously with zero threads
-//   per request and automatic keep-alive pooling.
-// - The Store mutex is NEVER held during outbound HTTP calls, preventing deadlocks when user
+// Zero head-of-line blocking architecture:
+// - Uses Blood's non-blocking kqueue/epoll `http.ClientReactorCore` directly in a continuous
+//   event-driven dispatcher loop.
+// - Hundreds/thousands of slow HTTP runs execute simultaneously on a single reactor while fast
+//   runs are claimed, executed, and committed to SQLite incrementally on the exact tick they
+//   complete (zero waiting for unrelated slow requests, zero lost completed steps on crash).
+// - DNS resolution runs off-thread with positive (30s) and negative (10s) caching and an IPv4
+//   literal fast path, so dead/slow hostnames never stall healthy functions or commits.
+// - System TLS roots (`tls.TrustStore.system()`) are loaded lazily once and shared across all
+//   HTTPS requests via atomic refcounting.
+// - The Store mutex is NEVER held during outbound HTTP I/O, preventing deadlocks when user
 //   functions call back into Vein (e.g. step.sendEvent or realtime publish).
+// - Idle waiting parks in kqueue/epoll via `ClientReactorCore.poll_once(timeout)` and wakes
+//   immediately via `std.sys.Waker` when new events arrive or shutdown is requested (~0% idle CPU).
+
+/// Max buffered response body per run invocation (16 MiB).
+priv const MAX_RUN_RESPONSE_BYTES: u64 = 16_777_216u64
+
+/// Max Retry-After delay (1 year in seconds / milliseconds) to prevent i64 overflow.
+priv const MAX_RETRY_AFTER_SECS: i64 = 31_536_000
+priv const MAX_RETRY_AFTER_MS: i64 = 31_536_000_000
+
+/// DNS cache TTLs in milliseconds.
+priv const DNS_POSITIVE_TTL_MS: i64 = 30_000
+priv const DNS_NEGATIVE_TTL_MS: i64 = 10_000
+
+pub struct DnsResult {
+    pub host: str,
+    pub addrs: Option<Vec<str>>,
+}
 
 /// Build the JSON request body sent to an app endpoint for a single execution turn.
-pub fn build_execution_payload(run: RunRecord) -> str {
+pub fn build_execution_payload(run: RunRecord, prod_mode: bool) -> str {
     let steps_str = if run.steps_json.is_empty() { "{}" } else { run.steps_json.clone() }
-    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"env\":\"dev\",\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
+    let ctx_env = if !run.env.is_empty() {
+        run.env.clone()
+    } else if prod_mode {
+        "prod"
+    } else {
+        "dev"
+    }
+    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"replay_count\":${run.replay_count},\"env\":${json_quote(ctx_env)},\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
 }
 
 /// Append `?fnId=...&stepId=step` (or `&fnId=...` if query exists) to `app_url`.
@@ -22,15 +53,113 @@ pub fn build_invoke_url(app_url: str, fn_id: str) -> str {
     "$app_url${sep}fnId=$fn_id&stepId=step"
 }
 
-/// Parse a `Retry-After` header value (integer seconds) into milliseconds.
-priv fn parse_retry_after_ms(raw: str) -> i64 {
+/// Parse an RFC 7231 IMF-fixdate HTTP-date (e.g. `Fri, 25 Dec 2026 20:55:00 GMT`) into epoch ms.
+priv fn parse_http_date_ms(raw: str) -> Option<i64> {
     let s = raw.trim()
-    let secs = try { std.num.parse_i64(s)? } catch { _ => 0 }
-    if secs > 0 { secs * 1_000 } else { 0 }
+    // Strip optional "Day, " prefix
+    let rest = if s.contains(",") {
+        let idx = try { s.find(",")? } catch { _ => return .None }
+        if idx + 1 >= s.len() { return .None }
+        s[(idx + 1)..s.len()].trim()
+    } else {
+        s
+    }
+    let parts = rest.split(" ")
+    let tokens: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() { tokens.push(t) }
+    }
+    // Expected: DD Mon YYYY HH:MM:SS GMT
+    if tokens.len() < 4 { return .None }
+    let day = tokens[0].clone()
+    let mon_str = tokens[1].clone()
+    let year = tokens[2].clone()
+    let hms = tokens[3].clone()
+    let mon = if mon_str == "Jan" { "01" }
+        else if mon_str == "Feb" { "02" }
+        else if mon_str == "Mar" { "03" }
+        else if mon_str == "Apr" { "04" }
+        else if mon_str == "May" { "05" }
+        else if mon_str == "Jun" { "06" }
+        else if mon_str == "Jul" { "07" }
+        else if mon_str == "Aug" { "08" }
+        else if mon_str == "Sep" { "09" }
+        else if mon_str == "Oct" { "10" }
+        else if mon_str == "Nov" { "11" }
+        else if mon_str == "Dec" { "12" }
+        else { return .None }
+    let day_padded = if day.len() == 1 { "0$day" } else { day }
+    let iso = "${year}-${mon}-${day_padded}T${hms}Z"
+    try { .Some(parse_iso8601_ms(iso)?) } catch { _ => .None }
+}
+
+/// Parse a `Retry-After` header value (integer seconds, HTTP-date, or ISO-8601 timestamp) into delay ms.
+priv fn parse_retry_after_ms(raw: str, now_wall_ms: i64) -> i64 {
+    let s = raw.trim()
+    if s.is_empty() { return 0 }
+    let secs = try { std.num.parse_i64(s)? } catch { _ => -1 }
+    if secs > 0 {
+        let capped = std.num.min(secs, MAX_RETRY_AFTER_SECS)
+        return capped * 1_000
+    }
+    if s.contains("T") && s.contains("-") {
+        let target_ms = try { parse_iso8601_ms(s)? } catch { _ => 0 }
+        if target_ms > now_wall_ms {
+            return std.num.min(target_ms - now_wall_ms, MAX_RETRY_AFTER_MS)
+        }
+        return 0
+    }
+    if parse_http_date_ms(s) is .Some(target_ms) {
+        if target_ms > now_wall_ms {
+            return std.num.min(target_ms - now_wall_ms, MAX_RETRY_AFTER_MS)
+        }
+    }
+    0
+}
+
+/// Parse `x-inngest-no-retry` header value (case-insensitive "true"/"false").
+priv fn parse_no_retry_header(headers: http.ClientHeaders) -> Option<bool> {
+    match headers.get("x-inngest-no-retry") {
+        .Some(v) => {
+            let s = v.trim()
+            if s == "true" || s == "TRUE" || s == "True" || s == "1" {
+                .Some(true)
+            } else if s == "false" || s == "FALSE" || s == "False" || s == "0" {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Determine whether an HTTP error status is non-retriable under Inngest semantics.
+/// - `X-Inngest-No-Retry: true` forces non-retriable; `false` forces retriable.
+/// - Without the header: 408/425/429 and all 5xx are retriable; other 4xx are non-retriable.
+priv fn is_non_retriable_status(status: u16, headers: http.ClientHeaders) -> bool {
+    match parse_no_retry_header(headers) {
+        .Some(v) => v
+        .None => status >= 400u16 && status < 500u16 && status != 408u16 && status != 425u16 && status != 429u16,
+    }
+}
+
+/// Fast check for dotted-quad IPv4 literal (avoids DNS lookup for `127.0.0.1` etc.).
+priv fn is_ipv4_literal(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return false }
+        let n = try { std.num.parse_u64(p)? } catch { _ => return false }
+        if n > 255u64 { return false }
+    }
+    true
 }
 
 /// Apply a single HTTP response for a run to `st` (called while holding `store_lock`).
-/// Returns `true` if all SQLite writes succeeded, or `false` if any store write failed.
+/// Returns `true` if DB writes succeeded, `false` if a storage error occurred (caller should ROLLBACK).
+/// All state transitions are guarded by `run.lease_token` so stale/reclaimed workers cannot corrupt state.
 pub fn apply_run_response(
     mut st: Store,
     run: RunRecord,
@@ -40,25 +169,127 @@ pub fn apply_run_response(
     let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
     let trimmed = body_str.trim()
 
-    // 200 OK -> Run completed! (0 extra SELECTs via complete_run_fast!)
+    // 200 OK -> Run completed! Reload parent relationship from DB inside commit tx so detached children never wake replayed parents.
     if resp.status == 200u16 {
         let out_json = if trimmed.is_empty() { "null" } else { trimmed }
-        return (try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), out_json, finish_ms)).is_ok()
+        return match (try st.complete_run_fast(
+            run.id.clone(),
+            run.lease_token,
+            run.parent_run_id.clone(),
+            run.parent_step_id.clone(),
+            out_json,
+            finish_ms,
+        )) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
     }
 
     // 206 Partial Content -> Step generator opcodes!
     if resp.status == 206u16 {
         let parsed = try { std.json.decode<std.json.Value>(trimmed)? } catch {
             _ => {
-                return (try st.retry_or_fail_run(run, "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)).is_ok()
+                return match (try st.retry_or_fail_run(run, "Invalid 206 opcode JSON from SDK", true, 0, finish_ms)) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
             }
         }
         match parsed {
             .List { items } => {
                 if items.len() == 0 {
-                    return (try st.complete_run_fast(run.id.clone(), run.parent_run_id.clone(), run.parent_step_id.clone(), "null", finish_ms)).is_ok()
+                    return match (try st.complete_run_fast(
+                        run.id.clone(),
+                        run.lease_token,
+                        run.parent_run_id.clone(),
+                        run.parent_step_id.clone(),
+                        "null",
+                        finish_ms,
+                    )) {
+                        .Ok(_) => true
+                        .Err(_) => false
+                    }
                 } else {
+                    // Pass 1: Merge ALL completed StepRun/Step opcodes regardless of array order
+                    // (SDK emits opcodes in settlement order, so Sleep/WaitForEvent/InvokeFunction/StepError
+                    // can precede slower sibling StepRun opcodes in Promise.all!).
                     let cur_steps = run.steps_json.clone()
+                    let saved_step = false
+                    for i in 0..items.len() {
+                        let op_obj = items[i].clone()
+                        let op_kind = match op_obj.get_view("op") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        if op_kind == "StepRun" || op_kind == "Step" {
+                            let step_id = match op_obj.get_view("id") {
+                                .Some(v) => v.as_str() ?? ""
+                                .None => ""
+                            }
+                            let data_val = match op_obj.get_view("data") {
+                                .Some(v) => { let own = v.to_owned(); "$own" }
+                                .None => "null"
+                            }
+                            cur_steps = merge_step_json(cur_steps, step_id, data_val)
+                            saved_step = true
+                        }
+                    }
+
+                    // Pass 2a: StepError takes precedence over control opcodes (Sleep/WaitForEvent/InvokeFunction)
+                    // so a NonRetriableError or step failure in Promise.all is never silently discarded!
+                    for i in 0..items.len() {
+                        let op_obj = items[i].clone()
+                        let op_kind = match op_obj.get_view("op") {
+                            .Some(v) => v.as_str() ?? ""
+                            .None => ""
+                        }
+                        if op_kind == "StepError" {
+                            let err_msg = match op_obj.get_view("error") {
+                                .Some(ev) => match ev.get_view("message") {
+                                    .Some(mv) => mv.as_str() ?? "Step error"
+                                    .None => "Step error"
+                                }
+                                .None => "Step error"
+                            }
+                            let no_retry = match parse_no_retry_header(resp.headers.clone()) {
+                                .Some(v) => v
+                                .None => false
+                            }
+                            let retry_after_ms = match resp.headers.get("retry-after") {
+                                .Some(v) => parse_retry_after_ms(v, finish_ms)
+                                .None => 0
+                            }
+                            let run_with_steps = RunRecord {
+                                id: run.id.clone(),
+                                env: run.env.clone(),
+                                fn_id: run.fn_id.clone(),
+                                app_url: run.app_url.clone(),
+                                event_id: run.event_id.clone(),
+                                event_json: run.event_json.clone(),
+                                events_json: run.events_json.clone(),
+                                attempt: run.attempt,
+                                max_attempts: run.max_attempts,
+                                steps_json: cur_steps.clone(),
+                                is_failure_run: run.is_failure_run,
+                                parent_run_id: run.parent_run_id.clone(),
+                                parent_step_id: run.parent_step_id.clone(),
+                                lease_token: run.lease_token,
+                                leased_at_ms: run.leased_at_ms,
+                                finish_deadline_ms: run.finish_deadline_ms,
+                                reclaimed: run.reclaimed,
+                                token_required: run.token_required,
+                                retry_base_ms: run.retry_base_ms,
+                                retry_max_ms: run.retry_max_ms,
+                                replay_count: run.replay_count,
+                            }
+                            return match (try st.retry_or_fail_run(run_with_steps, err_msg, no_retry, retry_after_ms, finish_ms)) {
+                                .Ok(_) => true
+                                .Err(_) => false
+                            }
+                        }
+                    }
+
+                    // Pass 2b: Handle control opcode (Sleep / WaitForEvent / InvokeFunction) using complete merged `cur_steps`
                     for i in 0..items.len() {
                         let op_obj = items[i].clone()
                         let op_kind = match op_obj.get_view("op") {
@@ -70,16 +301,7 @@ pub fn apply_run_response(
                             .None => ""
                         }
 
-                        if op_kind == "StepRun" || op_kind == "Step" {
-                            let data_val = match op_obj.get_view("data") {
-                                .Some(v) => { let own = v.to_owned(); "$own" }
-                                .None => "null"
-                            }
-                            match (try st.save_step_fast(run.id.clone(), cur_steps.clone(), step_id, data_val, finish_ms)) {
-                                .Ok(next_steps) => { cur_steps = next_steps }
-                                .Err(_) => return false
-                            }
-                        } else if op_kind == "Sleep" {
+                        if op_kind == "Sleep" {
                             let dur_str = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("duration") {
                                     .Some(dv) => dv.as_str() ?? "0s"
@@ -93,7 +315,10 @@ pub fn apply_run_response(
                                 let delta = try { parse_duration_ms(dur_str)? } catch { _ => 0 }
                                 finish_ms + delta
                             }
-                            return (try st.sleep_run(run.id.clone(), step_id, wake_ms)).is_ok()
+                            return match (try st.sleep_run_with_steps(run.id.clone(), run.lease_token, cur_steps.clone(), step_id, wake_ms)) {
+                                .Ok(_) => true
+                                .Err(_) => false
+                            }
                         } else if op_kind == "WaitForEvent" {
                             let ev_name = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("event") {
@@ -117,7 +342,10 @@ pub fn apply_run_response(
                                 .None => "1h"
                             }
                             let timeout_ms = try { parse_duration_ms(timeout_str)? } catch { _ => 3_600_000 }
-                            return (try st.wait_for_event(run.id.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)).is_ok()
+                            return match (try st.wait_for_event_with_steps(run.id.clone(), run.lease_token, cur_steps.clone(), step_id, ev_name, if_expr, finish_ms + timeout_ms, finish_ms)) {
+                                .Ok(_) => true
+                                .Err(_) => false
+                            }
                         } else if op_kind == "InvokeFunction" {
                             let target_fn = match op_obj.get_view("opts") {
                                 .Some(ov) => match ov.get_view("function_id") {
@@ -136,38 +364,34 @@ pub fn apply_run_response(
                                 }
                                 .None => "{}"
                             }
-                            return (try st.invoke_child(run.id.clone(), step_id, target_fn, payload_data, finish_ms)).is_ok()
-                        } else if op_kind == "StepError" {
-                            let err_msg = match op_obj.get_view("error") {
-                                .Some(ev) => match ev.get_view("message") {
-                                    .Some(mv) => mv.as_str() ?? "Step error"
-                                    .None => "Step error"
-                                }
-                                .None => "Step error"
+                            return match (try st.invoke_child_with_steps(run.id.clone(), run.lease_token, cur_steps.clone(), step_id, target_fn, payload_data, finish_ms)) {
+                                .Ok(_) => true
+                                .Err(_) => false
                             }
-                            let no_retry = match resp.headers.get("x-inngest-no-retry") {
-                                .Some(v) => v == "true"
-                                .None => false
-                            }
-                            return (try st.retry_or_fail_run(run.clone(), err_msg, no_retry, 0, finish_ms)).is_ok()
+                        }
+                    }
+                    if saved_step {
+                        return match (try st.save_steps_and_requeue(run.id.clone(), run.lease_token, cur_steps, finish_ms)) {
+                            .Ok(_) => true
+                            .Err(_) => false
                         }
                     }
                     return true
                 }
             }
             _ => {
-                return (try st.complete_run(run.id.clone(), trimmed, finish_ms)).is_ok()
+                return match (try st.complete_run(run.id.clone(), run.lease_token, trimmed, finish_ms)) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
             }
         }
     }
 
     // 4xx / 5xx -> Failure or Retry
-    let no_retry = match resp.headers.get("x-inngest-no-retry") {
-        .Some(v) => v == "true"
-        .None => resp.status == 400u16 || resp.status == 401u16 || resp.status == 403u16 || resp.status == 404u16
-    }
+    let no_retry = is_non_retriable_status(resp.status, resp.headers.clone())
     let retry_after_ms = match resp.headers.get("retry-after") {
-        .Some(v) => parse_retry_after_ms(v)
+        .Some(v) => parse_retry_after_ms(v, finish_ms)
         .None => 0
     }
     let err_msg = if trimmed.is_empty() {
@@ -175,218 +399,1300 @@ pub fn apply_run_response(
     } else {
         trimmed
     }
-    (try st.retry_or_fail_run(run, err_msg, no_retry, retry_after_ms, finish_ms)).is_ok()
-}
-
-/// Execute a batch of claimed runs concurrently on Blood's non-blocking `http.Client.Reactor`.
-pub fn execute_batch(
-    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
-    move runs: Vec<RunRecord>,
-    signing_key: str,
-    max_in_flight: u64,
-    cell_epoch: u64,
-    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
-    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
-    has_lease: bool,
-    boot_instant: u64,
-) needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    if runs.len() == 0 { return }
-    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-        return
-    }
-    let ts_now = now_ms()
-    let reqs: Vec<http.ClientRequest> = Vec.with_capacity<http.ClientRequest>(runs.len())
-    let valid_runs: Vec<RunRecord> = Vec.with_capacity<RunRecord>(runs.len())
-
-    for run in move runs {
-        let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
-        let payload = build_execution_payload(run.clone())
-        let sig = sign_request(signing_key.clone(), payload.clone(), ts_now / 1_000)
-
-        let built: Option<http.ClientRequest> = try {
-            let r = http.ClientRequest.post(invoke_url)
-                .with_json_body(payload)
-                .with_header("X-Inngest-Signature", sig)?
-                .with_header("X-Inngest-SDK", "vein:v0.1.0")?
-                .with_header("X-Inngest-Server-Kind", "dev")?
-                .with_header("X-Inngest-Run-Id", run.id.clone())?
-                .with_header("X-Inngest-Attempt", "${run.attempt}")?
-                .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
-                .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 800_000 })
-            let r_final = if cell_epoch > 0u64 {
-                r.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
-            } else {
-                move r
-            }
-            Option.Some(move r_final)
-        } catch {
-            _ => Option.None
-        }
-
-        match built {
-            .Some(req) => {
-                reqs.push(move req)
-                valid_runs.push(move run)
-            }
-            .None => {
-                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                    return
-                }
-                std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                        return
-                    }
-                    let _ = try st.retry_or_fail_run(run.clone(), "Failed to build HTTP request", false, 0, ts_now)
-                })
-            }
-        }
-    }
-
-    if reqs.len() == 0 { return }
-    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-        return
-    }
-
-    // Multiplex ALL requests concurrently on the non-blocking kqueue/epoll reactor (ZERO locks held!)
-    let results = http.Client.execute_all(reqs.view_of(), max_in_flight)
-    let finish_ms = now_ms()
-
-    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-        return
-    }
-
-    // Commit all results back to SQLite WAL in ONE Group-Commit transaction, retrying briefly on transient SQLITE_BUSY!
-    let commit_attempt: u64 = 0u64
-    while commit_attempt < 6u64 {
-        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-            return
-        }
-        let committed = std.sync.Shared.with_mutex(store_lock, { mut st =>
-            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                true
-            } else if (try st.begin_tx()).is_err() {
-                false
-            } else {
-                let aborted = false
-                let write_err = false
-                for i in 0..results.len() {
-                    if i >= valid_runs.len() { break }
-                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                        aborted = true
-                        break
-                    }
-                    let run = valid_runs[i].clone()
-                    match results[i].clone() {
-                        .Ok(resp) => {
-                            if !apply_run_response(mut st, run, resp, finish_ms) {
-                                write_err = true
-                                break
-                            }
-                        }
-                        .Err(_) => {
-                            if (try st.retry_or_fail_run(run, "Failed to connect to app endpoint", false, 0, finish_ms)).is_err() {
-                                write_err = true
-                                break
-                            }
-                        }
-                    }
-                }
-                if aborted || !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                    let _ = try st.rollback_tx()
-                    true
-                } else if write_err {
-                    let _ = try st.rollback_tx()
-                    false
-                } else {
-                    match (try st.commit_tx()) {
-                        .Ok(_) => true
-                        .Err(_) => {
-                            let _ = try st.rollback_tx()
-                            false
-                        }
-                    }
-                }
-            }
-        })
-        if committed { return }
-        commit_attempt = commit_attempt + 1u64
-        if commit_attempt < 6u64 {
-            std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
-        }
+    match (try st.retry_or_fail_run(run, err_msg, no_retry, retry_after_ms, finish_ms)) {
+        .Ok(_) => true
+        .Err(_) => false
     }
 }
 
-/// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
-/// Returns `(status, count)` where status is `0` = ok, `1` = fenced, `2` = SQLite write error.
-pub fn sync_app_url(
-    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
-    app_url: str,
+priv struct InFlightRun {
+    run: RunRecord,
+    ticket: http.ReactorTicket,
+    status: u16,
+    headers: http.ClientHeaders,
+    body: Vec<u8>,
+    retried_stale: bool,
+}
+
+priv struct DnsCacheEntry {
+    addrs: Option<Vec<str>>,
+    expires_at_ms: i64,
+}
+
+priv struct PendingDnsRun {
+    run: RunRecord,
+    force_fresh: bool,
+    retried_stale: bool,
+}
+
+priv enum CompletedRun {
+    Response { run: RunRecord, resp: http.ClientResponse },
+    Error { run: RunRecord, msg: str, no_retry: bool },
+}
+
+priv fn slot_key(slot: u32, gen: u32) -> u64 {
+    (slot.to_u64() << 32u64) | gen.to_u64()
+}
+
+priv fn build_run_request(
+    run: RunRecord,
     signing_key: str,
+    ts_now: i64,
+    prod_mode: bool,
+    outbound_proxy: str,
     cell_epoch: u64,
-    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
-    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
-    has_lease: bool,
-    boot_instant: u64,
-) -> (u8, u64) needs { http.Client, std.sys.Fs, std.sys.Clock } {
-    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-        return (1u8, 0u64)
-    }
-    let ts_now = now_ms()
-    let sig = sign_request(signing_key, "", ts_now / 1_000)
-    let req = try {
-        let r = http.ClientRequest.put(app_url.clone())
+) -> Option<http.ClientRequest> {
+    let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
+    let payload = build_execution_payload(run.clone(), prod_mode)
+    let sig = sign_request(signing_key, payload.clone(), ts_now / 1_000)
+    let server_kind = if prod_mode { "cloud" } else { "dev" }
+    let use_proxy = !outbound_proxy.is_empty()
+    let target_dest = if use_proxy { outbound_proxy } else { invoke_url.clone() }
+
+    try {
+        let r = http.ClientRequest.post(target_dest)
+            .with_json_body(payload)
             .with_header("X-Inngest-Signature", sig)?
-            .with_header("X-Inngest-Server-Kind", "dev")?
-            .with_header("X-Vein-Pull-Sync", "1")?
-            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
-        if cell_epoch > 0u64 {
-            r.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+            .with_header("X-Inngest-SDK", "vein:v0.1.0")?
+            .with_header("X-Inngest-Server-Kind", server_kind)?
+            .with_header("X-Inngest-Run-Id", run.id.clone())?
+            .with_header("X-Inngest-Attempt", "${run.attempt}")?
+            .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 800_000 })
+        let r2 = if use_proxy {
+            r.with_header("X-Vein-Target-Url", invoke_url)?
         } else {
             move r
         }
+        let r3 = if cell_epoch > 0u64 {
+            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r2
+        }
+        Option.Some(move r3)
     } catch {
-        _ => return (0u8, 0u64)
+        _ => Option.None
     }
-    let resp = match (try http.Client.execute(req)) {
-        .Ok(r) => r
-        .Err(_) => return (0u8, 0u64)
+}
+
+/// Submit a run whose host addresses are already resolved to `core` (100% non-blocking!).
+priv fn submit_resolved_run(
+    mut core: http.ClientReactorCore,
+    reactor_cfg: http.ClientReactorConfig,
+    mut cached_roots: Option<std.sync.Shared<tls.TrustStore>>,
+    mut in_flight: Map<u64, InFlightRun>,
+    mut completed: Vec<CompletedRun>,
+    move run: RunRecord,
+    raw_addrs: Vec<str>,
+    signing_key: str,
+    ts_now: i64,
+    force_fresh: bool,
+    retried_stale: bool,
+    prod_mode: bool,
+    outbound_proxy: str,
+    cell_epoch: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
+    let req_opt = build_run_request(run.clone(), signing_key, ts_now, prod_mode, outbound_proxy, cell_epoch)
+    let .Some(req) = move req_opt else {
+        completed.push(CompletedRun.Error { run, msg: "Failed to build HTTP request", no_retry: false })
+        return
     }
-    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-        return (1u8, 0u64)
+    let parsed_opt: Option<http.Url> = try { Option.Some(http.parse_url(req.url.clone())?) } catch { _ => Option.None }
+    let .Some(parsed) = parsed_opt else {
+        completed.push(CompletedRun.Error { run, msg: "Invalid app endpoint URL", no_retry: true })
+        return
     }
-    if resp.status >= 200u16 && resp.status < 300u16 {
-        let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
-        if body.contains("functions") {
-            return std.sync.Shared.with_mutex(store_lock, { mut st =>
-                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                    (1u8, 0u64)
-                } else if (try st.begin_tx()).is_err() {
-                    (2u8, 0u64)
-                } else {
-                    let reg_opt: Option<u64> = try { .Some(st.register_app(body.clone(), ts_now)?) } catch { _ => .None }
-                    match reg_opt {
-                        .Some(n) => {
+    let is_https = parsed.scheme is http.Scheme.Https
+    let roots_for_req: Option<std.sync.Shared<tls.TrustStore>> = if is_https {
+        if cached_roots is .None {
+            match (try tls.TrustStore.system()) {
+                .Ok(ts) => {
+                    let old_roots = std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(
+                        mut cached_roots,
+                        Option.Some(std.sync.Shared.new<tls.TrustStore>(move ts)),
+                    )
+                    if move old_roots is .Some(r) { std.sync.Shared.release<tls.TrustStore>(move r) }
+                }
+                .Err(_) => {}
+            }
+        }
+        match cached_roots {
+            .Some(shared_ts) => Option.Some(std.sync.Shared.share<tls.TrustStore>(shared_ts))
+            .None => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let eff_cfg = if force_fresh { reactor_cfg.with_max_idle_per_host(0u64) } else { reactor_cfg }
+    let prep_res = try eff_cfg.prepare_request_shared(move req, move roots_for_req, raw_addrs)
+    match move prep_res {
+        .Ok(prep) => {
+            let now_ns = std.sys.Clock.now()
+            let ticket = core.submit_open(move prep, now_ns)
+            let key = slot_key(ticket.slot, ticket.gen)
+            in_flight.insert(key, InFlightRun {
+                run,
+                ticket,
+                status: 0u16,
+                headers: http.ClientHeaders.new(),
+                body: [],
+                retried_stale,
+            })
+        }
+        .Err(_) => {
+            completed.push(CompletedRun.Error { run, msg: "Failed to connect to app endpoint", no_retry: false })
+        }
+    }
+}
+
+/// Queue or immediately submit a run without ever blocking the dispatcher on DNS.
+priv fn dispatch_run_nonblocking(
+    mut core: http.ClientReactorCore,
+    reactor_cfg: http.ClientReactorConfig,
+    mut cached_roots: Option<std.sync.Shared<tls.TrustStore>>,
+    mut in_flight: Map<u64, InFlightRun>,
+    mut completed: Vec<CompletedRun>,
+    mut requeue_runs: Vec<RunRecord>,
+    mut dns_cache: Map<str, DnsCacheEntry>,
+    mut pending_dns: Map<str, Vec<PendingDnsRun>>,
+    mut pending_dns_count: u64,
+    dns_req_sink: view std.sync.Sink<str>,
+    move run: RunRecord,
+    signing_key: str,
+    ts_now: i64,
+    force_fresh: bool,
+    retried_stale: bool,
+    prod_mode: bool,
+    outbound_proxy: str,
+    proxy_addrs: Vec<str>,
+    cell_epoch: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
+    let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
+    if check_outbound_url_syntax(invoke_url.clone(), prod_mode) is .Some(reason) {
+        completed.push(CompletedRun.Error { run, msg: "Outbound URL blocked: $reason", no_retry: true })
+        return
+    }
+    let parsed_opt: Option<http.Url> = try { Option.Some(http.parse_url(invoke_url)?) } catch { _ => Option.None }
+    let .Some(parsed) = parsed_opt else {
+        completed.push(CompletedRun.Error { run, msg: "Invalid app endpoint URL", no_retry: true })
+        return
+    }
+    let host = parsed.host.clone()
+
+    // Fast path 1: IP literal (IPv4 or IPv6) — zero DNS!
+    if is_ipv4_literal(host.clone()) || http.parse_ip(host.clone()).is_some() {
+        let target_addrs: Vec<str> = [host]
+        if check_outbound_addrs(target_addrs.view_of(), prod_mode) is .Some(reason) {
+            completed.push(CompletedRun.Error { run, msg: "Outbound URL blocked: $reason", no_retry: true })
+            return
+        }
+        let connect_addrs = if !outbound_proxy.is_empty() { proxy_addrs.clone() } else { target_addrs }
+        submit_resolved_run(
+            mut core,
+            reactor_cfg,
+            mut cached_roots,
+            mut in_flight,
+            mut completed,
+            move run,
+            connect_addrs,
+            signing_key,
+            ts_now,
+            force_fresh,
+            retried_stale,
+            prod_mode,
+            outbound_proxy,
+            cell_epoch,
+        )
+        return
+    }
+
+    // Fast path 2: DNS cache hit (positive 30s or negative 10s)!
+    if dns_cache.lookup(host.clone()) is .Some(entry) {
+        if ts_now < entry.expires_at_ms {
+            match entry.addrs {
+                .Some(addrs) => {
+                    if check_outbound_addrs(addrs.view_of(), prod_mode) is .Some(reason) {
+                        completed.push(CompletedRun.Error { run, msg: "Outbound URL blocked: $reason", no_retry: true })
+                        return
+                    }
+                    let connect_addrs = if !outbound_proxy.is_empty() { proxy_addrs.clone() } else { addrs }
+                    submit_resolved_run(
+                        mut core,
+                        reactor_cfg,
+                        mut cached_roots,
+                        mut in_flight,
+                        mut completed,
+                        move run,
+                        connect_addrs,
+                        signing_key,
+                        ts_now,
+                        force_fresh,
+                        retried_stale,
+                        prod_mode,
+                        outbound_proxy,
+                        cell_epoch,
+                    )
+                }
+                .None => {
+                    completed.push(CompletedRun.Error { run, msg: "Failed to resolve app endpoint host", no_retry: false })
+                }
+            }
+            return
+        }
+    }
+
+    // Cache miss: enqueue run in `pending_dns` and trigger background DNS resolution off-thread!
+    // Check `try_send` BEFORE inserting a new host so a full DNS queue never strands `pending_dns`!
+    if pending_dns.remove(host.clone()) is .Some(existing) {
+        existing.push(PendingDnsRun { run, force_fresh, retried_stale })
+        pending_dns.insert(host, existing)
+        pending_dns_count = pending_dns_count + 1u64
+    } else {
+        match dns_req_sink.try_send(host.clone()) {
+            .Ok(()) => {
+                let list: Vec<PendingDnsRun> = [PendingDnsRun { run, force_fresh, retried_stale }]
+                pending_dns.insert(host, list)
+                pending_dns_count = pending_dns_count + 1u64
+            }
+            .Err(_) => {
+                // DNS queue saturated: requeue cleanly without burning a retry attempt or leaking a slot!
+                requeue_runs.push(run)
+            }
+        }
+    }
+}
+
+/// Background DNS resolver worker (runs on separate PoolTasks threads so slow/dead DNS never stalls dispatch).
+pub fn dns_resolver_worker(
+    dns_req_ch: view std.sync.Channel<str>,
+    dns_res_sink: view std.sync.Sink<DnsResult>,
+    stop_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    waker: std.sys.Waker,
+) needs { http.HostLookup } {
+    while true {
+        if std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) { break }
+        let host = try { dns_req_ch.recv()? } catch { _ => break }
+        if std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) }) { break }
+        let addrs_opt: Option<Vec<str>> = try {
+            let a = http.HostLookup.resolve(host.clone())?
+            if a.len() > 0u64 { Option.Some(a) } else { Option.None }
+        } catch {
+            _ => Option.None
+        }
+        if dns_res_sink.send(DnsResult { host, addrs: addrs_opt }) is .Err(_) {
+            break
+        }
+        waker.wake()
+    }
+}
+
+/// Continuous non-blocking event-driven dispatcher over `http.ClientReactorCore`.
+///
+/// - Claims due runs up to `max_concurrency` and submits them immediately without blocking.
+/// - Offloads DNS cache misses to background resolver workers with positive & negative caching.
+/// - Enforces `--prod` SSRF policy (and optional `VEIN_OUTBOUND_PROXY` routing) without blocking.
+/// - Commits completed responses incrementally on the exact reactor tick they finish.
+/// - Cancels reclaimed in-flight requests so hung endpoints never tie up concurrency slots.
+/// - Sleeps in kqueue/epoll with near-0% CPU when idle, waking immediately via `waker` on new work.
+/// - On `stop_flag`, stops claiming new runs, drains in-flight requests up to `shutdown_drain_ms`,
+///   requeues any stragglers that timed out during drain, closes all sockets cleanly, and signals `drain_done`.
+pub fn run_dispatcher(
+    move core: http.ClientReactorCore,
+    reactor_cfg: http.ClientReactorConfig,
+    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+    signing_key: str,
+    poll_ms: u64,
+    max_concurrency: u64,
+    stale_lease_ms: i64,
+    retention_ms: i64,
+    shutdown_drain_ms: i64,
+    prod_mode: bool,
+    outbound_proxy: str,
+    proxy_addrs: Vec<str>,
+    cell_epoch: u64,
+    cell_state: std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    drain_done: std.sync.Shared<std.sync.Atomic<bool>>,
+    dns_req_sink: view std.sync.Sink<str>,
+    dns_res_ch: view std.sync.Channel<DnsResult>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots } {
+    let max_conc = std.num.max(max_concurrency, 1u64)
+    let in_flight: Map<u64, InFlightRun> = Map.new<u64, InFlightRun>()
+    let handles: Vec<Option<http.BodyHandle>> = Vec.new_linear<Option<http.BodyHandle>>()
+    let cached_roots: Option<std.sync.Shared<tls.TrustStore>> = Option.None
+    let dns_cache: Map<str, DnsCacheEntry> = Map.new<str, DnsCacheEntry>()
+    let pending_dns: Map<str, Vec<PendingDnsRun>> = Map.new<str, Vec<PendingDnsRun>>()
+    let pending_dns_count: u64 = 0u64
+    let pending_commits: Vec<CompletedRun> = []
+    let last_timer_ms: i64 = 0
+    let last_reclaim_ms: i64 = 0
+    let last_maint_ms: i64 = 0
+    let drain_deadline_ms: i64 = 0
+    let draining = false
+
+    while true {
+        let stopping = std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) })
+        let _ = cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant)
+        let cur_state = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
+        if cur_state == CELL_STATE_FENCED {
+            break
+        }
+        if cur_state == CELL_STATE_STANDBY {
+            if stopping { break }
+            let sb_ms = std.num.max(poll_ms, 10u64)
+            let _ = try core.poll_once(Option.Some(sb_ms * 1_000_000u64))
+            continue
+        }
+        let ts = now_ms()
+
+        if stopping && !draining {
+            draining = true
+            drain_deadline_ms = ts + std.num.max(shutdown_drain_ms, 0)
+        }
+
+        let carried_commits = pending_commits.len()
+        let completed: Vec<CompletedRun> = std.mem.replace<Vec<CompletedRun>>(mut pending_commits, [])
+        let requeue_runs: Vec<RunRecord> = []
+
+        // 0. Drain any completed background DNS resolutions (100% non-blocking!)
+        while true {
+            match dns_res_ch.try_recv() {
+                .Ok(res) => {
+                    let ttl = if res.addrs.is_some() { DNS_POSITIVE_TTL_MS } else { DNS_NEGATIVE_TTL_MS }
+                    dns_cache.insert(res.host.clone(), DnsCacheEntry {
+                        addrs: res.addrs.clone(),
+                        expires_at_ms: ts + ttl,
+                    })
+                    if pending_dns.remove(res.host) is .Some(waiters) {
+                        for w in move waiters {
+                            if pending_dns_count > 0u64 { pending_dns_count = pending_dns_count - 1u64 }
                             if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                                let _ = try st.rollback_tx()
-                                (1u8, 0u64)
+                                // Cell fenced while waiting for DNS; drop without dispatching or writing SQLite!
+                            } else if draining {
+                                requeue_runs.push(w.run)
+                            } else if ts - w.run.leased_at_ms > stale_lease_ms || (w.run.finish_deadline_ms > 0 && ts >= w.run.finish_deadline_ms) {
+                                // Lease or finish deadline already expired while waiting for DNS; drop without dispatching!
                             } else {
-                                match (try st.commit_tx()) {
-                                    .Ok(_) => (0u8, n)
-                                    .Err(_) => {
-                                        let _ = try st.rollback_tx()
-                                        (2u8, 0u64)
+                                let still_leased = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                        false
+                                    } else {
+                                        try { st.is_http_lease_active(w.run.id.clone(), w.run.lease_token)? } catch { _ => false }
+                                    }
+                                })
+                                if still_leased && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    match res.addrs.clone() {
+                                        .Some(addrs) => {
+                                            if check_outbound_addrs(addrs.view_of(), prod_mode) is .Some(reason) {
+                                                completed.push(CompletedRun.Error { run: w.run, msg: "Outbound URL blocked: $reason", no_retry: true })
+                                            } else {
+                                                let connect_addrs = if !outbound_proxy.is_empty() { proxy_addrs.clone() } else { addrs }
+                                                submit_resolved_run(
+                                                    mut core,
+                                                    reactor_cfg,
+                                                    mut cached_roots,
+                                                    mut in_flight,
+                                                    mut completed,
+                                                    move w.run,
+                                                    connect_addrs,
+                                                    signing_key.clone(),
+                                                    ts,
+                                                    w.force_fresh,
+                                                    w.retried_stale,
+                                                    prod_mode,
+                                                    outbound_proxy.clone(),
+                                                    cell_epoch,
+                                                )
+                                            }
+                                        }
+                                        .None => {
+                                            completed.push(CompletedRun.Error { run: w.run, msg: "Failed to resolve app endpoint host", no_retry: false })
+                                        }
                                     }
                                 }
                             }
                         }
-                        .None => {
-                            let _ = try st.rollback_tx()
-                            (2u8, 0u64)
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
+
+        // During shutdown drain, immediately move all pending_dns runs into requeue_runs
+        // (DNS workers exit on stop_flag, so waiting on pending_dns would burn the whole drain budget!)
+        if draining && pending_dns_count > 0u64 {
+            let drain_hosts: Vec<str> = []
+            pending_dns.for_each(|h: str, _v: Vec<PendingDnsRun>| { drain_hosts.push(h.clone()) })
+            for h in drain_hosts {
+                if pending_dns.remove(h) is .Some(waiters) {
+                    for w in move waiters {
+                        requeue_runs.push(w.run)
+                    }
+                }
+            }
+            pending_dns_count = 0u64
+        }
+
+        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+            break
+        }
+
+        // Flush any requeue_runs BEFORE checking drain exit conditions so no run is ever dropped on break!
+        if requeue_runs.len() > 0u64 {
+            std.sync.Shared.with_mutex(store_lock, { mut st =>
+                if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
+                    for ri in 0..requeue_runs.len() {
+                        let _ = try st.requeue_run_if_leased(requeue_runs[ri].id.clone(), requeue_runs[ri].lease_token, ts)
+                    }
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        st.rollback_tx()
+                    } else if (try st.commit_tx()) is .Err(_) {
+                        st.rollback_tx()
+                    }
+                }
+            })
+            requeue_runs.clear()
+        }
+
+        let ran_reclaim = false
+        let ran_timer = false
+        let active_leases_opt: Option<Map<str, i64>> = .None
+
+        if draining {
+            // Keep enforcing timeouts.finish & checking active connect:// workers during shutdown drain!
+            let connect_running: i64 = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                if ts - last_timer_ms >= 50 {
+                    let _ = try st.tick_timers(ts)
+                    last_timer_ms = ts
+                    ran_timer = true
+                }
+                if in_flight.len() > 0u64 && ts - last_reclaim_ms >= 200 {
+                    let _ = try st.reclaim_stale_runs(ts, stale_lease_ms)
+                    last_reclaim_ms = ts
+                    ran_reclaim = true
+                    active_leases_opt = try { Option.Some(st.active_http_leases()?) } catch { _ => .None }
+                }
+                try { st.count_running_connect_runs()? } catch { _ => 0 }
+            })
+            if in_flight.len() == 0u64 && pending_dns_count == 0u64 && completed.len() == 0u64 && connect_running == 0 {
+                break
+            }
+            if ts >= drain_deadline_ms {
+                std.sys.Stdio.eprintln("vein: shutdown drain budget elapsed with ${in_flight.len()} in-flight HTTP and ${connect_running} connect run(s); aborting and requeuing")
+                break
+            }
+        }
+
+        let next_wake_opt: Option<i64> = .None
+        let reclaimed_count: i64 = 0
+        let due_to_dispatch: Vec<RunRecord> = []
+
+        // 1. Periodic maintenance + claim due runs up to available concurrency slots (only when not draining)
+        if !draining {
+            let active_total = in_flight.len() + pending_dns_count
+            let free_slots = if max_conc > active_total { max_conc - active_total } else { 0u64 }
+            let claim_cap = std.num.min(free_slots, 128u64).to_i64()
+            let need_timer = ts - last_timer_ms >= 50
+            let need_reclaim = ts - last_reclaim_ms >= 200
+            let need_maint = ts - last_maint_ms > 60_000
+
+            if claim_cap > 0 || need_timer || need_reclaim || need_maint {
+                due_to_dispatch = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        []
+                    } else {
+                        if need_timer && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            let _ = try st.tick_timers(ts)
+                            last_timer_ms = ts
+                            ran_timer = true
                         }
+                        if need_reclaim && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            if (try st.begin_tx()) is .Ok(()) {
+                                let rec_opt: Option<i64> = try { Option.Some(st.reclaim_stale_runs(ts, stale_lease_ms)?) } catch { _ => Option.None }
+                                match rec_opt {
+                                    .Some(rc) => {
+                                        if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                            if (try st.commit_tx()) is .Ok(()) {
+                                                reclaimed_count = rc
+                                                last_reclaim_ms = ts
+                                                ran_reclaim = true
+                                                if in_flight.len() > 0u64 || pending_dns_count > 0u64 {
+                                                    active_leases_opt = try { Option.Some(st.active_http_leases()?) } catch { _ => .None }
+                                                }
+                                            } else {
+                                                st.rollback_tx()
+                                            }
+                                        } else {
+                                            st.rollback_tx()
+                                        }
+                                    }
+                                    .None => st.rollback_tx()
+                                }
+                            }
+                        }
+                        if need_maint && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            let _ = try st.maintain_wal_and_prune(ts, retention_ms)
+                            last_maint_ms = ts
+                        }
+                        let claimed = if claim_cap > 0 && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && !(prod_mode && is_default_signing_key(signing_key.clone())) {
+                            try { st.claim_due_runs(0, claim_cap)? } catch { _ => [] }
+                        } else {
+                            []
+                        }
+                        if claimed.len() == 0u64 && in_flight.len() == 0u64 && pending_dns_count == 0u64 {
+                            next_wake_opt = try { st.next_wakeup_ms(stale_lease_ms)? } catch { _ => .None }
+                        }
+                        claimed
+                    }
+                })
+            }
+        }
+
+        // 1.5. Reconcile PRE-CLAIM `in_flight` and `pending_dns` against DB ground truth (`active_http_leases`)
+        // BEFORE dispatching newly claimed `due_to_dispatch` runs so freshly claimed runs are NEVER cancelled!
+        let evicted_any = false
+        if active_leases_opt is .Some(active_leases) {
+            if in_flight.len() > 0u64 {
+                let stale_keys: Vec<u64> = []
+                in_flight.for_each(|k: u64, entry: InFlightRun| {
+                    let still_valid = match active_leases.lookup(entry.run.id.clone()) {
+                        .Some(db_tok) => db_tok == entry.run.lease_token
+                        .None => false
+                    }
+                    if !still_valid {
+                        stale_keys.push(k)
+                    }
+                })
+                if stale_keys.len() > 0u64 {
+                    evicted_any = true
+                    let cancel_ns = std.sys.Clock.now()
+                    for k in stale_keys {
+                        if in_flight.remove(k) is .Some(entry) {
+                            let sidx = entry.ticket.slot.to_u64()
+                            if sidx < handles.len_linear() {
+                                let bh_opt = std.mem.replace<Option<http.BodyHandle>>(mut handles[sidx], Option.None)
+                                if move bh_opt is .Some(bh) {
+                                    let _ = core.submit_close(move bh, true, cancel_ns)
+                                }
+                            }
+                            let _ = core.submit_cancel(entry.ticket, cancel_ns)
+                        }
+                    }
+                }
+            }
+            if pending_dns_count > 0u64 {
+                let host_keys: Vec<str> = []
+                pending_dns.for_each(|h: str, _v: Vec<PendingDnsRun>| { host_keys.push(h.clone()) })
+                for h in host_keys {
+                    if pending_dns.remove(h.clone()) is .Some(waiters) {
+                        let kept: Vec<PendingDnsRun> = []
+                        for w in move waiters {
+                            let still_valid = match active_leases.lookup(w.run.id.clone()) {
+                                .Some(db_tok) => db_tok == w.run.lease_token
+                                .None => false
+                            }
+                            if !still_valid {
+                                if pending_dns_count > 0u64 { pending_dns_count = pending_dns_count - 1u64 }
+                                evicted_any = true
+                            } else {
+                                kept.push(w)
+                            }
+                        }
+                        if kept.len() > 0u64 {
+                            pending_dns.insert(h.clone(), kept)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Now dispatch newly claimed runs (after Step 1.5 reconciliation!)
+        if due_to_dispatch.len() > 0u64 {
+            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                break
+            }
+            for run in move due_to_dispatch {
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    break
+                }
+                dispatch_run_nonblocking(
+                    mut core,
+                    reactor_cfg,
+                    mut cached_roots,
+                    mut in_flight,
+                    mut completed,
+                    mut requeue_runs,
+                    mut dns_cache,
+                    mut pending_dns,
+                    mut pending_dns_count,
+                    dns_req_sink,
+                    move run,
+                    signing_key.clone(),
+                    ts,
+                    false,
+                    false,
+                    prod_mode,
+                    outbound_proxy.clone(),
+                    proxy_addrs.clone(),
+                    cell_epoch,
+                )
+            }
+        }
+
+        // Requeue any runs deferred due to DNS queue saturation in Step 1
+        if requeue_runs.len() > 0u64 && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+            std.sync.Shared.with_mutex(store_lock, { mut st =>
+                if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
+                    for r in move requeue_runs {
+                        let _ = try st.requeue_run_if_leased(r.id.clone(), r.lease_token, ts)
+                    }
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        st.rollback_tx()
+                    } else if (try st.commit_tx()) is .Err(_) {
+                        st.rollback_tx()
                     }
                 }
             })
         }
+
+        // 2. Determine optimal poll timeout (0ms only for fresh completions/events, backoff for retried pending_commits)
+        let has_fresh_completions = completed.len() > carried_commits
+        let wait_ms: i64 = if has_fresh_completions || core.has_events() || reclaimed_count > 0 || evicted_any {
+            0
+        } else if draining {
+            let rem = drain_deadline_ms - ts
+            if rem <= 0 { 0 } else { std.num.min(rem, 50) }
+        } else if completed.len() > 0u64 {
+            // Carried-over pending_commits awaiting transient DB lock release: back off 50ms instead of 0ms spin
+            50
+        } else if in_flight.len() > 0u64 || pending_dns_count > 0u64 {
+            // Active requests in flight: wake immediately on any socket readiness, waker signal, or next maintenance/poll tick
+            let cap_ms = std.num.max(poll_ms.to_i64(), 10)
+            std.num.min(cap_ms, 50)
+        } else {
+            // Completely idle: sleep cleanly in kqueue/epoll until next scheduled timer/sleep/cron/reclaim or waker!
+            let maint_rem = std.num.max((last_maint_ms + 60_000) - ts, 1_000)
+            let idle_cap = std.num.min(maint_rem, 60_000)
+            match next_wake_opt {
+                .Some(wake_at) => {
+                    let delta = wake_at - ts
+                    // If due work exists in DB but could not be claimed right now (e.g. throttled
+                    // or concurrency-limited), back off cleanly instead of 1ms busy-spinning.
+                    if delta <= 0 { std.num.max(poll_ms.to_i64(), 50) } else { std.num.min(delta, idle_cap) }
+                }
+                .None => idle_cap,
+            }
+        }
+
+        // 3. Poll kqueue/epoll reactor (ZERO locks held!)
+        let timeout_ns: Option<u64> = Option.Some((wait_ms * 1_000_000).to_u64())
+        let _ = try core.poll_once(timeout_ns)
+
+        // 4. Process all ready reactor events incrementally
+        let evs: Vec<http.ReactorEvent> = core.take_events()
+        let retry_stale_runs: Vec<RunRecord> = []
+        let ev_now_ns = std.sys.Clock.now()
+
+        Vec.drain_with<http.ReactorEvent>(move evs, |move ev: http.ReactorEvent| {
+            match move ev {
+                http.ReactorEvent.Opened { slot, gen, response } => {
+                    let (status, headers, body_handle) = http.OpenedResponse.into_parts(move response)
+                    let key = slot_key(slot, gen)
+                    let sidx = slot.to_u64()
+                    while handles.len_linear() <= sidx {
+                        handles.push_linear(Option.None)
+                    }
+                    if in_flight.remove(key) is .Some(entry) {
+                        let read_res = core.submit_read(body_handle, 65_536u64, ev_now_ns)
+                        match read_res {
+                            .Ok(()) => {
+                                let prev = std.mem.replace<Option<http.BodyHandle>>(mut handles[sidx], Option.Some(move body_handle))
+                                if move prev is .Some(old_bh) {
+                                    let _ = core.submit_close(move old_bh, true, ev_now_ns)
+                                }
+                                in_flight.insert(key, InFlightRun {
+                                    run: entry.run,
+                                    ticket: entry.ticket,
+                                    status,
+                                    headers,
+                                    body: entry.body,
+                                    retried_stale: entry.retried_stale,
+                                })
+                            }
+                            .Err(_) => {
+                                let _ = core.submit_close(move body_handle, true, ev_now_ns)
+                                completed.push(CompletedRun.Error { run: entry.run, msg: "Failed reading HTTP response body", no_retry: false })
+                            }
+                        }
+                    } else {
+                        let _ = core.submit_close(move body_handle, true, ev_now_ns)
+                    }
+                }
+                http.ReactorEvent.OpenFailed { slot, gen, err: _, retryable_stale } => {
+                    let key = slot_key(slot, gen)
+                    if in_flight.remove(key) is .Some(entry) {
+                        if retryable_stale && !entry.retried_stale && !draining {
+                            retry_stale_runs.push(entry.run)
+                        } else {
+                            completed.push(CompletedRun.Error { run: entry.run, msg: "Failed to connect to app endpoint", no_retry: false })
+                        }
+                    }
+                }
+                http.ReactorEvent.ReadDone { slot, gen, chunk } => {
+                    let key = slot_key(slot, gen)
+                    let sidx = slot.to_u64()
+                    if in_flight.remove(key) is .Some(entry) {
+                        let body = entry.body
+                        if body.len() + chunk.data.len() > MAX_RUN_RESPONSE_BYTES {
+                            if sidx < handles.len_linear() {
+                                let bh_opt = std.mem.replace<Option<http.BodyHandle>>(mut handles[sidx], Option.None)
+                                if move bh_opt is .Some(bh) {
+                                    let _ = core.submit_close(move bh, true, ev_now_ns)
+                                }
+                            }
+                            completed.push(CompletedRun.Error { run: entry.run, msg: "HTTP response body exceeded 16 MiB limit", no_retry: false })
+                        } else {
+                            body.push_bytes(chunk.data.view_of())
+                            if chunk.done {
+                                if sidx < handles.len_linear() {
+                                    let bh_opt = std.mem.replace<Option<http.BodyHandle>>(mut handles[sidx], Option.None)
+                                    if move bh_opt is .Some(bh) {
+                                        let _ = core.submit_close(move bh, false, ev_now_ns)
+                                    }
+                                }
+                                let resp = http.ClientResponse {
+                                    status: entry.status,
+                                    headers: entry.headers,
+                                    body,
+                                }
+                                completed.push(CompletedRun.Response { run: entry.run, resp })
+                            } else {
+                                let next_ok = if sidx < handles.len_linear() {
+                                    match handles[sidx] {
+                                        .Some(bh) => match core.submit_read(bh, 65_536u64, ev_now_ns) {
+                                            .Ok(()) => true
+                                            .Err(_) => false
+                                        }
+                                        .None => false
+                                    }
+                                } else {
+                                    false
+                                }
+                                if next_ok {
+                                    in_flight.insert(key, InFlightRun {
+                                        run: entry.run,
+                                        ticket: entry.ticket,
+                                        status: entry.status,
+                                        headers: entry.headers,
+                                        body,
+                                        retried_stale: entry.retried_stale,
+                                    })
+                                } else {
+                                    if sidx < handles.len_linear() {
+                                        let bh_opt = std.mem.replace<Option<http.BodyHandle>>(mut handles[sidx], Option.None)
+                                        if move bh_opt is .Some(bh) {
+                                            let _ = core.submit_close(move bh, true, ev_now_ns)
+                                        }
+                                    }
+                                    completed.push(CompletedRun.Error { run: entry.run, msg: "Failed continuing HTTP response read", no_retry: false })
+                                }
+                            }
+                        }
+                    }
+                }
+                http.ReactorEvent.ReadFailed { slot, gen, err: _ } => {
+                    let key = slot_key(slot, gen)
+                    let sidx = slot.to_u64()
+                    if sidx < handles.len_linear() {
+                        let bh_opt = std.mem.replace<Option<http.BodyHandle>>(mut handles[sidx], Option.None)
+                        if move bh_opt is .Some(bh) {
+                            let _ = core.submit_close(move bh, true, ev_now_ns)
+                        }
+                    }
+                    if in_flight.remove(key) is .Some(entry) {
+                        completed.push(CompletedRun.Error { run: entry.run, msg: "HTTP response read failed", no_retry: false })
+                    }
+                }
+                http.ReactorEvent.Closed { slot: _, gen: _ } => {}
+            }
+        })
+
+        // Re-submit any stale keep-alive connection failures once on a fresh socket
+        let retry_requeue: Vec<RunRecord> = []
+        if retry_stale_runs.len() > 0u64 && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+            let retry_ts = now_ms()
+            for r in move retry_stale_runs {
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    break
+                }
+                dispatch_run_nonblocking(
+                    mut core,
+                    reactor_cfg,
+                    mut cached_roots,
+                    mut in_flight,
+                    mut completed,
+                    mut retry_requeue,
+                    mut dns_cache,
+                    mut pending_dns,
+                    mut pending_dns_count,
+                    dns_req_sink,
+                    move r,
+                    signing_key.clone(),
+                    retry_ts,
+                    true,
+                    true,
+                    prod_mode,
+                    outbound_proxy.clone(),
+                    proxy_addrs.clone(),
+                    cell_epoch,
+                )
+            }
+        }
+
+        // 5. Commit all responses completed on THIS tick atomically!
+        // Enforces `timeouts.finish` before applying responses, and rolls back on any storage error
+        // or if the cell became fenced before commit.
+        if completed.len() > 0u64 || retry_requeue.len() > 0u64 {
+            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                break
+            }
+            let finish_ms = now_ms()
+            let need_finish_check = false
+            for ci in 0..completed.len() {
+                match completed[ci] {
+                    CompletedRun.Response { run, .. } => {
+                        if run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms {
+                            need_finish_check = true
+                        }
+                    }
+                    CompletedRun.Error { run, .. } => {
+                        if run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms {
+                            need_finish_check = true
+                        }
+                    }
+                }
+            }
+            let fenced_during_commit = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    true
+                } else {
+                    let finish_tick_ok = if need_finish_check {
+                        (try st.tick_timers(finish_ms)).is_ok()
+                    } else {
+                        true
+                    }
+                    let batch_aborted = false
+                    let batch_committed = if finish_tick_ok && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
+                        let all_ok = true
+                        for ci in 0..completed.len() {
+                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                batch_aborted = true
+                                all_ok = false
+                                break
+                            }
+                            match completed[ci].clone() {
+                                CompletedRun.Response { run, resp } => {
+                                    if !apply_run_response(mut st, run, resp, finish_ms) {
+                                        all_ok = false
+                                        break
+                                    }
+                                }
+                                CompletedRun.Error { run, msg, no_retry } => {
+                                    if (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)) is .Err(_) {
+                                        all_ok = false
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if all_ok {
+                            for ri in 0..retry_requeue.len() {
+                                if (try st.requeue_run_if_leased(retry_requeue[ri].id.clone(), retry_requeue[ri].lease_token, finish_ms)) is .Err(_) {
+                                    all_ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if batch_aborted || !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            st.rollback_tx()
+                            batch_aborted = true
+                            true
+                        } else if all_ok {
+                            match (try st.commit_tx()) {
+                                .Ok(()) => true
+                                .Err(_) => {
+                                    st.rollback_tx()
+                                    false
+                                }
+                            }
+                        } else {
+                            st.rollback_tx()
+                            false
+                        }
+                    } else {
+                        false
+                    }
+
+                    // Fallback: if one item in the group commit hit a storage error (e.g. transient lock),
+                    // commit each healthy item in its own isolated transaction and retain uncommitted items
+                    // in `pending_commits` to retry on the next tick (while their lease is still valid)!
+                    if !batch_committed && !batch_aborted && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        for item in move completed {
+                            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                batch_aborted = true
+                                break
+                            }
+                            let finish_expired = match item {
+                                CompletedRun.Response { run, .. } => run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms
+                                CompletedRun.Error { run, .. } => run.finish_deadline_ms > 0 && finish_ms >= run.finish_deadline_ms
+                            }
+                            // Never commit an expired run if `tick_timers` failed to cancel it first
+                            let committed_one = if finish_expired && !finish_tick_ok {
+                                false
+                            } else if (try st.begin_tx()) is .Ok(()) {
+                                let ok = match item.clone() {
+                                    CompletedRun.Response { run, resp } => apply_run_response(mut st, run, resp, finish_ms)
+                                    CompletedRun.Error { run, msg, no_retry } => (try st.retry_or_fail_run(run, msg, no_retry, 0, finish_ms)).is_ok()
+                                }
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                    st.rollback_tx()
+                                    batch_aborted = true
+                                    true
+                                } else if ok {
+                                    match (try st.commit_tx()) {
+                                        .Ok(()) => true
+                                        .Err(_) => {
+                                            st.rollback_tx()
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    st.rollback_tx()
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                            if batch_aborted { break }
+                            if !committed_one {
+                                let still_fresh = match item {
+                                    CompletedRun.Response { run, .. } => finish_ms - run.leased_at_ms < stale_lease_ms
+                                    CompletedRun.Error { run, .. } => finish_ms - run.leased_at_ms < stale_lease_ms
+                                }
+                                if still_fresh && pending_commits.len() < 1024u64 {
+                                    pending_commits.push(move item)
+                                }
+                            }
+                        }
+                        if !batch_aborted && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                            for r in move retry_requeue {
+                                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) { break }
+                                if (try st.begin_tx()) is .Ok(()) {
+                                    if (try st.requeue_run_if_leased(r.id.clone(), r.lease_token, finish_ms)).is_ok() && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                        if (try st.commit_tx()) is .Err(_) { st.rollback_tx() }
+                                    } else {
+                                        st.rollback_tx()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    batch_aborted
+                }
+            })
+            if fenced_during_commit { break }
+        }
     }
-    (0u8, 0u64)
+
+    // Shutdown cleanup: abort remaining sockets, requeue any stragglers we still own (ONLY if not fenced!), and close linear handles
+    let cancel_ns = std.sys.Clock.now()
+    Vec.drain_with<Option<http.BodyHandle>>(move handles, |move bh_opt: Option<http.BodyHandle>| {
+        if move bh_opt is .Some(bh) {
+            let _ = core.submit_close(move bh, true, cancel_ns)
+        }
+    })
+    core.cancel_all(cancel_ns)
+    http.ClientReactorCore.shutdown(move core)
+
+    if move cached_roots is .Some(r) {
+        std.sync.Shared.release<tls.TrustStore>(move r)
+    }
+
+    if (in_flight.len() > 0u64 || pending_dns_count > 0u64) && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        let requeue_ts = now_ms()
+        std.sync.Shared.with_mutex(store_lock, { mut st =>
+            if cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) && (try st.begin_tx()) is .Ok(()) {
+                in_flight.for_each(|_k: u64, entry: InFlightRun| {
+                    let _ = try st.requeue_run_if_leased(entry.run.id.clone(), entry.run.lease_token, requeue_ts)
+                })
+                pending_dns.for_each(|_h: str, waiters: Vec<PendingDnsRun>| {
+                    for w in waiters {
+                        let _ = try st.requeue_run_if_leased(w.run.id.clone(), w.run.lease_token, requeue_ts)
+                    }
+                })
+                if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                    st.rollback_tx()
+                } else if (try st.commit_tx()) is .Err(_) {
+                    st.rollback_tx()
+                }
+            }
+        })
+    }
+
+    std.sync.Shared.with(drain_done, { a => a.store(true, std.sync.Ordering.Release) })
+}
+
+/// Verify app URL ownership in `--prod` mode by performing a signed `PUT <app_url>` challenge
+/// (routed through `outbound_proxy` when configured) and verifying:
+///   1. HTTP 2xx valid JSON response containing a `"functions"` array
+///   2. Exact `"url"` match against `app_url` (and `"appName"` match when `expected_app_name` is set)
+///   3. Cryptographic `X-Vein-Ownership-Proof` HMAC-SHA256 over `"<challenge>:<app_url>"` using `signing_key`
+/// Returns `.None` on success or `.Some(reason)` on failure.
+pub fn verify_app_url_ownership(
+    app_url: str,
+    expected_app_name: str,
+    signing_key: str,
+    prod_mode: bool,
+    outbound_proxy: str,
+    cell_epoch: u64,
+) -> Option<str> needs { http.Client, http.HostLookup, std.sys.Random, std.sys.Clock } {
+    let clean_url = app_url.trim()
+    if prod_mode && is_default_signing_key(signing_key.clone()) {
+        return .Some("VEIN_SIGNING_KEY must be set to a non-default key in --prod mode")
+    }
+    if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
+        return .Some(err_reason)
+    }
+    let ts_now = now_ms()
+    let sig = sign_request(signing_key.clone(), "", ts_now / 1_000)
+    let challenge = new_id()
+    let server_kind = if prod_mode { "cloud" } else { "dev" }
+    let use_proxy = !outbound_proxy.is_empty()
+    let target_dest = if use_proxy { outbound_proxy.clone() } else { clean_url.clone() }
+
+    let req = try {
+        let r = http.ClientRequest.put(target_dest)
+            .with_header("X-Inngest-Signature", sig)?
+            .with_header("X-Inngest-Server-Kind", server_kind)?
+            .with_header("X-Vein-Pull-Sync", "1")?
+            .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
+            .with_timeout(http.ClientTimeout { connect_ms: 1_500, headers_ms: 2_000, idle_ms: 2_000, total_ms: 3_000 })
+        let r2 = if use_proxy {
+            r.with_header("X-Vein-Target-Url", clean_url.clone())?
+        } else {
+            move r
+        }
+        if cell_epoch > 0u64 {
+            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r2
+        }
+    } catch {
+        _ => return .Some("Failed to construct ownership challenge request")
+    }
+
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r
+        .Err(_) => return .Some("Ownership challenge PUT failed to reach app URL")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Some("Ownership challenge PUT returned HTTP ${resp.status}")
+    }
+    let expected_proof = compute_ownership_proof(signing_key, challenge, clean_url.clone())
+    let provided_proof = resp.headers.get("x-vein-ownership-proof") ?? ""
+    if provided_proof.is_empty() || !const_time_eq(provided_proof.trim(), expected_proof) {
+        return .Some("Ownership challenge failed: missing or invalid X-Vein-Ownership-Proof")
+    }
+    let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
+    let parsed = try { std.json.decode<std.json.Value>(body)? } catch {
+        _ => return .Some("Ownership challenge response was not valid JSON")
+    }
+    let has_functions = match parsed.get_view("functions") {
+        .Some(v) => match v.to_owned() {
+            .List { .. } => true
+            _ => false
+        }
+        .None => false
+    }
+    if !has_functions {
+        return .Some("Ownership challenge response missing functions array")
+    }
+    let resp_url = match parsed.get_view("url") {
+        .Some(uv) => (uv.as_str() ?? "").trim()
+        .None => ""
+    }
+    if resp_url.is_empty() || resp_url != clean_url {
+        return .Some("Ownership challenge URL mismatch")
+    }
+    if !expected_app_name.is_empty() {
+        let resp_app = match parsed.get_view("appName") {
+            .Some(av) => av.as_str() ?? ""
+            .None => ""
+        }
+        if resp_app.is_empty() || resp_app != expected_app_name {
+            return .Some("Ownership challenge appName mismatch")
+        }
+    }
+    .None
+}
+
+/// Pull-sync an app URL by sending `PUT <app_url>` (standard Inngest SDK handshake).
+/// In `--prod` mode, also requires valid `X-Vein-Ownership-Proof` and exact `"url"` match.
+/// Returns `.Ok(count)` on success or `.Err("fenced")` / `.Err("policy:...")` / `.Err("storage:...")` / `.Err("upstream:...")` / `.Err("bad_json")` on failure.
+pub fn sync_app_url(
+    store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
+    app_url: str,
+    signing_key: str,
+    prod_mode: bool,
+    outbound_proxy: str,
+    cell_epoch: u64,
+    cell_state: view std.sync.Shared<std.sync.Atomic<u64>>,
+    lease_deadline_ms: view std.sync.Shared<std.sync.Atomic<u64>>,
+    has_lease: bool,
+    boot_instant: u64,
+) -> Result<u64, str> needs { http.Client, http.HostLookup, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return .Err("fenced")
+    }
+    let clean_url = app_url.trim()
+    if prod_mode && is_default_signing_key(signing_key.clone()) {
+        return .Err("policy:VEIN_SIGNING_KEY must be set to a non-default key in --prod mode")
+    }
+    if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
+        return .Err("policy:$err_reason")
+    }
+    let ts_now = now_ms()
+    let sig = sign_request(signing_key.clone(), "", ts_now / 1_000)
+    let challenge = new_id()
+    let server_kind = if prod_mode { "cloud" } else { "dev" }
+    let use_proxy = !outbound_proxy.is_empty()
+    let target_dest = if use_proxy { outbound_proxy.clone() } else { clean_url.clone() }
+    let req = try {
+        let r = http.ClientRequest.put(target_dest)
+            .with_header("X-Inngest-Signature", sig)?
+            .with_header("X-Inngest-Server-Kind", server_kind)?
+            .with_header("X-Vein-Pull-Sync", "1")?
+            .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
+            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
+        let r2 = if use_proxy {
+            r.with_header("X-Vein-Target-Url", clean_url.clone())?
+        } else {
+            move r
+        }
+        if cell_epoch > 0u64 {
+            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+        } else {
+            move r2
+        }
+    } catch {
+        _ => return .Err("upstream:failed to build sync request")
+    }
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r
+        .Err(_) => return .Err("upstream:failed to reach app endpoint")
+    }
+    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+        return .Err("fenced")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("upstream:app returned HTTP ${resp.status}")
+    }
+    let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => return .Err("bad_json") }
+    let parsed_manifest = try { std.json.decode<std.json.Value>(body.clone())? } catch { _ => return .Err("bad_json") }
+    if prod_mode {
+        let expected_proof = compute_ownership_proof(signing_key, challenge, clean_url.clone())
+        let provided_proof = resp.headers.get("x-vein-ownership-proof") ?? ""
+        if provided_proof.is_empty() || !const_time_eq(provided_proof.trim(), expected_proof) {
+            return .Err("policy:Ownership challenge failed: missing or invalid X-Vein-Ownership-Proof")
+        }
+        let resp_url = match parsed_manifest.get_view("url") {
+            .Some(v) => (v.as_str() ?? "").trim()
+            .None => ""
+        }
+        if resp_url.is_empty() || resp_url != clean_url {
+            return .Err("policy:Ownership challenge URL mismatch")
+        }
+    }
+    let manifest_valid = match parsed_manifest {
+        .Object { .. } => {
+            let has_url = match parsed_manifest.get_view("url") {
+                .Some(uv) => match uv.as_str() {
+                    .Some(s) => !s.trim().is_empty()
+                    .None => false
+                }
+                .None => false
+            }
+            if !has_url {
+                false
+            } else {
+                match parsed_manifest.get_view("functions") {
+                    .Some(v) => match v.to_owned() {
+                        .List { items } => {
+                            let all_ok = true
+                            for i in 0..items.len() {
+                                let fn_ok = match items[i] {
+                                    .Object { .. } => match items[i].get_view("id") {
+                                        .Some(idv) => match idv.as_str() {
+                                            .Some(s) => !s.trim().is_empty()
+                                            .None => false
+                                        }
+                                        .None => false
+                                    }
+                                    _ => false
+                                }
+                                if !fn_ok {
+                                    all_ok = false
+                                    break
+                                }
+                            }
+                            all_ok
+                        }
+                        _ => false
+                    }
+                    .None => false
+                }
+            }
+        }
+        _ => false
+    }
+    if !manifest_valid {
+        return .Err("bad_json")
+    }
+    let deadline = now_ms() + 250
+    let backoff_ms: i64 = 15
+    loop {
+        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+            return .Err("fenced")
+        }
+        let reg_res: Result<u64, str> = std.sync.Shared.with_mutex(store_lock, { mut st =>
+            if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                .Err("fenced")
+            } else {
+                try {
+                    .Ok(st.register_app(body.clone(), ts_now)?)
+                } catch {
+                    std.json.Bad { .. } => .Err("bad_json")
+                    bsqlite.Error.Busy => .Err("busy")
+                    e => .Err("storage:${bsqlite.error_text(e)}")
+                }
+            }
+        })
+        match reg_res {
+            .Ok(n) => return .Ok(n)
+            .Err(code) => {
+                if code == "busy" {
+                    if now_ms() >= deadline {
+                        return .Err("storage:database is locked")
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
+                    backoff_ms = std.num.min(backoff_ms * 2, 150)
+                } else {
+                    return .Err(code)
+                }
+            }
+        }
+    }
 }

@@ -107,7 +107,7 @@ jobs:
           mkdir -p "$out"
           cp "$RUNNER_TEMP"/bins/bin-*/*.tar.gz "$out/"
           cd "$out"
-          sha256sum *.tar.gz > checksums.txt
+          sha256sum -- *.tar.gz > checksums.txt
           cat checksums.txt
 
       - name: Attest binary provenance
@@ -163,22 +163,39 @@ jobs:
           tar -xzf "$RUNNER_TEMP/docker-bins/bin-linux-arm64/vein-linux-arm64.tar.gz" -C ctx/arm64 vein
           chmod 755 ctx/amd64/vein ctx/arm64/vein ctx/deploy/entrypoint.sh
 
+      - name: Set up QEMU (for multi-arch arm64 build on amd64 runner)
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
 
-      - name: Log in to GHCR
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Log in to Docker Hub (optional multi-registry mirror)
-        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Smoke-test container image (linux/amd64)
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --file ctx/Dockerfile \
+            --tag vein-smoke:test \
+            --load \
+            ctx
+          docker run --rm --entrypoint litestream vein-smoke:test version
+          cid=$(docker run -d -p 18288:8288 \
+            -e VEIN_SIGNING_KEY=smoke-sign-key \
+            -e VEIN_EVENT_KEY=smoke-event-key \
+            -e VEIN_ADMIN_TOKEN=smoke-admin-token \
+            vein-smoke:test)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if body=$(curl --max-time 2 -fsS http://127.0.0.1:18288/healthz 2>/dev/null) \
+               && printf '%s\n' "$body" | jq -e '.status == "ok" and .engine == "vein"' >/dev/null; then
+              printf '%s\n' "$body"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Container failed healthz smoke test" >&2
+          docker logs "$cid" >&2 || true
+          exit 1
 
       - name: Compute image tags
         id: tags
@@ -195,7 +212,26 @@ jobs:
               echo "docker.io/${DOCKERHUB_USERNAME}/vein:latest"
             fi
             echo "EOF"
+            if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+              echo "dockerhub_enabled=true"
+            else
+              echo "dockerhub_enabled=false"
+            fi
           } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional multi-registry mirror)
+        if: ${{ steps.tags.outputs.dockerhub_enabled == 'true' }}
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push multi-arch image(s)
         uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.16.0
@@ -204,8 +240,6 @@ jobs:
           file: ctx/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          build-args: |
-            BIN_PATH=${TARGETARCH}/vein
           tags: ${{ steps.tags.outputs.tags }}
 
   build-packages:
@@ -243,10 +277,10 @@ jobs:
           [ "$sdk_ver" = "$VEIN_VERSION" ] || { echo "sdk/package.json version ($sdk_ver) != $VEIN_VERSION" >&2; exit 1; }
           [ "$cli_ver" = "$VEIN_VERSION" ] || { echo "cli/package.json version ($cli_ver) != $VEIN_VERSION" >&2; exit 1; }
 
-          (cd sdk && bun install --frozen-lockfile || bun install)
+          (cd sdk && (bun install --frozen-lockfile || bun install))
           (cd sdk && bun run build && npm pack --pack-destination "$out")
 
-          (cd cli && bun install --frozen-lockfile || bun install)
+          (cd cli && (bun install --frozen-lockfile || bun install))
           (cd cli && bun run build && npm pack --pack-destination "$out")
 
           sdk_tgz="$out/vein-dev-sdk-${VEIN_VERSION}.tgz"
