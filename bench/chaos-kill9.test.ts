@@ -1,10 +1,18 @@
-// Real `kill -9` (SIGKILL) Crash-Recovery Chaos Test for Vein Blood Engine (`synchronous=FULL`)
+// Real `kill -9` (SIGKILL) OS Process Crash-Recovery Chaos Test for Vein Blood Engine (`synchronous=FULL`)
+//
+// Scope: Tests OS process crash recovery against the same local SQLite WAL file (note: SIGKILL
+// preserves the OS page cache, so this verifies SQLite WAL recovery and lease reclamation after
+// sudden process termination — NOT power-loss fsync durability or off-host backup recovery).
 //
 // Proves:
-// 1. 40 multi-step durable workflows start executing (`step-1` -> `step.sleep("120ms")` -> `step-2`).
-// 2. Mid-flight, Vein is brutally killed with `SIGKILL` (`kill -9`).
-// 3. A fresh Vein process boots against the exact same SQLite WAL database (`--sync-mode full --stale-lease-ms 200`).
-// 4. ALL 40/40 workflows complete, ZERO events are lost, and ZERO `step-1` executions are duplicated!
+// 1. 40 multi-step durable workflows execute `step-1` -> `step.sleep("1500ms")` -> `step-2`,
+//    and 3 additional in-flight workflows block inside a step handler so they are actively `RUNNING`.
+// 2. Once all 40 durable workflows have durably committed `step-1` (`SLEEPING`) AND all 3 in-flight
+//    workflows are actively `RUNNING`, Vein is killed with `SIGKILL` (`kill -9`).
+// 3. A fresh Vein process boots against the exact same SQLite WAL database (`--sync-mode full --stale-lease-ms 250`).
+// 4. ALL 40/40 durable workflows complete with ZERO lost events and ZERO duplicate `step-1` invocations
+//    (total invocation count == distinct IDs), AND all 3 `RUNNING` workflows are reclaimed via stale-lease
+//    recovery and reach `COMPLETED` in the engine.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +25,7 @@ const APP_PORT = 18361;
 const VEIN_URL = `http://127.0.0.1:${VEIN_PORT}`;
 const APP_URL = `http://127.0.0.1:${APP_PORT}/api/inngest`;
 const WORKFLOW_COUNT = 40;
+const IN_FLIGHT_COUNT = 3;
 
 let tempDir: string;
 let veinProc: ReturnType<typeof Bun.spawn> | undefined;
@@ -65,7 +74,17 @@ describe("Vein Phase 1 Crash-Recovery Chaos Test (SIGKILL + synchronous=FULL)", 
 
     const step1Counts = new Map<number, number>();
     const completedIds = new Set<number>();
+    const inFlightEnteredIds = new Set<number>();
+    const inFlightCompletedIds = new Set<number>();
     const cancelledEvents: any[] = [];
+    let releaseInFlightBarrier: (() => void) | undefined;
+    let barrierReleased = false;
+    const inFlightBarrier = new Promise<void>((resolve) => {
+      releaseInFlightBarrier = () => {
+        barrierReleased = true;
+        resolve();
+      };
+    });
 
     const vein = new Inngest({
       id: "chaos-app",
@@ -83,7 +102,7 @@ describe("Vein Phase 1 Crash-Recovery Chaos Test (SIGKILL + synchronous=FULL)", 
           step1Counts.set(id, (step1Counts.get(id) ?? 0) + 1);
           return `tok_${id}`;
         });
-        await step.sleep("settle-nap", "150ms");
+        await step.sleep("settle-nap", "1500ms");
         const final = await step.run("fulfill", async () => ({
           orderId: id,
           token,
@@ -91,6 +110,23 @@ describe("Vein Phase 1 Crash-Recovery Chaos Test (SIGKILL + synchronous=FULL)", 
         }));
         completedIds.add(id);
         return final;
+      }
+    );
+
+    const inFlightJob = vein.createFunction(
+      { id: "chaos-inflight-lease", retries: 2 },
+      { event: "chaos/inflight" },
+      async ({ event, step }) => {
+        const id = event.data.jobId as number;
+        const result = await step.run("blocked-until-restart", async () => {
+          if (!barrierReleased) {
+            inFlightEnteredIds.add(id);
+            await inFlightBarrier;
+          }
+          return { jobId: id, recovered: true };
+        });
+        inFlightCompletedIds.add(id);
+        return result;
       }
     );
 
@@ -117,7 +153,7 @@ describe("Vein Phase 1 Crash-Recovery Chaos Test (SIGKILL + synchronous=FULL)", 
 
     const handler = serve({
       client: vein,
-      functions: [durableJob, cancelListener, cancelableTarget],
+      functions: [durableJob, inFlightJob, cancelListener, cancelableTarget],
       streaming: "force",
     });
 
@@ -145,19 +181,50 @@ describe("Vein Phase 1 Crash-Recovery Chaos Test (SIGKILL + synchronous=FULL)", 
       body: JSON.stringify({ url: APP_URL }),
     });
 
-    // 2. Emit 40 durable multi-step workflows
+    // 2a. Emit 40 durable multi-step workflows and wait until all 40 have durably committed
+    // step-1 and entered SLEEPING (separate from the blocked in-flight batch so the reactor
+    // persists all 40 step-1 results before the in-flight barrier starts).
     const batch = Array.from({ length: WORKFLOW_COUNT }, (_, orderId) => ({
       name: "chaos/order",
       data: { orderId },
     }));
     await vein.send(batch);
 
-    // Wait until at least half have executed step-1 and are mid-flight/sleeping
-    await waitFor(() => step1Counts.size >= 15);
+    await waitFor(async () => {
+      if (step1Counts.size < WORKFLOW_COUNT) return false;
+      const r = (await fetch(`${VEIN_URL}/v1/runs`).then((x) => x.json())) as any;
+      const runs = (r.data ?? []) as any[];
+      const sleeping = runs.filter(
+        (x) => x.functionId === "chaos-app-chaos-durable" && x.status === "SLEEPING"
+      ).length;
+      return sleeping === WORKFLOW_COUNT;
+    });
+
+    // 2b. Emit 3 in-flight workflows that block in their handler so they are actively RUNNING
+    // when SIGKILL hits (exercising --stale-lease-ms 250 reclamation on reboot).
+    const inFlightBatch = Array.from({ length: IN_FLIGHT_COUNT }, (_, jobId) => ({
+      name: "chaos/inflight",
+      data: { jobId },
+    }));
+    await vein.send(inFlightBatch);
+
+    await waitFor(async () => {
+      if (inFlightEnteredIds.size < IN_FLIGHT_COUNT) return false;
+      const r = (await fetch(`${VEIN_URL}/v1/runs`).then((x) => x.json())) as any;
+      const runs = (r.data ?? []) as any[];
+      const sleeping = runs.filter(
+        (x) => x.functionId === "chaos-app-chaos-durable" && x.status === "SLEEPING"
+      ).length;
+      const running = runs.filter(
+        (x) => x.functionId === "chaos-app-chaos-inflight-lease" && x.status === "RUNNING"
+      ).length;
+      return sleeping === WORKFLOW_COUNT && running === IN_FLIGHT_COUNT;
+    });
 
     // 3. BRUTAL SIGKILL (kill -9) MID-FLIGHT!
     veinProc.kill("SIGKILL");
     await veinProc.exited;
+    releaseInFlightBarrier?.();
 
     // 4. Reboot Vein #2 against the exact same SQLite WAL database!
     veinProc = spawnVein(dbPath);
@@ -169,12 +236,29 @@ describe("Vein Phase 1 Crash-Recovery Chaos Test (SIGKILL + synchronous=FULL)", 
       }
     });
 
-    // 5. Wait for ALL 40/40 workflows to complete cleanly after crash recovery!
-    await waitFor(() => completedIds.size === WORKFLOW_COUNT, 15_000);
+    // 5. Wait for ALL 40/40 durable workflows AND all 3/3 reclaimed in-flight workflows to reach COMPLETED!
+    await waitFor(async () => {
+      if (completedIds.size !== WORKFLOW_COUNT || inFlightCompletedIds.size !== IN_FLIGHT_COUNT) {
+        return false;
+      }
+      const r = (await fetch(`${VEIN_URL}/v1/runs`).then((x) => x.json())) as any;
+      const runs = (r.data ?? []) as any[];
+      const durableDone = runs.filter(
+        (x) => x.functionId === "chaos-app-chaos-durable" && x.status === "COMPLETED"
+      ).length;
+      const inflightDone = runs.filter(
+        (x) => x.functionId === "chaos-app-chaos-inflight-lease" && x.status === "COMPLETED"
+      ).length;
+      return durableDone === WORKFLOW_COUNT && inflightDone === IN_FLIGHT_COUNT;
+    }, 15_000);
     expect(completedIds.size).toBe(WORKFLOW_COUNT);
+    expect(inFlightCompletedIds.size).toBe(IN_FLIGHT_COUNT);
 
-    // Verify ZERO step-1s were lost; every orderId was charged!
+    // Verify ZERO step-1s were lost AND ZERO step-1s were duplicated:
+    // total invocation count must equal distinct orderIds (every orderId executed exactly once).
+    const totalStep1Invocations = Array.from(step1Counts.values()).reduce((sum, n) => sum + n, 0);
     expect(step1Counts.size).toBe(WORKFLOW_COUNT);
+    expect(totalStep1Invocations).toBe(WORKFLOW_COUNT);
 
     // 6. Also verify `inngest/function.cancelled` emission on cancelOn!
     await vein.send({ name: "chaos/start-abortable", data: { tag: "t-42" } });
