@@ -368,7 +368,8 @@ describe("Security: Auth, Tenant Isolation, SSRF, Prod Headers, Egress Proxy & M
         },
         body: JSON.stringify({ url }),
       });
-      expect(res.status).toBe(403);
+      // Ownership verification can still return 403 after a prohibited request.
+      expect([res.status, canaryHits]).toEqual([403, 0]);
     }
 
     const regRes = await fetch(`http://127.0.0.1:${veinPort}/fn/register`, {

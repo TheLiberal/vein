@@ -91,8 +91,9 @@ mutate rollback engine/store.blood \
   "(store.blood:$rollback_line)" rollback_test
 mutate ssrf engine/security.blood \
   'match check_outbound_url(url, prod_mode) {' \
-  'if url.starts_with("http://127.0.0.1:") { return .None } match check_outbound_url(url, prod_mode) {' \
-  'expect(canaryHits).toBe(0)' bun test "$security" -t 'prod blocks SSRF'
+  'if url.starts_with("http://127.0.0.1:") { return .None }
+    match check_outbound_url(url, prod_mode) {' \
+  'expect([res.status, canaryHits]).toEqual([403, 0])' bun test "$security" -t 'prod blocks SSRF'
 
 if (( ${#survivors[@]} )); then
   printf 'Surviving mutant: %s\n' "${survivors[@]}" >&2
