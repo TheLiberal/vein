@@ -1222,3 +1222,62 @@ test("event serializers run before encryption and cannot replace ciphertext", as
   const [op] = await res.json();
   expect(await (await POST(post(sent[0], { emit: { data: op.data } }))).json()).toEqual({ secret: "private" });
 });
+
+test("AI arguments retain symbol brands, hidden state and lazy accessors", async () => {
+  const brand = Symbol("schema");
+  let reads = 0;
+  const schema = Object.defineProperties({ [brand]: true, nested: { n: 1 } }, {
+    hidden: { value: "kept" },
+    lazy: { get() { reads++; return this.hidden; } },
+  });
+  const client = new Inngest({ id: "app" });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => {
+    const result = step.ai.wrap("generate", ({ schema }) =>
+      [schema[brand], schema.hidden, reads, schema.lazy, schema.nested.n], { schema });
+    schema.nested.n = 2;
+    return result;
+  });
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.result).toEqual([true, "kept", 0, "kept", 1]);
+  expect(reads).toBe(1);
+});
+
+test("durable fetch preserves an incoming Request passed as init", async () => {
+  const server = Bun.serve({ port: 0, async fetch(req) {
+    return Response.json([req.method, req.headers.get("x-a"), await req.text()]);
+  } });
+  try {
+    const client = new Inngest({ id: "app" });
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+      const incoming = new Request("https://example.invalid/", {
+        method: "POST", headers: { "x-a": "1" }, body: "payload",
+      });
+      return (await step.fetch(server.url, incoming)).json();
+    });
+    const out = await new TestEngine({ function: fn }).execute();
+    expect(out.error).toBeUndefined();
+    expect(out.result).toEqual(["POST", "1", "payload"]);
+  } finally { server.stop(true); }
+});
+
+test("event-level redaction and date subclasses survive direct and durable sends", async () => {
+  class OffsetDate extends Date {
+    override toISOString() { return "2024-01-01T08:00:00.000+08:00"; }
+  }
+  class Redacted {
+    name = "done";
+    data = { value: "secret" };
+    toJSON() { return { name: this.name, data: { value: "safe", date: new OffsetDate(0) } }; }
+  }
+  const sent: any[] = [];
+  const client = new Inngest({ id: "app", fetch: async (_, init) => {
+    sent.push(...JSON.parse(String(init?.body)));
+    return Response.json({ ids: ["id"] });
+  } });
+  await client.send(new Redacted());
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+    step.sendEvent("send", new Redacted()));
+  const out = await new TestEngine({ function: fn }).execute();
+  expect([sent[0].data, out.sentEvents[0].data]).toEqual(
+    Array(2).fill({ value: "safe", date: "2024-01-01T08:00:00.000+08:00" }));
+});
