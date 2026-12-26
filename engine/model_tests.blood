@@ -15,9 +15,9 @@ priv struct LeaseState {
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum Action { Claim, Reclaim, LateResponse, Complete, Retry, Cancel, Replay, WaitForEvent, InvokeChild, Tick, ChildDone }
+priv enum Action { Claim, Reclaim, LateResponse, Complete, Retry, Cancel, Replay, WaitForEvent, InvokeChild, Tick, ChildDone, ChildCancel }
 
-priv struct LeaseModel { stale_writes: bool = false, leak_waiter: bool = false }
+priv struct LeaseModel { stale_writes: bool = false, leak_waiter: bool = false, skip_wakeup: bool = false }
 
 priv fn terminal(status: RunStatus) -> bool {
     status == .Completed || status == .Cancelled || status == .Failed
@@ -41,7 +41,7 @@ impl verify.Model<LeaseState, Action> for LeaseModel {
         if !terminal(s.status) { out.push(.Cancel) }
         if s.claims < 2 && !s.replayed { out.push(.Replay) }
         if s.waiter { out.push(.Tick) }
-        if s.child == .Some(.Queued) { out.push(.ChildDone) }
+        if s.child == .Some(.Queued) { out.push(.ChildDone); out.push(.ChildCancel) }
     }
 
     fn step(m: Self, s: LeaseState, a: Action) -> Option<LeaseState> {
@@ -78,6 +78,10 @@ impl verify.Model<LeaseState, Action> for LeaseModel {
             .WaitForEvent => { n.status = .Waiting; n.waiter = true }
             .InvokeChild => { n.status = .Waiting; n.child = .Some(.Queued) }
             .Tick => { n.status = .Queued; n.waiter = false }
+            .ChildCancel => {
+                n.child = .Some(.Cancelled)
+                if !m.skip_wakeup && s.status == .Waiting { n.status = .Queued }
+            }
             .ChildDone => {
                 n.child = .Some(.Completed)
                 if s.status == .Waiting { n.status = .Queued }
@@ -124,8 +128,10 @@ test "bounded lease safety, fair termination and mutation witnesses" {
     spec.liveness(graph, .{ name: "bounded termination" })
     let stale = verify.spec<LeaseModel, LeaseState, Action>(LeaseModel { stale_writes: true })
     let leak = verify.spec<LeaseModel, LeaseState, Action>(LeaseModel { leak_waiter: true })
-    verify.breaks("no fence", stale.try_explore(.{}).verdict, op: .Some("owner")).assert_caught()
-    verify.breaks("no cleanup", leak.try_explore(.{}).verdict, op: .Some("wait")).assert_caught()
+    let asleep = verify.spec<LeaseModel, LeaseState, Action>(LeaseModel { skip_wakeup: true })
+    verify.breaks("skip parent wakeup on child cancel", asleep.try_explore(.{}).verdict, op: .Some("wait")).assert_caught()
+    verify.breaks("remove lease_token fence", stale.try_explore(.{}).verdict, op: .Some("owner")).assert_caught()
+    verify.breaks("skip event_waiters cleanup on cancel", leak.try_explore(.{}).verdict, op: .Some("wait")).assert_caught()
 }
 
 // Replay a shortest path plus one outgoing edge. Including the edge covers
@@ -163,6 +169,10 @@ priv fn replay_trace(trace: [Action])
             .WaitForEvent => { assert st.wait_for_event_with_steps(root, expected.generation, "{}", "event", "go", "", now + 1, now)? }
             .InvokeChild => { assert st.invoke_child_with_steps(root, expected.generation, "{}", "invoke", "job", std.json.Value.Null, 0, now)? }
             .Tick => st.tick_timers(now)?
+            .ChildCancel => {
+                let child = cell_str(st.db.query_params("SELECT id FROM runs WHERE id != ?", [txt(root)])?, 0, 0)
+                assert st.cancel_run(child, now)? == 1
+            }
             .ChildDone => {
                 let runs = st.claim_due_runs(now, 1)?
                 assert runs.len() == 1 && runs[0].id != root
@@ -210,5 +220,94 @@ test "every explored edge conforms to SQLite after every trace step" {
             }
         }
         assert checked > 0 && checked == graph.generated_edges()
+    }
+}
+
+// One (env, event ID) delivered twice, one ownership transfer and a delayed
+// retry. Explicit operator replay is separate and legal in LeaseModel.
+@derive(Copy, Eq, Hash, Show)
+priv struct DeliveryState {
+    runs: i64 = 0,
+    epoch: i64 = 1,
+    commit_epoch: i64 = 0,
+    writer: i64 = 0,
+    status: RunStatus = .Queued,
+    outcome: Option<RunStatus> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DeliveryAction { Deliver, Promote, Start, Retry, Complete, Fail, Cancel }
+
+priv struct DeliveryModel {
+    resurrect: Option<RunStatus> = .None,
+    skip_epoch: bool = false,
+    skip_dedup: bool = false,
+}
+
+impl verify.Model<DeliveryState, DeliveryAction> for DeliveryModel {
+    fn init(_m: Self, mut out: Vec<DeliveryState>) { out.push(DeliveryState {}) }
+
+    fn actions(_m: Self, s: DeliveryState, mut out: Vec<DeliveryAction>) {
+        if s.runs < 2 { out.push(.Deliver) }
+        if s.epoch == 1 { out.push(.Promote) }
+        if s.runs == 0 { return }
+        if s.status == .Queued { out.push(.Start) }
+        if s.status == .Running {
+            out.push(.Complete)
+            out.push(.Fail)
+            out.push(.Cancel)
+        }
+        if s.status != .Queued { out.push(.Retry) }
+    }
+
+    fn step(m: Self, s: DeliveryState, a: DeliveryAction) -> Option<DeliveryState> {
+        let n = s
+        match a {
+            .Deliver => { if s.runs == 0 || m.skip_dedup { n.runs = s.runs + 1 } }
+            .Promote => { n.epoch = 2 }
+            .Start => { n.status = .Running; n.writer = s.epoch }
+            .Retry => {
+                if !terminal(s.status) || m.resurrect == .Some(s.status) { n.status = .Queued }
+            }
+            .Complete => {
+                if m.skip_epoch || s.writer == s.epoch {
+                    n.status = .Completed
+                    n.commit_epoch = s.epoch
+                }
+            }
+            .Fail => { n.status = .Failed }
+            .Cancel => { n.status = .Cancelled }
+        }
+        if terminal(n.status) {
+            n.outcome = .Some(n.status)
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: DeliveryState, mut broken: Vec<verify.FailureId>) {
+        if s.runs > 1 {
+            broken.push(verify.FailureId.invariant("dedup", .Custom("duplicate run")))
+        }
+        if s.status == .Completed && s.writer != s.commit_epoch {
+            broken.push(verify.FailureId.invariant("epoch", .Custom("former owner committed")))
+        }
+        if s.outcome is .Some(status) {
+            if s.status != status {
+                broken.push(verify.FailureId.invariant("terminal", .Custom("retry resurrected run")))
+            }
+        }
+    }
+}
+
+test "delivery idempotency, cell ownership and terminal mutation witnesses" {
+    let spec = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel {})
+    assert spec.explore(.{}).is_exhausted()
+    let duplicate = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { skip_dedup: true })
+    verify.breaks("skip event deduplication", duplicate.try_explore(.{}).verdict, op: .Some("dedup")).assert_caught()
+    let stale = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { skip_epoch: true })
+    verify.breaks("ignore VEIN_CELL_EPOCH", stale.try_explore(.{}).verdict, op: .Some("epoch")).assert_caught()
+    for status in [RunStatus.Completed, RunStatus.Failed, RunStatus.Cancelled] {
+        let retry = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { resurrect: .Some(status) })
+        verify.breaks("resurrect ${status.to_db_str()}", retry.try_explore(.{}).verdict, op: .Some("terminal")).assert_caught()
     }
 }

@@ -690,6 +690,20 @@ describe("Security: Auth, Tenant Isolation, SSRF, Prod Headers, Egress Proxy & M
       );
       expect(unsignedPost.status).toBe(401);
 
+      // A fresh, well-formed signature must still authenticate the body.
+      const body = JSON.stringify({ event: { name: "pay", data: {} }, steps: {} });
+      const forged = await handlerPinned.POST(
+        new Request("https://app.example.com/api/inngest?fnId=sdk-sec-pay", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Inngest-Signature": await signBody("signkey-prod-wrong", body),
+          },
+          body,
+        })
+      );
+      expect(forged.status).toBe(401);
+
       // 1b. Empty VEIN_SIGNING_KEY="" must NOT shadow INNGEST_SIGNING_KEY, and no key at all must fail closed (401)
       process.env.VEIN_SIGNING_KEY = "";
       process.env.INNGEST_SIGNING_KEY = key;
