@@ -74,8 +74,9 @@ async function management(req: Request, env: Env) {
       scope,
       ip: req.headers.get("cf-connecting-ip") ?? undefined,
     }),
-    redirect: "error",
+    redirect: "manual",
   });
+  if (authRes.status >= 300 && authRes.status < 400) return fail(502);
   if (!authRes.ok) return fail(authRes.status);
   const { origin, epoch, grant } = (await authRes.json()) as {
     origin: string;
@@ -92,12 +93,13 @@ async function management(req: Request, env: Env) {
   if (envHeader !== null) headers.set("X-Inngest-Env", envHeader);
   const contentType = req.headers.get("content-type");
   if (contentType) headers.set("Content-Type", contentType);
-  return fetch(target, {
+  const res = await fetch(target, {
     method: req.method,
     headers,
     body: req.method === "GET" ? undefined : req.body,
-    redirect: "error",
+    redirect: "manual",
   });
+  return res.status >= 300 && res.status < 400 ? fail(502) : res;
 }
 
 export default {
