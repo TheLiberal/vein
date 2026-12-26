@@ -1409,3 +1409,17 @@ test("child invocations distinguish explicit null from missing data", async () =
     expect((await response.json())[0].opts.payload.data).toEqual(data === undefined ? {} : null);
   }
 });
+
+test("TestEngine treats child mocks and final values as top-level JSON results", async () => {
+  const client = new Inngest({ id: "app" });
+  for (const value of [undefined, Symbol("test"), () => 1, { toJSON: () => undefined }]) {
+    const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+      const child = await step.invoke("child", { function: "child" });
+      if (child !== null) throw new Error("expected null child result");
+      return value;
+    });
+    const out = await new TestEngine({ function: fn, invokeMocks: { child: value } }).execute();
+    expect(out.error).toBeUndefined();
+    expect(out.result).toBeNull();
+  }
+});

@@ -46,6 +46,10 @@ export interface TestEngineResult<TResult = any> {
   turns: number;
 }
 
+function wireResult(value: unknown) {
+  return JSON.parse(JSON.stringify(value) ?? "null");
+}
+
 const silentLogger: Logger = {
   info: () => {},
   warn: () => {},
@@ -91,8 +95,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
     try {
       waitMocks = JSON.parse(JSON.stringify(waits));
       // A child without a return value completes with JSON null.
-      const results = Object.fromEntries(Object.entries(invokes).map(([id, value]) => [id, value ?? null]));
-      invokeMocks = JSON.parse(JSON.stringify(results));
+      invokeMocks = Object.fromEntries(Object.entries(invokes).map(([id, value]) => [id, wireResult(value)]));
       inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });
       snapshot = { ...JSON.parse(inputs), steps: JSON.parse(JSON.stringify(fixtures)) };
     } catch {
@@ -148,10 +151,15 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
 
       const { interrupt, result } = await executeTurn(this.opts.function, ctx, steps, controller);
       if (!interrupt) {
-        const error = result.error;
+        let error = result.error;
+        let output;
+        if (error === undefined) {
+          try { output = wireResult(result.data); }
+          catch (cause) { error = cause; }
+        }
         if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;
         return {
-          result: result.data,
+          result: output,
           error: error === undefined || error instanceof Error ? error : new Error(describeError(error).message),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };

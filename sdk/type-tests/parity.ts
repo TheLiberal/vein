@@ -85,3 +85,18 @@ client.createFunction({ id: "inference" }, { event: "created" }, async ({ step }
   const plain: number = await step.ai.infer<number>("plain", { run: () => 1 });
   return { date, plain };
 });
+
+const lifecycle = new Inngest({
+  id: "lifecycle",
+  schemas: new EventSchemas().fromUnion<
+    { name: "opened" | "closed"; data: { ticketId: string } } |
+    { name: "updated"; data: { count: number } }
+  >(),
+});
+lifecycle.createFunction({ id: "opened" }, { event: "opened" }, ({ event }) => {
+  const name: "opened" = event.name;
+  const id: string = event.data.ticketId;
+  // @ts-expect-error unrelated union member
+  event.data.count;
+  return { name, id };
+});

@@ -25,6 +25,9 @@ const defaultLogger: Logger = {
 type ZodData<T> = T extends { data: infer D } ? ZodData<D>
   : T extends { _output: infer U } ? U : unknown;
 
+type EventForName<T extends EventPayload, K extends string> =
+  T extends unknown ? K extends T["name"] ? T & { name: K } : never : never;
+
 export class EventSchemas<S extends Record<string, EventPayload> = {}> {
   declare readonly __events: S;
 
@@ -39,7 +42,7 @@ export class EventSchemas<S extends Record<string, EventPayload> = {}> {
   }
 
   public fromUnion<T extends EventPayload>() {
-    return new EventSchemas<S & { [K in T["name"]]: Extract<T, { name: K }> }>();
+    return new EventSchemas<S & { [K in T["name"]]: EventForName<T, K> }>();
   }
 }
 
