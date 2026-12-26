@@ -7,6 +7,8 @@ import { join, resolve } from "node:path";
 
 const sdkDir = join(import.meta.dir, "../sdk");
 const FN_COUNT = 620;
+// TypeScript 5.9.3 reports 550,044. Allow ~9% headroom for SDK changes.
+const MAX_INSTANTIATIONS = 600_000;
 
 function generateFixture(sdkImport: string, dir: string) {
   mkdirSync(dir, { recursive: true });
@@ -91,7 +93,12 @@ try {
   }
   const vein = join(dir, "vein");
   generateFixture(sdkDir, vein);
-  console.log("@vein-dev/sdk", runTsc(vein));
+  const result = runTsc(vein);
+  console.log("@vein-dev/sdk", result);
+  const count = Number(result.instantiations);
+  if (!Number.isSafeInteger(count) || count <= 0 || count > MAX_INSTANTIATIONS) {
+    throw new Error(`Expected 1–${MAX_INSTANTIATIONS} SDK instantiations, got ${result.instantiations}`);
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

@@ -15,15 +15,20 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24.11.0"
       - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
         with:
           bun-version: "1.4.5"
       - name: Build Vein TypeScript SDK
         run: cd sdk && bun install --frozen-lockfile && bun run build
+      - name: Lint packed SDK and smoke-test Node and Bun imports and requires
+        run: cd sdk && bun run check:package
       - name: Build Vein CLI & MCP Server
         run: cd cli && bun install --frozen-lockfile && bun run build
 
-      - name: Type-check the 620-function SDK benchmark
+      - name: Enforce the 620-function SDK instantiation ceiling
         run: bun bench/tsc-bench.ts --vein-only
 
   blood-engine-linux:
@@ -55,6 +60,8 @@ jobs:
           mkdir -p ../bin
           blood build vein.main -o ../bin/vein --release
           ls -lh ../bin/vein
+      - name: Upgrade the v0.4.2 database and resume pending runs
+        run: bun test --timeout 25000 bench/upgrade-fixtures.test.ts
       - name: Install Litestream v0.3.13
         run: |
           sudo sh deploy/install-litestream.sh "${{ matrix.docker_arch }}"
