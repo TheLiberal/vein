@@ -4,7 +4,7 @@
 import { executeTurn, validEventBatch } from "./execution.js";
 import { describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
-import { createStepTurn } from "./step.js";
+import { createStepTurn, validStepMap } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
 
 export interface TestEngineOptions<TFn extends InngestFunction<any, any> = InngestFunction<any, any>> {
@@ -70,8 +70,9 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         ? this.opts.events
         : [this.opts.events]
       : [{ name: "test/event", data: {} }];
-    if (!validEventBatch(rawEvents) || !rawEvents.length) {
-      return { result: undefined, error: new NonRetriableError("Invalid event batch"),
+    const invalidBatch = !validEventBatch(rawEvents) || !rawEvents.length;
+    if (invalidBatch || (this.opts.steps !== undefined && !validStepMap(this.opts.steps))) {
+      return { result: undefined, error: new NonRetriableError(invalidBatch ? "Invalid event batch" : "Invalid step map"),
         steps: {}, opcodes: [], sentEvents: [], sleeps: [], turns: 0 };
     }
     const inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });

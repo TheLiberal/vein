@@ -861,6 +861,11 @@ test("TestEngine rejects empty or malformed fixtures before initialization", asy
     const result = await new TestEngine({ function: fn, events: events as any }).execute();
     expect(result.error).toBeInstanceOf(NonRetriableError);
   }
+  for (const steps of [[], "bad", null, { bad: 42 }]) {
+    const result = await new TestEngine({ function: fn, steps: steps as any }).execute();
+    expect(result.error).toBeInstanceOf(NonRetriableError);
+    expect(result.turns).toBe(0);
+  }
   expect(calls).toBe(0);
 });
 
@@ -886,5 +891,25 @@ test("TestEngine settles run and sleep with global timers and queueMicrotask pau
   } finally {
     Object.assign(globalThis, { setTimeout, queueMicrotask });
     clearTimeout(watchdog);
+  }
+});
+
+test("completed controls reached through replay drain before an unrelated long sleep", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step, event }) =>
+    Promise.all([
+      (async () => {
+        if (event.data) await step.sleep("prep", "1m");
+        else await step.run("prep", () => 1);
+        await step.sleep("short", "1m");
+        return step.run("reminder", () => "sent");
+      })(),
+      step.sleep("long", "7d"),
+    ]));
+  const { POST } = serve({ client, functions: [fn] });
+  for (const data of [false, true]) {
+    const steps = { prep: { data: data ? null : 1 }, short: { data: null } };
+    const res = await POST(post({ name: "start", data }, steps));
+    expect((await res.json()).map((op: any) => op.id)).toEqual(["reminder"]);
   }
 });

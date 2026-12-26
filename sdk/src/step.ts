@@ -40,6 +40,17 @@ function durationToString(d: TimeStr | number | Date): string {
   return String(d);
 }
 
+function validEnvelope(entry: any): boolean {
+  return entry !== null && typeof entry === "object" && Object.keys(entry).length === 1 &&
+    (Object.hasOwn(entry, "data") ||
+     (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string"));
+}
+
+export function validStepMap(steps: unknown): boolean {
+  return steps !== null && typeof steps === "object" && !Array.isArray(steps) &&
+    Object.values(steps).every(validEnvelope);
+}
+
 export interface StepRunnerContext {
   memoizedSteps: Record<string, any>;
   sendEvents: (payloads: EventPayload[]) => Promise<{ ids: string[] }>;
@@ -98,11 +109,8 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   });
 
   // Ordinary memoized work always resumes before a control continuation.
-  // This lets a ready branch progress alongside a new sleep, but prevents a
-  // completed sleep from overtaking an earlier unresolved control on retry.
   let pendingControl: StepOpcode | undefined;
   const controlContinuations: Array<() => void> = [];
-  const laterContinuations: Array<() => void> = [];
 
   function scheduleFlush() {
     if (flushScheduled || disposed) return;
@@ -121,16 +129,11 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       await new Promise<void>(resolve => scheduleTurn(resolve, 0));
       if (disposed) return;
       if (observed !== replayQueue) continue;
-      // Earlier completed controls can produce ready work alongside a later
-      // sleep. Only continuations behind the unresolved control must wait.
-      if (controlContinuations.length) {
-        // Drain the resumed branch before releasing the next control. Otherwise
-        // a newly completed child can steal a prior branch's duplicate ID.
-        controlContinuations.shift()!();
-      } else if (laterContinuations.length) {
-        batchClosed = true;
-        laterContinuations.shift()!();
-      } else break;
+      // Drain completed controls in registration order, including those
+      // discovered during replay after a sibling requested a new sleep.
+      const resume = controlContinuations.shift();
+      if (!resume) break;
+      resume();
     }
     if (disposed) return;
     // Fresh callbacks can unlock more ready work on replay. Only block
@@ -158,14 +161,13 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   function resumeControl<T>(read: () => T | Promise<T>): Promise<T> {
     // Capture registration order before decoding. A caught child failure must
     // resume in the same position as a successful child result.
-    const queue = pendingControl ? laterContinuations : controlContinuations;
     return new Promise<T>((resolve, reject) => {
       // Reserve the slot synchronously even when reading an error envelope.
       const outcome = (async () => read())().then(
         value => () => resolve(value),
         error => () => reject(error)
       );
-      queue.push(() => { void outcome.then(complete => complete()); });
+      controlContinuations.push(() => { void outcome.then(complete => complete()); });
       scheduleFlush();
     });
   }
@@ -242,16 +244,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   }
 
   let codec: StepCodec | undefined;
-  function validateEnvelope(id: string, entry: any) {
-    if (entry && typeof entry === "object" && Object.keys(entry).length === 1 &&
-        (Object.hasOwn(entry, "data") ||
-         (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string"))) return;
-    throw new NonRetriableError(`Invalid step envelope for ${id}`);
-  }
-
   function unwrapMemoized(id: string): any {
     const entry = ctx.memoizedSteps[id];
-    validateEnvelope(id, entry);
+    if (!validEnvelope(entry)) throw new NonRetriableError(`Invalid step envelope for ${id}`);
     if (Object.hasOwn(entry, "data")) return entry.data;
     throw new StepError(entry.error.message, id, entry.error);
   }
@@ -479,7 +474,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
   return {
     setSteps(steps) {
-      for (const [id, entry] of Object.entries(steps)) validateEnvelope(id, entry);
+      if (!validStepMap(steps)) throw new NonRetriableError("Invalid step map");
       ctx.memoizedSteps = steps;
     },
     setCodec(value) { codec = value; },

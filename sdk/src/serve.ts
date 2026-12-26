@@ -6,7 +6,7 @@ import {
   RetryAfterError,
 } from "./errors.js";
 import type { InngestFunction } from "./function.js";
-import { createStepTurn } from "./step.js";
+import { createStepTurn, validStepMap } from "./step.js";
 import { executeTurn, validEventBatch } from "./execution.js";
 import type { EventPayload, FunctionRunHookArgs } from "./types.js";
 
@@ -342,7 +342,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     }
     const event = body.event;
     const events = body.events?.length ? body.events : [event];
-    if (body.steps !== undefined && (!body.steps || typeof body.steps !== "object" || Array.isArray(body.steps))) {
+    if (body.steps !== undefined && !validStepMap(body.steps)) {
       return Response.json(
         { error: "Invalid step map" },
         { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
