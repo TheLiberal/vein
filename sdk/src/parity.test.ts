@@ -857,11 +857,11 @@ test("TestEngine rejects empty or malformed fixtures before initialization", asy
     new InngestMiddleware({ name: "observe", init: () => { calls++; return {}; } }),
   ] });
   const fn = client.createFunction({ id: "task" }, { event: "start" }, async () => ++calls);
-  for (const events of [[], [null], [{ name: "start" }, {}], null]) {
+  for (const events of [[], Array(1), [null], [{ name: "start" }, {}], null]) {
     const result = await new TestEngine({ function: fn, events: events as any }).execute();
     expect(result.error).toBeInstanceOf(NonRetriableError);
   }
-  for (const steps of [[], "bad", null, { bad: 42 }]) {
+  for (const steps of [[], "bad", null, new Map(), new Date(), { bad: 42 }]) {
     const result = await new TestEngine({ function: fn, steps: steps as any }).execute();
     expect(result.error).toBeInstanceOf(NonRetriableError);
     expect(result.turns).toBe(0);
@@ -911,5 +911,26 @@ test("completed controls reached through replay drain before an unrelated long s
     const steps = { prep: { data: data ? null : 1 }, short: { data: null } };
     const res = await POST(post({ name: "start", data }, steps));
     expect((await res.json()).map((op: any) => op.id)).toEqual(["reminder"]);
+  }
+});
+
+test("failure notifications have a separate two-attempt budget", async () => {
+  const client = new Inngest({ id: "app" });
+  for (const retries of [0, 5] as const) {
+    const attempts: number[] = [];
+    const fn = client.createFunction({
+      id: "task", retries,
+      onFailure: async ({ attempt }) => {
+        attempts.push(attempt);
+        if (!attempt || retries) throw new Error("retry");
+        return "recovered";
+      },
+    }, { event: "start" }, async () => "normal");
+    const result = await new TestEngine({ function: fn, events: {
+      name: "inngest/function.failed", data: { function_id: fn.id(client.id) },
+    } }).execute();
+    expect(attempts).toEqual([0, 1]);
+    if (retries) expect(result.error?.message).toBe("retry");
+    else expect(result.result).toBe("recovered");
   }
 });

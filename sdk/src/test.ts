@@ -2,7 +2,7 @@
 // Designed for fast human & AI-agent TDD loops (<1ms per multi-step workflow).
 
 import { executeTurn, validEventBatch } from "./execution.js";
-import { describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
+import { internalEvents, describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { createStepTurn, validStepMap } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
@@ -80,7 +80,9 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
     const maxTurns = this.opts.maxTurns ?? 100;
 
     let attempt = this.opts.attempt ?? 0;
-    const maxAttempts = (this.opts.function.opts.retries ?? 3) + 1;
+    // The engine gives failure notifications their own two-attempt budget.
+    const maxAttempts = rawEvents[0].name === internalEvents.FunctionFailed
+      ? 2 : (this.opts.function.opts.retries ?? 3) + 1;
     const memoized = Object.assign(Object.create(null), this.opts.steps);
     const client = this.opts.function.client;
     const opcodes: StepOpcode[] = [];

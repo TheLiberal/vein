@@ -5,6 +5,21 @@ import { once } from "node:events";
 
 const require = createRequire(import.meta.url);
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url)));
+// Exercise the first import with the workflow clock already frozen.
+const realTimeout = globalThis.setTimeout;
+try {
+  globalThis.setTimeout = () => 0;
+  const { Inngest, TestEngine } = await import(pkg.name);
+  const app = new Inngest({ id: "frozen" });
+  const task = app.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+    await step.sleep("delay", "1m");
+    return step.run("answer", () => 42);
+  });
+  assert.equal((await new TestEngine({ function: task }).execute()).result, 42);
+} finally {
+  globalThis.setTimeout = realTimeout;
+}
+
 for (const key of Object.keys(pkg.exports)) {
   const path = pkg.name + key.slice(1);
   assert.deepEqual(Object.keys(await import(path)).sort(), Object.keys(require(path)).sort(), path);

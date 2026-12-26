@@ -150,12 +150,16 @@ const nonRetriableFn = vein.createFunction(
       onFailureReceived.push({
         fnId: event.data.function_id,
         name: error.name,
+        hasStack: Boolean(error.stack?.includes(error.message)),
         msg: error.message,
       });
     },
   },
   { event: "test/fatal" },
-  async () => {
+  async ({ event, step }) => {
+    if (event.data.insideStep) {
+      return step.run("fatal", () => { throw new NonRetriableError("Step failed"); });
+    }
     await Bun.sleep(45);
     throw new NonRetriableError("Invalid input — do not retry");
   }
@@ -398,8 +402,13 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
     expect(failedRun.error.message).toContain("Invalid input");
     await waitFor(() => onFailureReceived.length > 0);
     expect(onFailureReceived).toEqual([{
-      fnId: "vein-e2e-fatal-job", name: "NonRetriableError", msg: "Invalid input — do not retry",
+      fnId: "vein-e2e-fatal-job", name: "NonRetriableError", hasStack: true, msg: "Invalid input — do not retry",
     }]);
+    await vein.send({ name: "test/fatal", data: { insideStep: true } });
+    await waitFor(() => onFailureReceived.length === 2);
+    expect(onFailureReceived[1]).toEqual({
+      fnId: "vein-e2e-fatal-job", name: "NonRetriableError", hasStack: true, msg: "Step failed",
+    });
   });
 
   test("cancelOn cancels active sleeping run immediately", async () => {

@@ -20,7 +20,22 @@ import type {
 } from "./types.js";
 
 // Replay scheduling must keep advancing when tests freeze the workflow clock.
-const scheduleTurn = globalThis.setTimeout.bind(globalThis);
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => {
+    if (typeof MessageChannel === "undefined") {
+      setTimeout(resolve, 0);
+      return;
+    }
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
 const fetchStep = { id: "fetch", name: "fetch" };
 // Both module loaders must observe the same async scope.
 const storageKey = Symbol.for("@vein-dev/sdk/step/v1");
@@ -40,15 +55,20 @@ function durationToString(d: TimeStr | number | Date): string {
   return String(d);
 }
 
-function validEnvelope(entry: any): boolean {
-  return entry !== null && typeof entry === "object" && Object.keys(entry).length === 1 &&
+function isRecord(value: unknown): value is Record<string, any> {
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function validEnvelope(entry: unknown): boolean {
+  return isRecord(entry) && Object.keys(entry).length === 1 &&
     (Object.hasOwn(entry, "data") ||
      (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string"));
 }
 
 export function validStepMap(steps: unknown): boolean {
-  return steps !== null && typeof steps === "object" && !Array.isArray(steps) &&
-    Object.values(steps).every(validEnvelope);
+  return isRecord(steps) && Object.values(steps).every(validEnvelope);
 }
 
 export interface StepRunnerContext {
@@ -126,7 +146,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const observed = replayQueue;
       await observed;
       // Let sibling microtasks register replay reads before starting writes.
-      await new Promise<void>(resolve => scheduleTurn(resolve, 0));
+      await yieldToEventLoop();
       if (disposed) return;
       if (observed !== replayQueue) continue;
       // Drain completed controls in registration order, including those

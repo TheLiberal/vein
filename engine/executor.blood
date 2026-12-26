@@ -183,7 +183,10 @@ priv fn parse_opcode(obj: std.json.Value, now: i64) -> StepOpcode {
         let err = obj.get("error") ?? std.json.Value.Null
         let msg = op_string(err, "message")
         if msg.is_empty() { return .Malformed("missing error message") }
-        return .StepError(msg)
+        // Preserve the SDK error fields for storage and compensation. Older
+        // clients may still send only a message.
+        if op_string(err, "name").is_empty() { return .StepError(msg) }
+        return .StepError("$err")
     }
     let opts = obj.get("opts") ?? std.json.Value.Null
     match kind {
