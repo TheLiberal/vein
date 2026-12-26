@@ -1,6 +1,5 @@
 import type { Inngest } from "./client.js";
 import {
-  internalEvents,
   formatRetryAfterSeconds,
   isTerminalError,
   RetryAfterError,
@@ -363,11 +362,6 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     });
     const step = stepTurn.step;
 
-    const isOwnFailure =
-      event?.name === internalEvents.FunctionFailed &&
-      typeof fn.opts.onFailure === "function" &&
-      event?.data?.function_id === fn.id(client.id);
-
     const runCtx: FunctionRunHookArgs["ctx"] = {
       event,
       events,
@@ -376,21 +370,10 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       runId,
       attempt,
       maxAttempts,
-      ...(isOwnFailure
-        ? {
-            error: Object.assign(
-              new Error(event?.data?.error?.message ?? "Function failed"),
-              {
-                name: event?.data?.error?.name ?? "Error",
-                stack: event?.data?.error?.stack,
-              }
-            ),
-          }
-        : {}),
     };
 
     const { interrupt, result: resultBox } = await executeTurn(
-      fn, runCtx, memoizedSteps, stepTurn, [req], isOwnFailure ? fn.opts.onFailure! : fn.fn
+      fn, runCtx, memoizedSteps, stepTurn, [req], client.id
     );
     if (interrupt) {
       const headers: Record<string, string> = {

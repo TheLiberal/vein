@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  encryptionMiddleware, Inngest, InngestMiddleware, NonRetriableError, RetryAfterError, serve, TestEngine,
+  createStepTools, encryptionMiddleware, Inngest, InngestMiddleware, NonRetriableError, RetryAfterError, serve, TestEngine,
 } from "./index.js";
 import { getAsyncCtx } from "./experimental.js";
 
@@ -712,4 +712,72 @@ test("malformed plaintext replay aborts before catch blocks, sibling writes or c
   expect((await POST(post({ name: "start" }, []))).status).toBe(400);
   expect(effects).toBe(0);
   expect(caught).toBe(0);
+});
+
+test("ready reminders excluded from the current wave run before a blocking sleep", async () => {
+  for (const encrypted of [true, false]) {
+    let event: any;
+    const client = new Inngest({
+      id: "app", isDev: true,
+      middleware: encrypted ? [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })] : [],
+      fetch: async (_, init) => {
+        [event] = JSON.parse(String(init?.body));
+        return Response.json({ ids: [event.id] });
+      },
+    });
+    await client.send({ name: "start", data: {}, id: "start" });
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+      Promise.all([
+        step.sleep("short", "1m").then(() => step.run("reminder", () => 1)),
+        step.run("prep", () => 2).then(() => step.run("other", () => 3)),
+        step.sleep("long", "7d"),
+      ]));
+    const { POST } = serve({ client, functions: [fn] });
+    const steps: Record<string, any> = {};
+    for (const expected of [["prep", "short"], ["other"], ["long", "reminder"]]) {
+      const ops = await (await POST(post(event, steps))).json();
+      expect(ops.map((op: any) => op.id).sort()).toEqual(expected);
+      for (const op of ops) steps[op.id] = { data: op.data ?? null };
+    }
+  }
+});
+
+test("malformed envelopes abort before staggered branches enter the handler", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  let calls = 0;
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => {
+    calls++;
+    return Promise.all([
+      step.run("write", () => ++calls),
+      (async () => {
+        for (let i = 0; i < 4; i++) await Promise.resolve();
+        return step.run("bad", () => 1);
+      })(),
+    ]);
+  });
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "start" }, { bad: 42 }));
+  expect(res.status).toBe(400);
+  expect(calls).toBe(0);
+});
+
+test("standalone tools reject malformed entries directly", async () => {
+  const step = createStepTools({
+    appId: "app", memoizedSteps: { a: 42, b: { data: 1 } }, sendEvents: async () => ({ ids: [] }),
+  });
+  await expect(step.run("a", () => 1)).rejects.toBeInstanceOf(NonRetriableError);
+  await expect(step.sleep("b", 1)).rejects.toBeInstanceOf(NonRetriableError);
+});
+
+test("TestEngine dispatches matching failure events like HTTP", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({
+    id: "task",
+    onFailure: async ({ error }) => [error instanceof Error, error.name, error.message, error.stack],
+  }, { event: "start" }, async () => "normal");
+  const event = { name: "inngest/function.failed", data: {
+    function_id: fn.id(client.id), error: { name: "Failure", message: "broken", stack: "trace" },
+  } };
+  const expected = await (await serve({ client, functions: [fn] }).POST(post(event))).json();
+  expect(expected).toEqual([true, "Failure", "broken", "trace"]);
+  expect((await new TestEngine({ function: fn, events: event }).execute()).result).toEqual(expected);
 });

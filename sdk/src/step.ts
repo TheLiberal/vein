@@ -74,10 +74,16 @@ export interface StepTurnController {
  *   so the Blood engine commits every parallel step in a single `206` round-trip.
  */
 export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
+  return makeStepTurn(ctx, true);
+}
+
+function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnController {
   const seenCounts = new Map<string, number>();
   const pendingOpcodes: StepOpcode[] = [];
   const pendingTasks: Array<() => Promise<void>> = [];
   let batchClosed = false;
+  let deferredWork = false;
+  let behindControl = false;
   let noRetry = false;
   let retryAfter: string | undefined;
   let flushScheduled = false;
@@ -104,9 +110,8 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       while (!disposed) {
         const observed = replayQueue;
         await observed;
-        if (codec || replayStarted || pendingControl || controlContinuations.length || laterContinuations.length) {
-          await new Promise<void>(resolve => setTimeout(resolve, 0));
-        }
+        // Let sibling microtasks register replay reads before starting writes.
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
         if (disposed) return;
         if (observed !== replayQueue) continue;
         // Earlier completed controls can produce ready work alongside a later
@@ -117,11 +122,14 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
           controlContinuations.shift()!();
         } else if (laterContinuations.length) {
           batchClosed = true;
+          behindControl = true;
           laterContinuations.shift()!();
         } else break;
       }
       if (disposed) return;
-      if (pendingControl) pendingOpcodes.push(pendingControl);
+      // Commit the current wave and replay immediately if ready work was
+      // excluded. Sleeping here could postpone it for the entire timeout.
+      if (pendingControl && !deferredWork) pendingOpcodes.push(pendingControl);
       if (!pendingTasks.length && !pendingOpcodes.length) {
         flushScheduled = false;
         return;
@@ -160,7 +168,10 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
     // Only execute the first wave of fresh callbacks. A branch whose prerequisite
     // succeeded on a previous attempt must not claim the next occurrence before
     // a sibling has retried its failed prerequisite.
-    if (batchClosed) return;
+    if (batchClosed) {
+      if (!behindControl && pendingTasks.length) deferredWork = true;
+      return;
+    }
     if (!pendingTasks.length) queueMicrotask(() => { batchClosed = true; });
     pendingTasks.push(task);
     scheduleFlush();
@@ -193,11 +204,9 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   // Release all queued replay results together in registration order. This keeps
   // duplicate IDs stable regardless of WebCrypto completion order.
   let replayQueue = Promise.resolve();
-  let replayStarted = false;
   let decoding = false;
   const decoders: Array<() => Promise<() => void>> = [];
   function replay<T>(decode: () => T | Promise<T>): Promise<T> {
-    replayStarted = true;
     return new Promise<T>((resolve, reject) => {
       decoders.push(async () => {
         try {
@@ -206,7 +215,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
         } catch (error) {
           // Protocol errors belong to the awaiting handler. Authentication and
           // malformed-envelope failures must abort even when the handler catches.
-          if (!(error instanceof StepError) && !disposed) {
+          if (managed && !(error instanceof StepError) && !disposed) {
             disposed = true;
             rejectTurn(error);
           }
@@ -233,15 +242,18 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   }
 
   let codec: StepCodec | undefined;
+  function validateEnvelope(id: string, entry: any) {
+    if (entry && typeof entry === "object" && Object.keys(entry).length === 1 &&
+        (Object.hasOwn(entry, "data") ||
+         (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string"))) return;
+    throw new NonRetriableError(`Invalid step envelope for ${id}`);
+  }
+
   function unwrapMemoized(id: string): any {
     const entry = ctx.memoizedSteps[id];
-    if (entry && typeof entry === "object" && Object.keys(entry).length === 1) {
-      if (Object.hasOwn(entry, "data")) return entry.data;
-      if (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string") {
-        throw new StepError(entry.error.message, id, entry.error);
-      }
-    }
-    throw new NonRetriableError(`Invalid step envelope for ${id}`);
+    validateEnvelope(id, entry);
+    if (Object.hasOwn(entry, "data")) return entry.data;
+    throw new StepError(entry.error.message, id, entry.error);
   }
 
   function replayData(id: string) {
@@ -458,7 +470,10 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
   };
 
   return {
-    setSteps(steps) { ctx.memoizedSteps = steps; },
+    setSteps(steps) {
+      for (const [id, entry] of Object.entries(steps)) validateEnvelope(id, entry);
+      ctx.memoizedSteps = steps;
+    },
     setCodec(value) { codec = value; },
     step: stepTools,
     turnInterrupt,
@@ -469,5 +484,5 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
 }
 
 export function createStepTools(ctx: StepRunnerContext): StepTools {
-  return createStepTurn(ctx).step;
+  return makeStepTurn(ctx, false).step;
 }

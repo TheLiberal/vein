@@ -1,4 +1,4 @@
-import { StepInterrupt } from "./errors.js";
+import { internalEvents, StepInterrupt } from "./errors.js";
 import { _setCurrentAsyncCtx } from "./experimental.js";
 import { initializeMiddleware } from "./middleware.js";
 import type { InngestFunction } from "./function.js";
@@ -13,9 +13,19 @@ export async function executeTurn(
   steps: Record<string, any>,
   controller: StepTurnController,
   reqArgs: readonly any[] = [],
-  handler = fn.fn
+  appId = fn.client.id
 ): Promise<{ interrupt?: StepInterrupt; result: Result }> {
   const client = fn.client;
+  let handler = fn.fn;
+  const event = ctx.event;
+  if (event?.name === internalEvents.FunctionFailed && typeof fn.opts.onFailure === "function" &&
+      event.data?.function_id === fn.id(appId)) {
+    handler = fn.opts.onFailure;
+    const failure = event.data.error;
+    ctx.error = Object.assign(new Error(failure?.message ?? "Function failed"), {
+      name: failure?.name ?? "Error", stack: failure?.stack,
+    });
+  }
   return _setCurrentAsyncCtx(ctx, async () => {
     const hooks: MiddlewareRunHooks[] = [];
     let interrupt: StepInterrupt | undefined;
