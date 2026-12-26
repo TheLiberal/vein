@@ -1657,3 +1657,73 @@ test("successful fallback waits for started writes to commit before final replay
   expect(writes).toBe(1);
   expect(finished).toBe(1);
 });
+
+test("malformed retry metadata cannot discard writes, terminal failures or completion hooks", async () => {
+  for (const source of ["step", "middleware", "handler"]) {
+    for (const throws of [false, true]) {
+      const bad = Object.defineProperties(new Error("provider"), {
+        name: { value: "RetryAfterError" },
+        retryAfter: { get() { if (throws) throw Error("getter"); return { seconds: 60 }; } },
+        noRetry: { get() { if (throws) throw Error("getter"); return false; } },
+      });
+      let finished = 0;
+      let writes = 0;
+      const client = new Inngest({ id: "app", isDev: true, middleware: [
+        new InngestMiddleware({ name: "metadata", init: () => ({ onFunctionRun: () => ({
+          transformOutput() { if (source === "middleware") throw bad; },
+          finished() { finished++; },
+        }) }) }),
+      ] });
+      const fn = client.createFunction({ id: "task", retries: 1 }, { event: "go" }, ({ step }) => {
+        if (source === "handler") throw bad;
+        let written!: () => void;
+        const signal = new Promise<void>(resolve => { written = resolve; });
+        return Promise.all([
+          step.run("write", () => { written(); return ++writes; }),
+          step.run("terminal", async () => { await Bun.sleep(10); throw new NonRetriableError("stop"); }),
+          source === "step" ? step.run("bad", () => { throw bad; }) : signal.then(() => { throw Error("handler"); }),
+        ]);
+      });
+      const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+      if (source === "handler") {
+        expect(res.status).toBe(500);
+        expect(res.headers.get("retry-after")).toBe("60");
+        continue;
+      }
+      expect(res.status).toBe(206);
+      expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+      expect(res.headers.has("retry-after")).toBe(false);
+      expect((await res.json())[0].error.message).toBe("stop");
+      const out = await new TestEngine({ function: fn }).execute();
+      expect(out.steps.write).toEqual({ data: 2 });
+      expect(out.error?.message).toBe("stop");
+      expect(out.turns).toBe(1);
+      expect(writes).toBe(2);
+      expect(finished).toBe(source === "middleware" ? 2 : 0);
+    }
+  }
+});
+
+test("absolute retry deadlines account for sibling execution and cleanup before comparing relative delays", async () => {
+  const now = Date.now;
+  let clock = now();
+  try {
+    Date.now = () => clock;
+    const client = new Inngest({ id: "app", isDev: true, middleware: [
+      new InngestMiddleware({ name: "clock", init: () => ({ onFunctionRun: () => ({
+        beforeResponse() { clock += 10000; },
+      }) }) }),
+    ] });
+    for (const relative of [5, 45]) {
+      const deadline = new Date(clock + 120000);
+      const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) => Promise.all([
+        step.run("absolute", () => { throw new RetryAfterError("later", deadline); }),
+        step.run("relative", () => { throw new RetryAfterError("later", relative * 1000); }),
+        step.run("slow", async () => { await Bun.sleep(5); clock += 80000; }),
+      ]));
+      const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+      expect(res.status).toBe(206);
+      expect(res.headers.get("retry-after")).toBe(String(Math.max(30, relative)));
+    }
+  } finally { Date.now = now; }
+});

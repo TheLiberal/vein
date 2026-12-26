@@ -1,9 +1,9 @@
 import type { Inngest } from "./client.js";
 import {
   describeError,
-  formatRetryAfterSeconds,
+  readRetryAfter,
+  retryHeader,
   isTerminalError,
-  RetryAfterError,
 } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { createStepTurn, validStepMap } from "./step.js";
@@ -387,7 +387,8 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         "Content-Type": "application/json",
         "X-Inngest-SDK": "vein:v0.4.0",
       };
-      if (interrupt.retryAfter) headers["Retry-After"] = interrupt.retryAfter;
+      const delay = interrupt.retryAfter;
+      if (delay) headers["Retry-After"] = delay;
       if (interrupt.noRetry) {
         headers["X-Inngest-No-Retry"] = "true";
       }
@@ -404,12 +405,10 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       if (isTerminalError(err)) {
         status = 400;
         headers["X-Inngest-No-Retry"] = "true";
-      } else if (
-        err instanceof RetryAfterError ||
-        (err instanceof Error && err.name === "RetryAfterError")
-      ) {
-        status = 500;
-        headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? "60s");
+      } else {
+        const { seconds, deadlineMs } = readRetryAfter(err);
+        const delay = retryHeader(seconds, deadlineMs);
+        if (delay) headers["Retry-After"] = delay;
       }
 
       const payload = describeError(err);

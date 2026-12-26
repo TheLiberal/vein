@@ -4,9 +4,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
   describeError,
-  formatRetryAfterSeconds,
+  readRetryAfter,
   isTerminalError,
-  RetryAfterError,
   StepError,
   StepInterrupt,
   type StepOpcode,
@@ -216,6 +215,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   let batchClosed = false;
   const terminalFailures = new Set<string>();
   let retryAfter: string | undefined;
+  let retryDeadline: number | undefined;
   let flushScheduled = false;
   let disposed = false;
   let resolveTurn!: (interrupt: StepInterrupt) => void;
@@ -282,7 +282,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     if (noRetry) {
       opcodes.sort((a, b) => Number(terminalFailures.has(b.id)) - Number(terminalFailures.has(a.id)));
     }
-    return new StepInterrupt(opcodes, noRetry, noRetry ? undefined : retryAfter);
+    return new StepInterrupt(opcodes, noRetry, retryAfter, retryDeadline);
   }
 
   function control(op: StepOpcode) {
@@ -323,10 +323,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     if (isTerminalError(err)) {
       terminalFailures.add(id);
     }
-    if (err instanceof RetryAfterError || (err instanceof Error && err.name === "RetryAfterError")) {
-      const delay = formatRetryAfterSeconds((err as RetryAfterError).retryAfter ?? "60s");
-      if (!retryAfter || Number(delay) > Number(retryAfter)) retryAfter = delay;
-    }
+    const { seconds, deadlineMs } = readRetryAfter(err);
+    if (deadlineMs !== undefined) retryDeadline = Math.max(retryDeadline ?? deadlineMs, deadlineMs);
+    if (seconds && Number(seconds) > Number(retryAfter ?? 0)) retryAfter = seconds;
     const error = describeError(err);
     return { op: "StepError", id, name, error };
   }

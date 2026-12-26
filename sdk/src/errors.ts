@@ -65,12 +65,16 @@ export class StepInterrupt extends Error {
   public readonly opcodes: StepOpcode[];
   public readonly noRetry: boolean;
 
-  constructor(opcodes: StepOpcode[], noRetry = false, public readonly retryAfter?: string) {
+  constructor(opcodes: StepOpcode[], noRetry = false, private readonly delay?: string, private readonly deadline?: number) {
     super("__VEIN_STEP_INTERRUPT__");
     this.name = "StepInterrupt";
     this.opcodes = opcodes;
     this.noRetry = noRetry;
     Object.setPrototypeOf(this, StepInterrupt.prototype);
+  }
+
+  get retryAfter(): string | undefined {
+    return this.noRetry ? undefined : retryHeader(this.delay, this.deadline);
   }
 }
 
@@ -94,24 +98,45 @@ export function describeError(value: unknown): { name: string; message: string; 
 }
 
 export function isTerminalError(error: unknown): boolean {
-  return error instanceof NonRetriableError || (error instanceof Error && "noRetry" in error && error.noRetry === true);
+  try {
+    return error instanceof NonRetriableError || (error instanceof Error && "noRetry" in error && error.noRetry === true);
+  } catch {
+    return false;
+  }
 }
 
 const secondsPerUnit: Record<string, number> = {
   ms: 0.001, s: 1, m: 60, h: 3600, d: 86400, w: 604800,
 };
 
-export function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
-  let seconds: number;
-  if (retryAfter instanceof Date) {
-    seconds = (retryAfter.getTime() - Date.now()) / 1000;
-  } else if (typeof retryAfter === "number") {
-    seconds = retryAfter / 1000;
-  } else {
-    // Unitless strings come from upstream HTTP Retry-After headers (seconds).
-    const match = retryAfter.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)?$/);
-    if (!match) return "60";
-    seconds = Number(match[1]) * secondsPerUnit[match[2] ?? "s"];
-  }
-  return Number.isFinite(seconds) ? String(Math.max(1, Math.ceil(seconds))) : "60";
+export function retryHeader(seconds?: string, deadlineMs?: number): string | undefined {
+  if (deadlineMs === undefined) return seconds;
+  return String(Math.max(Number(seconds ?? 0), 1, Math.ceil((deadlineMs - Date.now()) / 1000)));
+}
+
+// Keep absolute dates intact until the response is sent. Provider errors can
+// have incompatible fields or throwing getters, even when their name matches.
+export function readRetryAfter(error: unknown): { seconds?: string; deadlineMs?: number } {
+  try {
+    if (!(error instanceof RetryAfterError) && !(error instanceof Error && error.name === "RetryAfterError")) {
+      return {};
+    }
+  } catch { return {}; }
+  try {
+    const value: unknown = (error as RetryAfterError).retryAfter;
+    if (value instanceof Date) {
+      const deadline = Date.prototype.getTime.call(value);
+      return Number.isFinite(deadline) ? { deadlineMs: deadline } : { seconds: "60" };
+    }
+    let seconds: number;
+    if (typeof value === "number") {
+      seconds = value / 1000;
+    } else if (typeof value === "string") {
+      // Unitless strings come from upstream HTTP Retry-After headers (seconds).
+      const match = value.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)?$/);
+      if (!match) return { seconds: "60" };
+      seconds = Number(match[1]) * secondsPerUnit[match[2] ?? "s"];
+    } else return { seconds: "60" };
+    return { seconds: Number.isSafeInteger(Math.ceil(seconds)) ? String(Math.max(1, Math.ceil(seconds))) : "60" };
+  } catch { return { seconds: "60" }; }
 }
