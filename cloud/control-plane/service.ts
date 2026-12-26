@@ -1,3 +1,4 @@
+import { audit } from "./audit";
 import type { LeaseStore } from "./quorum";
 import { createHmac } from "node:crypto";
 import type { DB, Query } from "./db";
@@ -41,7 +42,12 @@ export class Service {
         ]);
     });
   }
-  async provision(owner: string, name: string, operation: string) {
+  async provision(
+    owner: string,
+    name: string,
+    operation: string,
+    actor = "bootstrap",
+  ) {
     requireThat(
       isId(operation) &&
         typeof name === "string" &&
@@ -49,11 +55,17 @@ export class Service {
       400,
     );
     const tenant = await this.db.transaction((q) =>
-      this.reserve(q, owner, name, operation),
+      this.reserve(q, owner, name, operation, actor),
     );
     return { tenant, token: await this.snapshot(tenant) };
   }
-  async reserve(q: Query, owner: string, name: string, operation: string) {
+  async reserve(
+    q: Query,
+    owner: string,
+    name: string,
+    operation: string,
+    actor = "bootstrap",
+  ) {
     await q("select id from accounts where id=$1 for update", [owner]);
     const [prior] = await q(
       "select * from tenants where owner=$1 and operation=$2",
@@ -92,10 +104,7 @@ export class Service {
       await q("update tenants set reservation='captured' where id=$1", [id]);
     await q("insert into epochs values($1,1,'iad')", [id]);
     await q("insert into cell_placement values($1,1)", [id]);
-    await q(
-      "insert into audit_log(owner,action,subject) values($1,'provision',$2)",
-      [owner, id],
-    );
+    await audit(q, owner, actor, "provision", id);
     return id;
   }
   async releaseExpired() {
@@ -158,6 +167,7 @@ export class Service {
     id: string,
     revoke?: string,
     invalidate?: (version: number) => Promise<void>,
+    actor = "bootstrap",
   ) {
     return this.db.transaction(async (q) => {
       const [t] = await q(
@@ -188,22 +198,16 @@ export class Service {
           [id],
         );
         requireThat(n.n < 32);
-        await q("insert into api_keys values($1,$2,$3,$4)", [
-          keyId,
-          id,
-          await digest(key),
-          t.credential_version + 1,
-        ]);
+        await q(
+          "insert into api_keys(id,tenant,digest,credential_version) values($1,$2,$3,$4)",
+          [keyId, id, await digest(key), t.credential_version + 1],
+        );
       }
       await q(
         "update tenants set credential_version=credential_version+1 where id=$1",
         [id],
       );
-      await q("insert into audit_log(owner,action,subject) values($1,$2,$3)", [
-        owner,
-        revoke ? "revoke" : "issue",
-        keyId,
-      ]);
+      await audit(q, owner, actor, revoke ? "revoke" : "issue", keyId);
       return {
         version: t.credential_version + 1,
         key: revoke ? undefined : key,
@@ -213,7 +217,7 @@ export class Service {
   }
   async locked(q: Query, id: string, renewal = false) {
     const [r] = await q(
-      `select p.epoch,e.host,t.credential_version version,(t.reservation='held' and t.reserved_at<clock_timestamp()-interval '15 minutes') timed_out from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 and not exists(select from environments where cell=t.id and archived is not null) for update of ${renewal ? "p" : "t,p"}`,
+      `select t.owner,p.epoch,e.host,t.credential_version version,(t.reservation='held' and t.reserved_at<clock_timestamp()-interval '15 minutes') timed_out from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 and not exists(select from environments where cell=t.id and archived is not null) for update of ${renewal ? "p" : "t,p"}`,
       [id],
     );
     requireThat(r, 404);
@@ -349,10 +353,7 @@ export class Service {
         "update cell_placement set epoch=$2,backup_at=null,verified_txid=null where tenant=$1",
         [id, epoch + 1],
       );
-      await q(
-        "insert into audit_log(owner,action,subject) values($1,'promote',$2)",
-        [host, id],
-      );
+      await audit(q, r.owner, "operator", "promote", id);
       return epoch + 1;
     });
   }

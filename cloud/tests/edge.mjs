@@ -1,4 +1,4 @@
-import { Miniflare, Response } from "miniflare";
+import { Miniflare, Response, WebSocketPair } from "miniflare";
 import { sign, digest, sealEventKey } from "../route.ts";
 import assert from "node:assert/strict";
 const tenant = crypto.randomUUID(),
@@ -37,6 +37,12 @@ const mf = new Miniflare({
           secret,
         ),
       });
+    if (new URL(req.url).pathname === "/v1/connect/" + tenant) {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener("message", (e) => server.send(e.data));
+      return new Response(null, { status: 101, webSocket: client });
+    }
     received.push([
       req.headers.get("x-vein-cell-epoch"),
       (await req.json()).id,
@@ -65,6 +71,28 @@ async function wait(count) {
   assert.equal(received.length, count);
 }
 try {
+  const upgrade = await mf.dispatchFetch(
+    "https://api.vein.run/t/" + tenant + "/v1/connect",
+    {
+      headers: {
+        authorization: "Bearer " + (await digest("signing")),
+        upgrade: "websocket",
+      },
+    },
+  );
+  assert.equal(upgrade.status, 101);
+  const socket = upgrade.webSocket;
+  socket.accept();
+  const echo = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error("connect echo timeout")), 3000);
+    socket.addEventListener("message", (e) => {
+      clearTimeout(timer);
+      resolve(e.data);
+    });
+  });
+  socket.send("poll");
+  assert.equal(await echo, "poll");
+  socket.close();
   const path = "e/" + key,
     body = [{ name: "created", id: "order-1" }];
   assert.equal(

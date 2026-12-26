@@ -1,3 +1,4 @@
+import { audit } from "./audit";
 import { Environments, decode, matches } from "./envs";
 import { uuid, isId, requireThat } from "./service";
 import { digest, sealEventKey } from "../route";
@@ -154,47 +155,57 @@ export function transform(
 }
 export class Sources {
   constructor(readonly env: Environments) {}
-  async manage(owner: string, b: any) {
-    const { service, db } = this.env;
-    const [cell] = await db.query(
-      "select id from tenants join cell_placement on tenant=id where owner=$1 and id=$2 and reservation='captured'",
-      [owner, b.id],
-    );
-    requireThat(cell, 404);
-    if (b.action === "list")
-      return db.query(
-        "select id,provider,event_name from webhook_sources where cell=$1",
-        [b.id],
+  async manage(owner: string, b: any, actor = "bootstrap") {
+    const { db } = this.env;
+    return db.transaction(async (q) => {
+      const [cell] = await q(
+        "select id from tenants join cell_placement on tenant=id where owner=$1 and id=$2 and reservation='captured'",
+        [owner, b.id],
       );
-    if (b.action === "delete") {
-      requireThat(isId(b.sourceId), 400);
-      await db.query("delete from webhook_sources where cell=$1 and id=$2", [
+      requireThat(cell, 404);
+      await audit(
+        q,
+        owner,
+        actor,
+        "source." +
+          (["list", "delete"].includes(b.action) ? b.action : "create"),
         b.id,
-        b.sourceId,
-      ]);
-      return {};
-    }
-    requireThat(
-      providers.includes(b.provider) &&
-        typeof b.secret === "string" &&
-        b.secret.length >= 16 &&
-        b.secret.length <= 1024,
-      400,
-    );
-    const id = uuid(),
-      name = b.eventName === undefined ? null : eventName(b.eventName);
-    // Reuse an owner-issued credential. Revoking that key disables all sources bound to it.
-    requireThat(isId(b.keyId), 400);
-    requireThat(
-      (
-        await db.query(
-          `insert into webhook_sources select $1,$2,$3,$4,$5,k.id from api_keys k where k.tenant=$2 and k.id=$6 and revoked_at is null returning id`,
-          [id, b.id, b.provider, this.env.seal(id, b.secret), name, b.keyId],
-        )
-      ).length,
-      404,
-    );
-    return { sourceId: id, path: "/wh/" + id };
+      );
+      if (b.action === "list")
+        return q(
+          "select id,provider,event_name from webhook_sources where cell=$1",
+          [b.id],
+        );
+      if (b.action === "delete") {
+        requireThat(isId(b.sourceId), 400);
+        await q("delete from webhook_sources where cell=$1 and id=$2", [
+          b.id,
+          b.sourceId,
+        ]);
+        return {};
+      }
+      requireThat(
+        providers.includes(b.provider) &&
+          typeof b.secret === "string" &&
+          b.secret.length >= 16 &&
+          b.secret.length <= 1024,
+        400,
+      );
+      const id = uuid(),
+        name = b.eventName === undefined ? null : eventName(b.eventName);
+      // Reuse an owner-issued credential. Revoking that key disables all sources bound to it.
+      requireThat(isId(b.keyId), 400);
+      requireThat(
+        (
+          await q(
+            `insert into webhook_sources select $1,$2,$3,$4,$5,k.id from api_keys k where k.tenant=$2 and k.id=$6 and revoked_at is null returning id`,
+            [id, b.id, b.provider, this.env.seal(id, b.secret), name, b.keyId],
+          )
+        ).length,
+        404,
+      );
+      return { sourceId: id, path: "/wh/" + id };
+    });
   }
   async receive(id: string, req: Request) {
     requireThat(isId(id), 404);

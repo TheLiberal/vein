@@ -10,7 +10,7 @@ From this directory, install with `bun install --frozen-lockfile`. Run `bun run 
 
 ## Management and trust boundaries
 
-Apply `control-plane/001.sql` and then `control-plane/002.sql` once to an empty Vein Cloud Postgres database in Ohio. Create one accounts row per approved organization with zero initial balance. Run `bun control-plane/server.ts` behind TLS on port 8080. Management requests are JSON POSTs with a high-entropy organization bearer token. No public registration, trial or automatic renewal is enabled.
+Apply `control-plane/001.sql`, `control-plane/002.sql` and `control-plane/003_auth_teams.sql` in order, once per catalog. For upgrades, run only the missing migrations before starting the new control plane. Existing accounts become approved organizations. Run `bun control-plane/server.ts` behind TLS on port 8080. Management requests are JSON POSTs with a signed session, scoped key or bootstrap bearer token. See [identity and workspace setup](AUTH.md) for provider configuration, trusted ingress, permissions and audit export. Self-service organizations start with zero balance and require operator approval for test checkout and provisioning.
 
 | Route | Request and behavior |
 | --- | --- |
@@ -84,9 +84,9 @@ The Ohio standby image must include vein-cloud-host.service. The separate gatewa
 
 ## Environment and webhook setup
 
-Apply `control-plane/004_envs_webhooks.sql` after 002. Roll out control, the host agent and egress together before enabling integrations. The agent serves active slot policies only on loopback port 9093. Keep this port private. The demo never dispatches external requests.
+Apply `control-plane/004_envs_webhooks.sql` after 003_auth_teams.sql. Roll out control, the host agent and egress together before enabling integrations. The agent serves active slot policies only on loopback port 9093. Keep this port private. The demo never dispatches external requests.
 
-Use the same organization authorization as /provision. POST to /environments with the production tenant `id`. Use `action: "list"` to see configured environments. Production retains the original cell. Every staging or preview cell uses the standard $29 reservation and requires pool capacity. Use the returned cell ID for /issue, /revoke, /signing-key and /sources.
+Use organization owner authorization for both management routes. POST to /environments with the production tenant `id`. Use `action: "list"` to see configured environments. Production retains the original cell. Every staging or preview cell uses the standard $29 reservation and requires pool capacity. Use the returned cell ID for /issue, /revoke, /signing-key and /sources.
 
 - Set `kind` to `production`, `staging` or `preview`. Include `branch` for previews and `reserveCents: 2900` to authorize a new cell. Configuration replaces the HTTPS `url`, `headers`, `concurrency` and `perMinute`. Both limits apply to outbound requests per cell (1–300). Changing the effective engine ceiling triggers a graceful drain and restart under the same lease. New callbacks wait while active calls finish. The engine requeues undispatched runs on shutdown. Ingress queues during the restart. A URL queues an ownership challenge. The sync proxy sends custom authorization and X- headers only on an exact URL match. The Vercel bypass also accompanies signed function calls at that path and earlier verified deployment URLs for the same branch and hook.
 - Connect with `action: "connect"`, `provider` (vercel or github), `project` (Vercel project ID or GitHub owner/repo), a dedicated webhook `secret` and `maxNewCells` (1–100 total reservations authorized for this hook). Set optional limits and headers here, including `x-vercel-protection-bypass`. Use only trusted deployment projects with fork deployments disabled. For GitHub set `hostname` to the exact preview host or a template such as `app-{pr}.example.org`. Register the returned path for deployment success or GitHub pull_request, deployment and deployment_status events. Save the hook ID for CI and for `action: "disconnect"`.

@@ -1,3 +1,4 @@
+import { audit } from "./audit";
 import {
   createCipheriv,
   createDecipheriv,
@@ -111,16 +112,26 @@ export class Environments {
     requireThat(
       (
         await q(
-          `select t.id from tenants t join cell_placement p on p.tenant=t.id where t.owner=$1 and t.id=$2 and reservation='captured' and not exists(select from environments where cell=t.id and workspace<>t.id) for update of t`,
+          `select t.id from tenants t join cell_placement p on p.tenant=t.id join orgs o on o.id=t.owner and o.approved where t.owner=$1 and t.id=$2 and reservation='captured' and not exists(select from environments where cell=t.id and workspace<>t.id) for update of t`,
           [owner, id],
         )
       ).length,
       404,
     );
   }
-  async manage(owner: string, b: any) {
+  async manage(owner: string, b: any, actor = "bootstrap") {
     return this.db.transaction(async (q) => {
       await this.workspace(q, owner, b.id);
+      await audit(
+        q,
+        owner,
+        actor,
+        "environment." +
+          (["list", "connect", "prepare", "disconnect"].includes(b.action)
+            ? b.action
+            : "save"),
+        b.id,
+      );
       if (b.action === "list")
         return q(
           "select cell,kind,branch,url,concurrency,per_minute,expires,retry_at from environments where workspace=$1 and archived is null",
@@ -144,11 +155,10 @@ export class Environments {
             branch: b.branch,
           },
           hook.id,
+          undefined,
+          actor,
         );
-        await q(
-          "insert into audit_log(owner,action,subject) values($1,'prepare-preview',$2)",
-          [owner, cell],
-        );
+        await audit(q, owner, actor, "prepare-preview", cell);
         return { cell, signingKey: this.service.derive("signing:" + cell) };
       }
       if (b.action === "disconnect") {
@@ -195,10 +205,17 @@ export class Environments {
         ]);
         return { hook, path: "/deploy/" + hook };
       }
-      return this.save(q, owner, b);
+      return this.save(q, owner, b, undefined, undefined, actor);
     });
   }
-  async save(q: Query, owner: string, b: any, hook?: string, stamp?: Date) {
+  async save(
+    q: Query,
+    owner: string,
+    b: any,
+    hook?: string,
+    stamp?: Date,
+    actor = "deployment-hook",
+  ) {
     const { id, kind } = b,
       branch = b.branch ?? "";
     requireThat(
@@ -239,7 +256,13 @@ export class Environments {
           402,
         );
       else requireThat(b.reserveCents === 2900, 400);
-      cell = await this.service.reserve(q, owner, kind + "-" + uuid(), uuid());
+      cell = await this.service.reserve(
+        q,
+        owner,
+        kind + "-" + uuid(),
+        uuid(),
+        actor,
+      );
     }
     const url = b.url ? endpoint(b.url) : null;
     const rev = uuid();

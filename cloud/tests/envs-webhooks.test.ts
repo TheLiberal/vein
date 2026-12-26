@@ -1,3 +1,5 @@
+import { allowed } from "../control-plane/teams";
+import { sessionRequest } from "../host-agent/agent";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { Database } from "bun:sqlite";
@@ -789,4 +791,52 @@ test("transient unit names stay stable for a launch and change across same-epoch
   expect(unitName(cell)).toBe(name);
   cell.generation = uuid();
   expect(unitName(cell)).not.toBe(name);
+});
+
+test("only organization owners manage environments and sources, with actor attribution", async () => {
+  for (const route of ["/environments", "/sources"]) {
+    expect(allowed(route, "owner")).toBe(true);
+    for (const role of ["admin", "developer", "readonly"])
+      expect(allowed(route, role)).toBe(false);
+    expect(allowed(route, "owner", "admin")).toBe(false);
+  }
+  const actor = uuid();
+  await env.manage("one", { id, action: "list" }, actor);
+  await new Sources(env).manage("one", { id, action: "list" }, actor);
+  expect(
+    (
+      await env.db.query(
+        "select action from audit_logs where actor=$1 order by id",
+        [actor],
+      )
+    ).map((r) => r.action),
+  ).toEqual(["environment.list", "source.list"]);
+});
+test("draining a cell defers new Connect polls", async () => {
+  const cell = {
+    id,
+    epoch: 1,
+    version: 1,
+    signing: uuid(),
+    ingress: uuid(),
+    parked: new Set<string>(),
+  };
+  const req = new Request("https://pool.test/v1/connect/poll/" + id, {
+    method: "POST",
+    body: "{}",
+    headers: {
+      authorization: "Bearer " + cell.ingress,
+      "x-vein-cell-epoch": "1",
+      "x-vein-credential-version": "1",
+      "x-vein-signing-digest": await digest(cell.signing),
+    },
+  });
+  const res = await sessionRequest(
+    req,
+    { upgrade: () => false },
+    cell,
+    () => true,
+    "http://127.0.0.1:1",
+  );
+  expect(await res?.json()).toEqual({ runs: [], repoll: true });
 });
