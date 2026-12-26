@@ -1,3 +1,10 @@
+import { connectLimit, operations } from "../edge-gateway/connect";
+import {
+  scope,
+  streamMessages,
+  validName,
+  type Subscription,
+} from "../edge-gateway/realtime";
 import { receipt } from "./receipts";
 import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
@@ -69,6 +76,7 @@ type Cell = {
   lease: Lease;
   event: string;
   admin: string;
+  signing: string;
   ingress: string;
   version: number;
   file: string;
@@ -299,6 +307,7 @@ async function run(
     lease,
     event: grant.event,
     admin: grant.admin,
+    signing: grant.signing,
     ingress: grant.ingress,
     version: latest.version,
     serving: false,
@@ -467,6 +476,236 @@ async function run(
 function leaseStillHeld(cell: Cell) {
   return cells.get(cell.id) === cell && cell.lease.active();
 }
+type Session = {
+  active: () => boolean;
+  call: (path: string, data?: unknown) => Promise<Response>;
+  grant?: Subscription & { after: number };
+  busy?: boolean;
+  timer?: ReturnType<typeof setInterval>;
+};
+export const sockets: Bun.WebSocketHandler<Session> = {
+  maxPayloadLength: connectLimit + 1024,
+  backpressureLimit: 1048576,
+  closeOnBackpressureLimit: true,
+  open(ws) {
+    const { active, grant, call } = ws.data;
+    const close = () => ws.close(1012, "Reconnect");
+    ws.data.timer = setInterval(() => {
+      if (!active()) close();
+    }, 500);
+    if (grant)
+      void streamMessages(
+        grant,
+        grant.after,
+        () => ws.readyState === 1 && active(),
+        call,
+        (row) => {
+          if (ws.send(JSON.stringify(row)) <= 0) throw Error();
+        },
+      ).then(close, close);
+  },
+  close(ws) {
+    clearInterval(ws.data.timer);
+  },
+  async message(ws, raw) {
+    const session = ws.data;
+    if (session.grant || session.busy || typeof raw !== "string")
+      return ws.close(1008);
+    session.busy = true;
+    try {
+      const { op, body } = JSON.parse(raw);
+      if (
+        !["poll", "ack", "register"].includes(op) ||
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        (op === "register" && body.url !== "connect://")
+      )
+        return ws.close(1008);
+      const response = await session.call(
+        op === "register" ? "/fn/register" : "/v1/connect/" + op,
+        body,
+      );
+      const result = await response.json();
+      if (!session.active() || response.status >= 500)
+        return ws.close(1012, "Reconnect");
+      if (
+        ws.send(
+          JSON.stringify({ op, status: response.status, body: result }),
+        ) <= 0
+      )
+        ws.close(1013);
+    } catch {
+      ws.close(1012, "Reconnect");
+    } finally {
+      session.busy = false;
+    }
+  },
+};
+
+export async function sessionRequest(
+  req: Request,
+  server: Pick<Bun.Server<Session>, "upgrade">,
+  cell: Pick<Cell, "id" | "epoch" | "version" | "ingress" | "signing">,
+  held: () => boolean,
+  origin: string,
+) {
+  const path = new URL(req.url).pathname.slice(0, -cell.id.length - 1);
+  const subscribe = path === "/realtime/subscribe",
+    mint = path === "/realtime/token",
+    connect = path === "/v1/connect";
+  const ws = req.headers.get("upgrade")?.toLowerCase() === "websocket";
+  const fail = (status: number) => new Response(null, { status });
+  if (
+    !(subscribe || mint || connect || Object.hasOwn(operations, path)) ||
+    req.method !==
+      (subscribe || connect
+        ? "GET"
+        : mint
+          ? "POST"
+          : operations[path as keyof typeof operations]) ||
+    (ws && !subscribe && !connect) ||
+    (connect && !ws)
+  )
+    return fail(403);
+  const { epoch, version } = cell;
+  if (
+    (await digest(req.headers.get("authorization") ?? "")) !==
+    (await digest("Bearer " + cell.ingress))
+  )
+    return fail(403);
+  if (
+    req.headers.get("x-vein-cell-epoch") !== String(epoch) ||
+    req.headers.get("x-vein-credential-version") !== String(version)
+  )
+    return fail(412);
+  const env = req.headers.get("x-inngest-env") ?? "prod";
+  if (!validName(env)) return fail(400);
+  let grant: Session["grant"];
+  if (subscribe) {
+    const value = JSON.parse(req.headers.get("x-vein-subscription") ?? "null");
+    if (
+      !value ||
+      value.tenant !== cell.id ||
+      value.epoch !== epoch ||
+      value.version !== version ||
+      value.env !== env ||
+      !Number.isSafeInteger(value.after) ||
+      value.after < 0 ||
+      !(value.expires > Date.now() && value.expires <= Date.now() + 60000)
+    )
+      return fail(403);
+    grant = { ...value, ...scope(value) };
+  } else if (
+    req.headers.get("x-vein-signing-digest") !== (await digest(cell.signing))
+  )
+    return fail(401);
+  const active = () =>
+    held() &&
+    cell.version === version &&
+    (!grant || grant.expires > Date.now());
+  if (!active()) return fail(503);
+  if (mint) return fail(204);
+  const call: Session["call"] = async (endpoint, data) => {
+    if (!active()) throw Error();
+    const response = await fetch(origin + endpoint, {
+      method:
+        data === undefined
+          ? "GET"
+          : operations[endpoint as keyof typeof operations],
+      headers: {
+        authorization: "Bearer " + cell.signing,
+        "x-inngest-env": env,
+        "x-vein-cell-epoch": String(epoch),
+        "content-type": "application/json",
+      },
+      body: data === undefined ? undefined : JSON.stringify(data),
+      redirect: "error",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (
+      !active() ||
+      response.headers.get("x-vein-cell-epoch") !== String(epoch)
+    ) {
+      await response.body?.cancel();
+      throw Error();
+    }
+    return response;
+  };
+  if (ws) {
+    const headers =
+      req.headers.get("sec-websocket-protocol") === "vein"
+        ? { "sec-websocket-protocol": "vein" }
+        : undefined;
+    if (server.upgrade(req, { data: { call, active, grant }, headers })) return;
+    return fail(400);
+  }
+  if (grant) {
+    const subscription = grant;
+    let cancelled = false;
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          const send = (s: string) => {
+            if ((controller.desiredSize ?? 0) <= 0) throw Error();
+            controller.enqueue(encoder.encode(s));
+          };
+          send("retry: 1000\n\n");
+          const heartbeat = setInterval(() => {
+            if (cancelled) return;
+            try {
+              if (active()) send(": keepalive\n\n");
+            } catch {
+              cancelled = true;
+              controller.close();
+            }
+          }, 10000);
+          const finish = () => {
+            clearInterval(heartbeat);
+            if (!cancelled) controller.close();
+          };
+          void streamMessages(
+            subscription,
+            subscription.after,
+            () => !cancelled && active(),
+            call,
+            (row) =>
+              send("id: " + row.id + "\ndata: " + JSON.stringify(row) + "\n\n"),
+          ).then(finish, finish);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 1048576, size: (chunk) => chunk?.byteLength ?? 0 },
+    );
+    return new Response(body, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+      },
+    });
+  }
+  try {
+    const data = (await req.json().catch(() => null)) as any;
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      (path === "/fn/register" && data.url !== "connect://")
+    )
+      return fail(400);
+    const response = await call(path, data);
+    const body = await response.arrayBuffer();
+    return active()
+      ? new Response(body, { status: response.status })
+      : fail(503);
+  } catch {
+    return fail(503);
+  }
+}
+
 if (import.meta.main && process.argv[2] === "stage") {
   const id = env("TENANT"),
     epoch = Number(env("EPOCH")),
@@ -490,10 +729,12 @@ if (import.meta.main && process.argv[2] === "stage") {
 } else if (import.meta.main) {
   const slots = Number(env("SLOTS"));
   if (!Number.isInteger(slots) || slots < 1 || slots > 254) throw Error();
-  Bun.serve({
+  Bun.serve<Session>({
+    websocket: sockets,
+    idleTimeout: 30,
     port: 9092,
     hostname: "0.0.0.0",
-    maxRequestBodySize: 131072,
+    maxRequestBodySize: connectLimit,
     async fetch(req, server) {
       const path = new URL(req.url).pathname;
       const cell = cells.get(path.split("/").at(-1)!);
@@ -509,6 +750,14 @@ if (import.meta.main && process.argv[2] === "stage") {
           headers: { "X-Vein-Cell-Epoch": String(epoch) },
         });
       if (!cell.serving) return new Response(null, { status: 503 });
+      if (path !== "/sync/" + id && path !== "/ingest/" + id)
+        return sessionRequest(
+          req,
+          server,
+          cell,
+          () => cell.serving && leaseStillHeld(cell),
+          "http://" + ip + ":8288",
+        );
       const sync = path === "/sync/" + id;
       if (
         req.method !== "POST" ||
@@ -520,6 +769,7 @@ if (import.meta.main && process.argv[2] === "stage") {
       if (req.headers.get("x-vein-cell-epoch") !== String(epoch))
         return new Response(null, { status: 421 });
       const data = await req.arrayBuffer();
+      if (data.byteLength > 131072) return new Response(null, { status: 413 });
       if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
       if (
         !sync &&
