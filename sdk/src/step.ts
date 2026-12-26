@@ -38,7 +38,16 @@ function yieldToEventLoop(): Promise<void> {
   });
 }
 
-const fetchStep = { id: "fetch", name: "fetch" };
+// Capture inputs now, but surface preparation errors through the same step
+// error path as a rejected network operation.
+function snapshot<T>(prepare: () => T): () => T {
+  try {
+    const value = prepare();
+    return () => value;
+  } catch (error) {
+    return () => { throw error; };
+  }
+}
 // Both module loaders must observe the same async scope.
 const storageKey = Symbol.for("@vein-dev/sdk/step/v1");
 const registry = globalThis as typeof globalThis & { [storageKey]?: AsyncLocalStorage<StepRunnerContext> };
@@ -299,6 +308,23 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
   const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
 
+  function executeRun<T>(id: string, name: string, fn: () => unknown): Promise<T> {
+    const execute = async () => {
+      const result = await activeStep.run(ctx, fn);
+      return result === undefined ? null : JSON.parse(JSON.stringify(result));
+    };
+    if (!managed) return execute();
+    enqueue(async () => {
+      try {
+        const serialized = await execute();
+        return { op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized };
+      } catch (err) {
+        return recordFailure(id, name, err);
+      }
+    });
+    return neverResolve<T>();
+  }
+
   const stepTools: StepTools = {
     async run<T>(
       idOrOptions: StepIdOrOptions,
@@ -307,26 +333,13 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     ): Promise<StepReturn<Awaited<T>>> {
       if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
-      const id = idOrOptions === fetchStep ? `__vein:fetch:${fetchCount++}` : nextId(rawId);
+      const id = nextId(rawId);
 
       if (hasMemoized(id)) {
         return replayData(id);
       }
 
-      const execute = async () => {
-        const result = await activeStep.run(ctx, () => fn(...input));
-        return result === undefined ? null : JSON.parse(JSON.stringify(result));
-      };
-      if (!managed) return execute();
-      enqueue(async () => {
-        try {
-          const serialized = await execute();
-          return { op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized };
-        } catch (err) {
-          return recordFailure(id, name, err);
-        }
-      });
-      return neverResolve<StepReturn<Awaited<T>>>();
+      return executeRun<StepReturn<Awaited<T>>>(id, name, () => fn(...input));
     },
 
     async sleep(idOrOptions: StepIdOrOptions, duration: TimeStr | number): Promise<void> {
@@ -411,8 +424,10 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         return replayData(id);
       }
 
+      if (batchClosed) return neverResolve<never>();
+      const captured = snapshot(() => structuredClone(Array.isArray(payload) ? payload : [payload]));
       const send = () => {
-        const rawPayloads = Array.isArray(payload) ? payload : [payload];
+        const rawPayloads = captured();
         const payloads = rawPayloads.map((p, idx) => {
           if (typeof p.id === "string" && p.id.trim().length > 0) {
             return p;
@@ -477,8 +492,13 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
       // A nested durable step would wait for its own parent to flush.
       if (activeStep.getStore() === ctx) return globalThis.fetch(input, init);
-      const saved = await stepTools.run(fetchStep, async () => {
-        const response = await globalThis.fetch(input, init);
+      if (disposed) return neverResolve<Response>();
+      const id = `__vein:fetch:${fetchCount++}`;
+      const memoized = hasMemoized(id);
+      if (!memoized && batchClosed) return neverResolve<Response>();
+      const request = memoized ? undefined : snapshot(() => new Request(input, init));
+      const saved = !request ? await replayData(id) : await executeRun(id, "fetch", async () => {
+        const response = await globalThis.fetch(request());
         const body = response.body === null ? null : Array.from(new Uint8Array(await response.arrayBuffer()));
         return { status: response.status, statusText: response.statusText,
           headers: Array.from(response.headers.entries()), body, url: response.url,

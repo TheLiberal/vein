@@ -1017,3 +1017,61 @@ test("void child invoke mocks replay as null", async () => {
   expect(out.error).toBeUndefined();
   expect(out.result).toBeNull();
 });
+
+test("cleanup errors cannot discard committed writes or terminal failures", async () => {
+  const logged: string[] = [];
+  let writes = 0;
+  const client = new Inngest({
+    id: "app", isDev: true, logger: { ...console, error: (msg: string) => logged.push(msg) },
+    middleware: [new InngestMiddleware({ name: "broken-cleanup", init: () => ({
+      onFunctionRun: () => ({
+        afterExecution: async () => { throw new Error("after"); },
+        beforeResponse: () => { throw new Error("response"); },
+      }),
+    }) })],
+  });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => Promise.all([
+    step.run("write", () => ++writes),
+    step.run("terminal", () => { throw new NonRetriableError("stop"); }),
+  ]));
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "start" }));
+  expect(res.status).toBe(206);
+  expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+  expect((await res.json()).map((op: any) => op.id)).toEqual(["terminal", "write"]);
+  expect(logged).toHaveLength(2);
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.turns).toBe(1);
+  expect(out.steps.write).toEqual({ data: 2 });
+  expect(out.error?.message).toBe("stop");
+  expect(writes).toBe(2);
+});
+
+test("durable I/O snapshots reused event data, URLs, headers and bodies at registration", async () => {
+  const received: string[] = [];
+  const server = Bun.serve({ port: 0, async fetch(request) {
+    received.push([new URL(request.url).pathname, request.headers.get("x-value"), await request.text()].join(":"));
+    return new Response("ok");
+  } });
+  try {
+    const client = new Inngest({ id: "app" });
+    const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+      const payload = { name: "emit", data: { n: 0 } };
+      const headers = new Headers();
+      const url = new URL(server.url);
+      const body = new Uint8Array(1);
+      const tasks = [];
+      for (let n = 0; n < 3; n++) {
+        payload.data.n = n;
+        url.pathname = "/" + n;
+        headers.set("x-value", String(n));
+        body[0] = 48 + n;
+        tasks.push(step.sendEvent("emit", payload), step.fetch(url, { method: "POST", headers, body }));
+      }
+      await Promise.all(tasks);
+    });
+    const out = await new TestEngine({ function: fn }).execute();
+    expect(out.error).toBeUndefined();
+    expect(out.sentEvents.map(e => e.data.n).sort()).toEqual([0, 1, 2]);
+    expect(received.sort()).toEqual(["/0:0:0", "/1:1:1", "/2:2:2"]);
+  } finally { server.stop(true); }
+});

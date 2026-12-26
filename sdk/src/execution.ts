@@ -36,6 +36,17 @@ export async function executeTurn(
   }
   return _setCurrentAsyncCtx(ctx, async () => {
     const hooks: MiddlewareRunHooks[] = [];
+    // Cleanup is observational. A failed hook or logger must never replace
+    // settled opcodes, which may represent writes that already happened.
+    async function cleanup(phase: string, run: () => unknown) {
+      try {
+        await run();
+      } catch (error) {
+        try {
+          await ctx.logger.error(`Middleware ${phase} failed`, error);
+        } catch { /* Preserve the original outcome even if reporting fails. */ }
+      }
+    }
     let interrupt: StepInterrupt | undefined;
     let result: Result = {};
     try {
@@ -70,15 +81,15 @@ export async function executeTurn(
       // Close the turn before async cleanup can let abandoned sibling writes start.
       controller.dispose();
       hooks.reverse();
-      for (const hook of hooks) await hook.afterExecution?.();
+      for (const hook of hooks) await cleanup("afterExecution", () => hook.afterExecution?.());
       if (!interrupt) {
         for (const hook of hooks) {
           const output = await hook.transformOutput?.({ result });
           if (output?.result) result = { ...result, ...output.result };
         }
-        for (const hook of hooks) await hook.finished?.({ result });
+        for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result }));
       }
-      for (const hook of hooks) await hook.beforeResponse?.();
+      for (const hook of hooks) await cleanup("beforeResponse", () => hook.beforeResponse?.());
       return { interrupt, result };
     } catch (error) {
       return { result: { error: error ?? new Error("Middleware failed") } };
