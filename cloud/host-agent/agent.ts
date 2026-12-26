@@ -1,3 +1,12 @@
+import {
+  Slots,
+  rolling,
+  snapshot,
+  idle,
+  binary,
+  networkBytes,
+  sample,
+} from "./upgrade";
 import { receipt } from "./receipts";
 import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
@@ -66,6 +75,12 @@ type Cell = {
   epoch: number;
   slot: number;
   serving: boolean;
+  last: number;
+  suspended: boolean;
+  hobby: boolean;
+  desired?: string;
+  busy: number;
+  wake: boolean;
   lease: Lease;
   event: string;
   admin: string;
@@ -73,6 +88,7 @@ type Cell = {
   version: number;
   file: string;
 };
+let upgrading = false;
 const cells = new Map<string, Cell>();
 export async function credentials(
   id: string,
@@ -159,309 +175,514 @@ async function run(
   epoch: number,
   slot: number,
   acquired: () => void,
+  pool: Slots,
+  allocation: string,
   stagedDigest?: string,
 ) {
   const path = prefix(id, epoch);
   const dir = "/var/lib/vein-cloud/" + path;
   const file = dir + "vein.db";
-  if (epoch > 1 && !(await Bun.file(file).exists()))
-    throw Error("restore required");
-
-  const pending = "/var/lib/vein-cloud/.claim-" + id + "-" + epoch;
-  const temp = pending + "." + uuid();
-  try {
-    await writeFile(temp, uuid() + " " + uuid(), {
-      flag: "wx",
-      mode: 0o600,
-      flush: true,
-    });
-    await link(temp, pending);
-  } catch (e: any) {
-    if (e.code !== "EEXIST") throw e;
-  } finally {
-    await rm(temp, { force: true });
-  }
-  const [session, proof] = (await readFile(pending, "utf8")).split(" "),
-    lease = new Lease();
-  if (!isId(session) || !isId(proof)) throw Error("bad pending session");
-  const retry = pending + ".retry";
-  const fingerprint = async () =>
-    Promise.all(
-      ["", "-shm", "-wal", "-journal"].map(async (suffix) =>
-        (await Bun.file(file + suffix).exists()) ? hash(file + suffix) : null,
-      ),
-    );
-  if (epoch > 1) {
-    const expected = (await Bun.file(retry).exists())
-      ? await readFile(retry, "utf8")
-      : JSON.stringify([session, stagedDigest, null, null, null]);
-    if (expected !== JSON.stringify([session, ...(await fingerprint())]))
-      throw Error("staged database changed");
-  }
-  let ready = false;
-  const heartbeat = async () => {
-    const sent = performance.now();
-    const grant = await rpc("heartbeat", {
-      id,
-      epoch,
-      session,
-      ready,
-      pending: proof,
-    });
-    if (!Number.isSafeInteger(grant.version) || grant.epoch !== epoch)
-      throw Error("bad grant");
-    lease.renew(sent);
-    const cell = cells.get(id);
-    if (cell?.lease === lease)
-      cell.version = Math.max(cell.version, grant.version);
-    return grant;
-  };
-  const grant = await heartbeat();
-
-  let replicaEnv: {
-    AWS_ACCESS_KEY_ID: string;
-    AWS_SECRET_ACCESS_KEY: string;
-    AWS_SESSION_TOKEN?: string;
-    expires: number;
-  };
-  for (;;) {
+  let safe = true;
+  const release = async () => {
+    if (!slot) return;
     try {
-      replicaEnv = await credentials(id, epoch, session);
-      break;
-    } catch {
-      if (!lease.active()) throw Error("grant lease expired");
-      await Bun.sleep(500);
+      const stat = await lstat(dir.slice(0, -1));
+      if (!stat.isDirectory()) throw Error("unsafe cell directory");
+      await lchown(dir, 0, 0);
+      await chmod(dir, 0o700);
+    } catch (e: any) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    pool.release(slot, allocation);
+    slot = 0;
+  };
+  try {
+    if (epoch > 1 && !(await Bun.file(file).exists()))
+      throw Error("restore required");
+
+    const pending = "/var/lib/vein-cloud/.claim-" + id + "-" + epoch;
+    const temp = pending + "." + uuid();
+    try {
+      await writeFile(temp, uuid() + " " + uuid(), {
+        flag: "wx",
+        mode: 0o600,
+        flush: true,
+      });
+      await link(temp, pending);
+    } catch (e: any) {
+      if (e.code !== "EEXIST") throw e;
+    } finally {
+      await rm(temp, { force: true });
+    }
+    const [session, proof] = (await readFile(pending, "utf8")).split(" "),
+      lease = new Lease();
+    if (!isId(session) || !isId(proof)) throw Error("bad pending session");
+    const retry = pending + ".retry";
+    const fingerprint = async () =>
+      Promise.all(
+        ["", "-shm", "-wal", "-journal"].map(async (suffix) =>
+          (await Bun.file(file + suffix).exists()) ? hash(file + suffix) : null,
+        ),
+      );
+    if (epoch > 1) {
+      const expected = (await Bun.file(retry).exists())
+        ? await readFile(retry, "utf8")
+        : JSON.stringify([session, stagedDigest, null, null, null]);
+      if (expected !== JSON.stringify([session, ...(await fingerprint())]))
+        throw Error("staged database changed");
+    }
+    let ready = false;
+    const heartbeat = async () => {
+      const sent = performance.now();
+      const grant = await rpc("heartbeat", {
+        id,
+        epoch,
+        session,
+        ready,
+        pending: proof,
+      });
+      if (!Number.isSafeInteger(grant.version) || grant.epoch !== epoch)
+        throw Error("bad grant");
+      lease.renew(sent);
+      const cell = cells.get(id);
+      if (cell?.lease === lease)
+        cell.version = Math.max(cell.version, grant.version);
+      return grant;
+    };
+    const grant = await heartbeat();
+
+    let replicaEnv: {
+      AWS_ACCESS_KEY_ID: string;
+      AWS_SECRET_ACCESS_KEY: string;
+      AWS_SESSION_TOKEN?: string;
+      expires: number;
+    };
+    for (;;) {
       try {
-        await heartbeat();
+        replicaEnv = await credentials(id, epoch, session);
+        break;
       } catch {
-        if (!lease.active()) throw Error("fenced");
+        if (!lease.active()) throw Error("grant lease expired");
+        await Bun.sleep(500);
+        try {
+          await heartbeat();
+        } catch {
+          if (!lease.active()) throw Error("fenced");
+        }
       }
     }
-  }
-  if (!replicaEnv?.AWS_ACCESS_KEY_ID || !replicaEnv.AWS_SECRET_ACCESS_KEY)
-    throw Error("missing epoch credentials");
-  const uid = 60000 + slot;
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (!existsSync("/run/systemd/system")) {
-    await chmod("/var/lib/vein-cloud/tenants", 0o711).catch(() => {});
-    await chmod("/var/lib/vein-cloud/tenants/" + id, 0o711).catch(() => {});
-  }
-  if (!(await Bun.file(file).exists())) {
-    if (epoch !== 1) throw Error("restore required");
-    await rpc("bootstrap", { id, session });
-    await initialize(file, id, grant.lineage, pending);
-  }
-  inspect(file, id, grant.lineage);
-  await assignSlot(dir, uid);
-  const gateway = "http://10.77." + slot + ".1";
-  const hasSystemd = existsSync("/run/systemd/system");
-  const secrets = {
-    VEIN_SIGNING_KEY: grant.signing,
-    VEIN_EVENT_KEY: grant.event,
-    VEIN_ADMIN_TOKEN: grant.admin,
-    VEIN_DB: hasSystemd ? "/var/lib/vein-cloud/cell/vein.db" : file,
-    VEIN_CELL_EPOCH: String(epoch),
-    VEIN_EXIT_ON_FENCE: "1",
-    VEIN_LEASE_URL: gateway + ":9092/" + id,
-    VEIN_LEASE_TTL_MS: "3000",
-    VEIN_OUTBOUND_PROXY: gateway + ":9090",
-  };
-  const latest = await heartbeat();
-  const replicate = () =>
-    Bun.spawn(
-      [
-        "litestream",
-        "replicate",
-        "-config",
-        import.meta.dir + "/litestream.yml",
-      ],
-      {
-        env: {
-          PATH: process.env.PATH,
-          AWS_ACCESS_KEY_ID: replicaEnv.AWS_ACCESS_KEY_ID,
-          AWS_SECRET_ACCESS_KEY: replicaEnv.AWS_SECRET_ACCESS_KEY,
-          AWS_SESSION_TOKEN: replicaEnv.AWS_SESSION_TOKEN,
-          DB_PATH: file,
-          EPOCH_PREFIX: path.slice(0, -1),
-          R2_BUCKET: env("R2_BUCKET"),
-          REPLICA_REGION: process.env.REPLICA_REGION ?? "auto",
-          R2_ENDPOINT: env("R2_ENDPOINT"),
+    if (!replicaEnv?.AWS_ACCESS_KEY_ID || !replicaEnv.AWS_SECRET_ACCESS_KEY)
+      throw Error("missing epoch credentials");
+    let uid = 60000 + slot;
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (!existsSync("/run/systemd/system")) {
+      await chmod("/var/lib/vein-cloud/tenants", 0o711).catch(() => {});
+      await chmod("/var/lib/vein-cloud/tenants/" + id, 0o711).catch(() => {});
+    }
+    if (!(await Bun.file(file).exists())) {
+      if (epoch !== 1) throw Error("restore required");
+      await rpc("bootstrap", { id, session });
+      await initialize(file, id, grant.lineage, pending);
+    }
+    inspect(file, id, grant.lineage);
+    await assignSlot(dir, uid);
+    const gateway = "http://10.77." + slot + ".1";
+    const hasSystemd = existsSync("/run/systemd/system");
+    const secrets = {
+      VEIN_SIGNING_KEY: grant.signing,
+      VEIN_EVENT_KEY: grant.event,
+      VEIN_ADMIN_TOKEN: grant.admin,
+      VEIN_DB: hasSystemd ? "/var/lib/vein-cloud/cell/vein.db" : file,
+      VEIN_CELL_EPOCH: String(epoch),
+      VEIN_EXIT_ON_FENCE: "1",
+      VEIN_LEASE_URL: gateway + ":9092/" + id,
+      VEIN_LEASE_TTL_MS: "3000",
+      VEIN_OUTBOUND_PROXY: gateway + ":9090",
+    };
+    const latest = await heartbeat();
+    const replicate = () =>
+      Bun.spawn(
+        [
+          "litestream",
+          "replicate",
+          "-config",
+          import.meta.dir + "/litestream.yml",
+        ],
+        {
+          env: {
+            PATH: process.env.PATH,
+            AWS_ACCESS_KEY_ID: replicaEnv.AWS_ACCESS_KEY_ID,
+            AWS_SECRET_ACCESS_KEY: replicaEnv.AWS_SECRET_ACCESS_KEY,
+            AWS_SESSION_TOKEN: replicaEnv.AWS_SESSION_TOKEN,
+            DB_PATH: file,
+            EPOCH_PREFIX: path.slice(0, -1),
+            R2_BUCKET: env("R2_BUCKET"),
+            REPLICA_REGION: process.env.REPLICA_REGION ?? "auto",
+            R2_ENDPOINT: env("R2_ENDPOINT"),
+          },
+          stdout: "ignore",
+          stderr: "ignore",
         },
-        stdout: "ignore",
-        stderr: "ignore",
-      },
-    );
-  let replica = replicate();
-  cells.set(id, {
-    id,
-    epoch,
-    slot,
-    lease,
-    event: grant.event,
-    admin: grant.admin,
-    ingress: grant.ingress,
-    version: latest.version,
-    serving: false,
-    file,
-  });
-  const unit = "vein-cloud-" + id + "-" + epoch;
-  const shellArgs = [
-    "/bin/sh",
-    "-ec",
-    Object.keys(secrets)
-      .map((k) => "IFS= read -r " + k + " && export " + k + " || exit 1")
-      .join("\n") + "\nexec /usr/local/bin/vein --prod --litestream",
-  ];
-  const launchCmd = hasSystemd
-    ? [
-        "systemd-run",
-        "--wait",
-        "--pipe",
-        "--collect",
-        "--unit=" + unit,
-        "--uid=" + uid,
-        "--gid=" + uid,
-        ...[
-          "NetworkNamespacePath=/run/netns/vein-cloud-" + slot,
-          "MemoryMax=128M",
-          "CPUQuota=50%",
-          "IOWeight=50",
-          "TasksMax=64",
-          "NoNewPrivileges=yes",
-          "ProtectSystem=strict",
-          "ProtectHome=yes",
-          "PrivateTmp=yes",
-          "PrivateDevices=yes",
-          "ProtectProc=invisible",
-          "RestrictAddressFamilies=AF_INET",
-          "TemporaryFileSystem=/var/lib/vein-cloud:ro",
-          "BindPaths=" + dir + ":/var/lib/vein-cloud/cell",
-          "UMask=0077",
-          "LimitCORE=0",
-          "CapabilityBoundingSet=",
-          "InaccessiblePaths=/run",
-        ].map((p) => "--property=" + p),
-        ...shellArgs,
-      ]
-    : [
-        "ip",
-        "netns",
-        "exec",
-        "vein-cloud-" + slot,
-        "setpriv",
-        "--reuid=" + uid,
-        "--regid=" + uid,
-        "--clear-groups",
-        "--no-new-privs",
-        ...shellArgs,
+      );
+    let replica = replicate();
+    cells.set(id, {
+      id,
+      epoch,
+      slot,
+      lease,
+      event: grant.event,
+      admin: grant.admin,
+      ingress: grant.ingress,
+      version: latest.version,
+      serving: false,
+      last: Date.now(),
+      hobby: false,
+      suspended: false,
+      wake: false,
+      busy: 0,
+      file,
+    });
+    const unit = "vein-cloud-" + id + "-" + epoch;
+    const cell = cells.get(id)!;
+    let engine = "/usr/local/bin/vein",
+      attempted = "",
+      retryVersionAt = 0;
+    const launch = (path: string) => {
+      if (!lease.active()) throw Error("fenced");
+      const shellArgs = [
+        "/bin/sh",
+        "-ec",
+        Object.keys(secrets)
+          .map((k) => "IFS= read -r " + k + " && export " + k + " || exit 1")
+          .join("\n") +
+          "\nexec " +
+          path +
+          " --prod --litestream",
       ];
-  try {
-    const child = Bun.spawn(
-      launchCmd,
-      {
+      const launchCmd = hasSystemd
+        ? [
+            "systemd-run",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--unit=" + unit,
+            "--uid=" + uid,
+            "--gid=" + uid,
+            ...[
+              "NetworkNamespacePath=/run/netns/vein-cloud-" + slot,
+              "MemoryMax=128M",
+              "CPUQuota=50%",
+              "IOWeight=50",
+              "TasksMax=64",
+              "NoNewPrivileges=yes",
+              "ProtectSystem=strict",
+              "ProtectHome=yes",
+              "PrivateTmp=yes",
+              "PrivateDevices=yes",
+              "ProtectProc=invisible",
+              "RestrictAddressFamilies=AF_INET",
+              "TemporaryFileSystem=/var/lib/vein-cloud:ro",
+              "BindPaths=" + dir + ":/var/lib/vein-cloud/cell",
+              "UMask=0077",
+              "LimitCORE=0",
+              "CapabilityBoundingSet=",
+              "InaccessiblePaths=/run",
+            ].map((p) => "--property=" + p),
+            ...shellArgs,
+          ]
+        : [
+            "ip",
+            "netns",
+            "exec",
+            "vein-cloud-" + slot,
+            "setpriv",
+            "--reuid=" + uid,
+            "--regid=" + uid,
+            "--clear-groups",
+            "--no-new-privs",
+            ...shellArgs,
+          ];
+      return Bun.spawn(launchCmd, {
         env: { PATH: process.env.PATH },
         stdin: Buffer.from(Object.values(secrets).join("\n") + "\n"),
         stdout: "ignore",
         stderr: "ignore",
+      });
+    };
+    let child: Bun.Subprocess | undefined;
+    const stop = async () => {
+      const proc = child;
+      if (!proc) return;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        if (hasSystemd) {
+          const result = await Bun.spawn(["systemctl", "stop", unit], {
+            stdout: "ignore",
+            stderr: "ignore",
+          }).exited;
+          if (result && proc.exitCode === null && proc.signalCode === null)
+            throw Error("stop failed");
+        } else {
+          proc.kill("SIGTERM");
+          const timer = setTimeout(() => proc.kill("SIGKILL"), 30000);
+          try {
+            await proc.exited;
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      }
+      await proc.exited;
+      child = undefined;
+    };
+    const runtime = {
+      active: () => lease.active() && cells.get(id) === cell,
+      stop,
+      snapshot: () => snapshot(file, pending + ".snapshot"),
+      start: async (path: string) => {
+        child = launch(path);
       },
-    );
-    let rotating: Promise<void> | undefined;
-    let rotationFailed = false;
-    let retryAt = 0;
-    let captured = false;
-    let refresh: Promise<any> | undefined;
-    let next: any;
-    while (
-      lease.active() &&
-      child.exitCode === null &&
-      child.signalCode === null &&
-      !rotationFailed &&
-      (rotating || (replica.exitCode === null && replica.signalCode === null))
-    ) {
-      await Bun.sleep(2000);
-      if (
-        !lease.active() ||
-        (process.env.GRANT_URL && Date.now() >= replicaEnv.expires - 15000)
-      )
-        break;
-      try {
-        if (!ready) {
+      healthy: async () => {
+        for (
+          let i = 0;
+          i < 20 &&
+          lease.active() &&
+          child &&
+          child.exitCode === null &&
+          child.signalCode === null;
+          i++
+        ) {
+          await Bun.sleep(250);
           const health = await fetch(
             "http://10.77." + slot + ".2:8288/healthz",
-            { signal: AbortSignal.timeout(1000), redirect: "error" },
-          );
-          ready = health.ok;
+            {
+              signal: AbortSignal.timeout(500),
+              redirect: "error",
+            },
+          ).catch(() => null);
+          if (health?.ok) return true;
         }
-        if (!captured) {
-          await heartbeat();
-          if (ready) {
-            await unlink(pending);
-            captured = true;
-            acquired();
-            cells.get(id)!.serving = true;
-            await rm(retry, { force: true });
+        return false;
+      },
+    };
+    let transition: Promise<void> | undefined,
+      failed = false,
+      measuring = false,
+      bytes = 0,
+      lastSample = 0;
+    const transitionTo = async () => {
+      cell.serving = false;
+      while (cell.busy && lease.active()) await Bun.sleep(50);
+      if (!lease.active()) throw Error("fenced");
+      if (!child) {
+        const nextSlot = pool.take(allocation);
+        if (!nextSlot) return;
+        cell.slot = slot = nextSlot;
+        uid = 60000 + slot;
+        await assignSlot(dir, uid);
+        secrets.VEIN_LEASE_URL = "http://10.77." + slot + ".1:9092/" + id;
+        secrets.VEIN_OUTBOUND_PROXY = "http://10.77." + slot + ".1:9090";
+        bytes = await networkBytes(slot);
+        await runtime.start(engine);
+        if (!(await runtime.healthy())) throw Error("wake failed");
+        cell.last = Date.now();
+        cell.wake = false;
+      } else if (
+        cell.suspended ||
+        (cell.hobby && Date.now() - cell.last > 900000 && idle(file))
+      ) {
+        await stop();
+        // Check again after drain. A run may have been enqueued during shutdown.
+        if (cell.suspended || idle(file)) {
+          await release();
+          cell.slot = slot = 0;
+          return;
+        }
+        await runtime.start(engine);
+        if (!(await runtime.healthy())) throw Error("restart failed");
+      } else if (
+        cell.desired &&
+        cell.desired !== attempted &&
+        Date.now() >= retryVersionAt &&
+        !upgrading
+      ) {
+        upgrading = true;
+        attempted = cell.desired;
+        try {
+          const requested = attempted;
+          const target = await binary(attempted).catch(() => null);
+          if (target) {
+            engine = await rolling(runtime, engine, target);
+            if (engine !== target)
+              console.error("Upgrade rolled back", id, epoch);
+          } else {
+            attempted = "";
+            retryVersionAt = Date.now() + 60000;
+            console.error("Unavailable release", id, epoch);
           }
-        } else {
-          const sent = performance.now();
-          const result = await rpc("renew", { id, epoch, session });
-          if (result.epoch !== epoch) throw Error();
-          lease.renew(sent);
+          await rpc("upgrade-status", {
+            id,
+            epoch,
+            version: requested,
+            actual:
+              engine === "/usr/local/bin/vein"
+                ? "bundled"
+                : engine.split("/").at(-2),
+            ok: engine === target,
+          }).catch(() => {});
+        } finally {
+          upgrading = false;
         }
+      }
+      cell.serving = lease.active() && !cell.suspended;
+    };
+    try {
+      child = launch(engine);
+      bytes = await networkBytes(slot).catch(() => 0);
+      let rotating: Promise<void> | undefined;
+      let rotationFailed = false;
+      let retryAt = 0;
+      let captured = false;
+      let refresh: Promise<any> | undefined;
+      let next: any;
+      while (
+        lease.active() &&
+        !failed &&
+        (transition ||
+          !child ||
+          (child.exitCode === null && child.signalCode === null)) &&
+        !rotationFailed &&
+        (rotating || (replica.exitCode === null && replica.signalCode === null))
+      ) {
+        await Bun.sleep(2000);
         if (
-          process.env.GRANT_URL &&
-          Date.now() > replicaEnv.expires - 450000 &&
-          Date.now() > retryAt &&
-          !refresh &&
-          !next &&
-          !rotating
-        ) {
-          refresh = credentials(id, epoch, session)
-            .then((g) => {
-              next = g;
-            })
-            .catch(() => {
-              console.error("Grant refresh failed", id, epoch);
-              retryAt = Date.now() + 5000 + Math.random() * 5000;
-            })
-            .finally(() => {
-              refresh = undefined;
-            });
+          !lease.active() ||
+          (process.env.GRANT_URL && Date.now() >= replicaEnv.expires - 15000)
+        )
+          break;
+        try {
+          if (!ready) {
+            const health = await fetch(
+              "http://10.77." + slot + ".2:8288/healthz",
+              { signal: AbortSignal.timeout(1000), redirect: "error" },
+            );
+            ready = health.ok;
+          }
+          if (!captured) {
+            await heartbeat();
+            if (ready) {
+              await unlink(pending);
+              captured = true;
+              acquired();
+              cells.get(id)!.serving = true;
+              await rm(retry, { force: true });
+            }
+          } else {
+            const sent = performance.now();
+            const result = await rpc("renew", { id, epoch, session });
+            if (result.epoch !== epoch) throw Error();
+            lease.renew(sent);
+          }
+          if (
+            process.env.GRANT_URL &&
+            Date.now() > replicaEnv.expires - 450000 &&
+            Date.now() > retryAt &&
+            !refresh &&
+            !next &&
+            !rotating
+          ) {
+            refresh = credentials(id, epoch, session)
+              .then((g) => {
+                next = g;
+              })
+              .catch(() => {
+                console.error("Grant refresh failed", id, epoch);
+                retryAt = Date.now() + 5000 + Math.random() * 5000;
+              })
+              .finally(() => {
+                refresh = undefined;
+              });
+          }
+          if (captured && !transition && !measuring) {
+            if (
+              (child &&
+                (cell.suspended ||
+                  (cell.hobby &&
+                    Date.now() - cell.last > 900000 &&
+                    idle(file)) ||
+                  (cell.desired &&
+                    cell.desired !== attempted &&
+                    Date.now() >= retryVersionAt &&
+                    !upgrading))) ||
+              (!child && !cell.suspended && (cell.wake || !cell.hobby))
+            ) {
+              transition = transitionTo()
+                .catch(() => {
+                  failed = true;
+                })
+                .finally(() => {
+                  transition = undefined;
+                });
+            } else if (child && Date.now() - lastSample > 60000) {
+              lastSample = Date.now();
+              measuring = true;
+              void networkBytes(slot)
+                .then(async (total) => {
+                  const delta = Math.max(0, total - bytes);
+                  bytes = total;
+                  await sample(
+                    file,
+                    id,
+                    epoch,
+                    delta,
+                    (b) => rpc("usage", b),
+                    pending + ".usage",
+                  );
+                })
+                .catch(() => console.error("Usage sample failed", id, epoch))
+                .finally(() => {
+                  measuring = false;
+                });
+            }
+          }
+          if (next && !rotating) {
+            const old = replica;
+            rotating = stopReplica(old)
+              .then(() => {
+                if (!lease.active() || cells.get(id)?.lease !== lease) return;
+                replicaEnv = next;
+                next = undefined;
+                replica = replicate();
+              })
+              .catch(() => {
+                rotationFailed = true;
+              })
+              .finally(() => {
+                rotating = undefined;
+              });
+          }
+        } catch {
+          /* Local lease expires independently. */
         }
-        if (next && !rotating) {
-          const old = replica;
-          rotating = stopReplica(old)
-            .then(() => {
-              if (!lease.active() || cells.get(id)?.lease !== lease) return;
-              replicaEnv = next;
-              next = undefined;
-              replica = replicate();
-            })
-            .catch(() => {
-              rotationFailed = true;
-            })
-            .finally(() => {
-              rotating = undefined;
-            });
-        }
-      } catch {
-        /* Local lease expires independently. */
+      }
+    } finally {
+      cells.delete(id);
+      const stopped = stopReplica(replica);
+      await transition;
+      while (cell.busy || measuring) await Bun.sleep(50);
+      safe = false;
+      await stop();
+      safe = true;
+      await stopped;
+      if (epoch > 1 && (await Bun.file(pending).exists())) {
+        await writeFile(
+          retry,
+          JSON.stringify([session, ...(await fingerprint())]),
+          { mode: 0o600, flush: true },
+        );
       }
     }
   } finally {
-    cells.delete(id);
-    const stopped = stopReplica(replica);
-    await Bun.spawn(["systemctl", "stop", unit], {
-      stdout: "ignore",
-      stderr: "ignore",
-    }).exited;
-    await stopped;
-    if (epoch > 1 && (await Bun.file(pending).exists())) {
-      await writeFile(
-        retry,
-        JSON.stringify([session, ...(await fingerprint())]),
-        { mode: 0o600, flush: true },
-      );
-    }
+    if (safe) await release();
   }
 }
 function leaseStillHeld(cell: Cell) {
@@ -508,8 +729,10 @@ if (import.meta.main && process.argv[2] === "stage") {
         return new Response(null, {
           headers: { "X-Vein-Cell-Epoch": String(epoch) },
         });
-      if (!cell.serving) return new Response(null, { status: 503 });
-      const sync = path === "/sync/" + id;
+
+      const inspect = path === "/inspect/" + id,
+        replay = path === "/replay/" + id;
+      const sync = path === "/sync/" + id || inspect || replay;
       if (
         req.method !== "POST" ||
         (!sync && path !== "/ingest/" + id) ||
@@ -519,57 +742,94 @@ if (import.meta.main && process.argv[2] === "stage") {
         return new Response(null, { status: 403 });
       if (req.headers.get("x-vein-cell-epoch") !== String(epoch))
         return new Response(null, { status: 421 });
-      const data = await req.arrayBuffer();
-      if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
-      if (
-        !sync &&
-        req.headers.get("x-vein-credential-version") !== String(cell.version)
-      )
-        return new Response(null, { status: 412 });
-      const seq = Number(req.headers.get("x-vein-journal-seq"));
-      const previous = Number(
-        req.headers.get("x-vein-journal-previous") ?? seq - 1,
-      );
-      const raw = new TextDecoder().decode(data);
-      const eventId = sync ? "" : JSON.parse(raw).id;
-      const bodyHash = await digest(raw);
-      if (!sync) {
-        if (!eventId || typeof eventId !== "string")
-          return new Response(null, { status: 400 });
-        const seen = receipt(
-          cell.file,
-          eventId,
-          bodyHash,
-          seq,
-          false,
-          previous,
-        );
-        if (seen !== "pending")
-          return new Response(null, {
-            status: seen === "conflict" ? 422 : 200,
-          });
+      if (!leaseStillHeld(cell) || slot !== cell.slot)
+        return new Response(null, { status: 503 });
+      cell.last = Date.now();
+      if (!cell.serving || cell.suspended) {
+        cell.wake = true;
+        return new Response(null, { status: 503 });
       }
-      if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
-      const r = await fetch(
-        "http://" + ip + ":8288" + (sync ? "/api/v1/apps/sync" : "/e/" + event),
-        {
-          method: "POST",
-          body: data,
-          headers: {
-            "content-type": "application/json",
-            "x-vein-cell-epoch": String(epoch),
-            ...(sync ? { authorization: "Bearer " + cell.admin } : {}),
+      cell.busy++;
+      try {
+        const data = await req.arrayBuffer();
+        if (inspect || replay) {
+          const { run } = JSON.parse(new TextDecoder().decode(data));
+          if (
+            !leaseStillHeld(cell) ||
+            typeof run !== "string" ||
+            !/^[\w-]{1,128}$/.test(run)
+          )
+            return new Response(null, { status: 400 });
+          const res = await fetch(
+            "http://" + ip + ":8288/v1/runs/" + run + (replay ? "/replay" : ""),
+            {
+              method: inspect ? "GET" : "POST",
+              headers: {
+                authorization: "Bearer " + cell.admin,
+                "x-vein-cell-epoch": String(epoch),
+              },
+              redirect: "error",
+              signal: AbortSignal.timeout(5000),
+            },
+          );
+          return new Response(await res.arrayBuffer(), { status: res.status });
+        }
+        if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
+        if (
+          !sync &&
+          req.headers.get("x-vein-credential-version") !== String(cell.version)
+        )
+          return new Response(null, { status: 412 });
+        const seq = Number(req.headers.get("x-vein-journal-seq"));
+        const previous = Number(
+          req.headers.get("x-vein-journal-previous") ?? seq - 1,
+        );
+        const raw = new TextDecoder().decode(data);
+        const eventId = sync ? "" : JSON.parse(raw).id;
+        const bodyHash = await digest(raw);
+        if (!sync) {
+          if (!eventId || typeof eventId !== "string")
+            return new Response(null, { status: 400 });
+          const seen = receipt(
+            cell.file,
+            eventId,
+            bodyHash,
+            seq,
+            false,
+            previous,
+          );
+          if (seen !== "pending")
+            return new Response(null, {
+              status: seen === "conflict" ? 422 : 200,
+            });
+        }
+        if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
+        const r = await fetch(
+          "http://" +
+            ip +
+            ":8288" +
+            (sync ? "/api/v1/apps/sync" : "/e/" + event),
+          {
+            method: "POST",
+            body: data,
+            headers: {
+              "content-type": "application/json",
+              "x-vein-cell-epoch": String(epoch),
+              ...(sync ? { authorization: "Bearer " + cell.admin } : {}),
+            },
+            redirect: "error",
+            signal: AbortSignal.timeout(sync ? 14000 : 2500),
           },
-          redirect: "error",
-          signal: AbortSignal.timeout(sync ? 14000 : 2500),
-        },
-      );
-      if (!sync && r.ok && leaseStillHeld(cell))
-        receipt(cell.file, eventId, bodyHash, seq, true, previous);
-      return new Response(null, { status: r.status });
+        );
+        if (!sync && r.ok && leaseStillHeld(cell))
+          receipt(cell.file, eventId, bodyHash, seq, true, previous);
+        return new Response(null, { status: r.status });
+      } finally {
+        cell.busy--;
+      }
     },
   });
-  const used = new Set<number>(),
+  const pool = new Slots(slots),
     started = new Set<string>();
   for (;;) {
     const assignments = await rpc("assignments", {}).catch(() => []);
@@ -578,22 +838,34 @@ if (import.meta.main && process.argv[2] === "stage") {
       epoch,
       staged_digest,
       credential_version,
+      hobby,
+      suspended,
+      desired_version,
     } of assignments) {
       const current = cells.get(tenant);
-      if (current?.epoch === epoch && current)
+      if (current?.epoch === epoch && current) {
         current.version = Math.max(current.version, credential_version);
+        if (current.suspended && !suspended) current.wake = true;
+        current.suspended = suspended;
+        current.hobby = hobby;
+        current.desired = desired_version;
+      }
+      if (suspended) continue;
       const key = prefix(tenant, epoch);
       if (
         started.has(key) ||
         cells.has(tenant) ||
-        (!process.env.GRANT_URL && !(JSON.parse(env("REPLICAS"))[key] ?? JSON.parse(env("REPLICAS"))["*"]))
+        (!process.env.GRANT_URL &&
+          !(
+            JSON.parse(env("REPLICAS"))[key] ?? JSON.parse(env("REPLICAS"))["*"]
+          ))
       )
         continue;
-      let slot = 1;
-      while (used.has(slot)) slot++;
-      if (slot > slots) break;
+      const allocation = uuid();
+      const slot = pool.take(allocation);
+      if (!slot) continue;
       started.add(key);
-      used.add(slot);
+
       let claimed = false;
       run(
         tenant,
@@ -602,11 +874,12 @@ if (import.meta.main && process.argv[2] === "stage") {
         () => {
           claimed = true;
         },
+        pool,
+        allocation,
         staged_digest,
       )
         .catch(() => console.error("Fenced", tenant, epoch))
         .finally(() => {
-          used.delete(slot);
           if (!claimed) started.delete(key);
         });
     }

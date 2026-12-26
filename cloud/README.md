@@ -1,4 +1,4 @@
-# Vein Cloud · Phase 1
+# Vein Cloud
 
 Design-partner implementation for **local durability and asynchronous recovery**. An operator or isolation controller triggers recovery. A journal acknowledgment covers the event payload only. Engine state after the latest recoverable transaction can be lost. Callback effects are at least once. Do not onboard production customers until the launch checks below pass.
 
@@ -10,23 +10,45 @@ From this directory, install with `bun install --frozen-lockfile`. Run `bun run 
 
 ## Management and trust boundaries
 
-Apply `control-plane/001.sql` and then `control-plane/002.sql` once to an empty Vein Cloud Postgres database in Ohio. Create one accounts row per approved organization with zero initial balance. Run `bun control-plane/server.ts` behind TLS on port 8080. Management requests are JSON POSTs with a high-entropy organization bearer token. No public registration, trial or automatic renewal is enabled.
+Apply `control-plane/001.sql`, `control-plane/002.sql` and `control-plane/005_billing_alerts.sql` in order once to an empty Vein Cloud Postgres database in Ohio. Create one accounts row per approved organization with zero initial balance. Run `bun control-plane/server.ts` behind TLS on port 8080. Management requests are JSON POSTs with a high-entropy organization bearer token. Registration is private. Existing accounts keep their prepaid terms until an owner selects a plan.
 
 | Route | Request and behavior |
 | --- | --- |
 | /overview | Empty object. Returns organization-scoped tenants, lease observations, last mirror reports, key identifiers and ledger history. |
 | /checkout | Integer cents of 2900, 5800 or 14500 and a UUID operation. Follow the returned hosted Checkout URL. |
 | /stripe | Raw Stripe webhook with Stripe-Signature. Only a paid USD session created by this service credits its owner, once per session. |
-| /provision | Name and UUID operation. Reuse the operation on retry. One transaction reserves $29, records the tenant, epoch and placement, and writes the audit entry. The response includes a signed initial route. |
+| /provision | Name and UUID operation. Reuse the operation on retry. One transaction reserves $29 for prepaid accounts or checks the available plan seats, records the tenant, epoch and placement, and writes the audit entry. The response includes a signed initial route. |
 | /issue and /revoke | Tenant id, plus keyId for revocation. Issuance reveals the event credential once. The journal raises its minimum version before revocation commits. Retry a failed revoke with the same keyId. |
 | /signing-key and /sync | Owner-only tenant id. Store the signing key in the SDK application's secret manager. Supply its public HTTPS url to sync. The private engine performs the signed ownership challenge. |
 
 Inject credentials through a secret manager. Do not put keys in URLs, shell history, OpenTofu state, images or logs. Disable request path capture for SDK event ingestion because the SDK sends an event key in the path. Suppress request and response bodies at every proxy.
 
 * Control requires POOL_SLOTS matching the primary host capacity, DATABASE_URL, independent ROOT_SECRET and ROUTE_SECRET, EDGE_TOKEN, OPERATOR_TOKEN, RETIREMENT_TOKEN, MIRROR_TOKEN, STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET. Use random values of at least 32 bytes. Keep ROOT_SECRET stable. It derives domain-separated tenant credentials. HOSTS maps placement names (iad and ohio) to trusted HTTPS agent origins. HOST_DIGESTS and ORG_DIGESTS map SHA-256 hex bearer digests to host names and account IDs respectively. Never reuse identities across roles.
-* Inject the Vein sandbox test secret from the vein-cloud Keychain service vein-cloud.stripe.secret_key. Stripe account identity is checked before accepting payments. Hosted Checkout requires no browser publishable key. Register only the Vein test webhook. Enable checkout.session.completed, checkout.session.async_payment_succeeded, charge.refunded, charge.dispute.created and charge.dispute.closed. A pending operation is recorded before Checkout. Signed refunds and disputes adjust the ledger, including negative balances after spending. Operators should reconcile unmatched webhook retries. A reservation is captured after the engine health check. An unclaimed reservation is released after 15 minutes without an active lease. Local mode simulates capture.
+* Inject the Vein sandbox test secret from the vein-cloud Keychain service vein-cloud.stripe.secret_key. Stripe account identity is checked before accepting payments. Hosted Checkout requires no browser publishable key. Register only the Vein test webhook. Enable checkout.session.completed, checkout.session.async_payment_succeeded, charge.refunded, charge.dispute.created, charge.dispute.funds_withdrawn and charge.dispute.closed. A pending operation is recorded before Checkout. Signed refunds and disputes adjust the ledger, including negative balances after spending. Operators should reconcile unmatched webhook retries. A reservation is captured after the engine health check. An unclaimed reservation is released after 15 minutes without an active lease. Local mode simulates capture.
 * Worker bindings are DIRECTORY, EDGE_TOKEN, ROUTE_SECRET and the SQLite JOURNAL namespace. Publish the edge and console via their respective Wrangler configs on fresh names only. The console keeps organization authentication in memory. Configure the control origin consistently in the Worker, console and CSP.
 * Send up to 64 events and 96 KiB per POST to /e/{eventKey}. Supply unique stable IDs, especially on retries. The optional X-Vein-Route carries the short-lived provisioning token. On directory failure, a previously verified cached route can authorize journal writes for up to 120 seconds after its normal 30-second lifetime, subject to the durable revocation floor. Delivery requires a fresh route. The journal is per tenant, keeps accepted events for replay and returns 202 after durable storage. A failed delivery stays pending. Monitor storage and replay backlog before raising traffic. Configure verified retention below.
+
+## Plans, alerts and exports
+
+Keep Stripe in the existing sandbox. Register additional events `checkout.session.expired`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`, `payment_intent.succeeded` and `payment_intent.canceled`. Configure the Customer Portal for payment methods and cancellation only. Subscription seats set an organization limit. Provisioning also checks physical capacity.
+
+| Organization request | Behavior |
+| --- | --- |
+| POST /plans | Replace settings with `soft` and `hard` monthly limits in USD cents (null disables each) and `autoTopup` (default false). Include `free: true` for one free cell on an unused account. |
+| POST /subscribe | Send UUID `operation`, `tier` and integer `cells`. Pro costs $29 per cell per month for up to 25 cells. Enterprise costs $99 per cell per month for up to 254. Follow the returned Checkout URL. |
+| POST /portal | Send an empty object for the hosted portal URL. A prepaid owner can set a default card before opting into automatic $29 refills. A hard cap is required. |
+| POST /provision | Optional `region` accepts iad/us-east, fra/eu-central or sin/ap-southeast. Default is iad. Add fra or sin to OpenTofu's `additional_pool_regions`, configure the resulting origins in HOSTS and issue distinct host identities. Keep equal slot limits. |
+| POST /alerts | Send tenant `id`, `env`, `kind` (run_failed, dlq, backup_stale or spend_cap), `channel` (slack, discord, pagerduty or webhook), `target` (HTTPS URL or PagerDuty routing key), and optional positive `threshold` (DLQ count or backup age in seconds). Use `remove: true` instead of target to delete. |
+| GET /metrics?id=UUID or /otlp?id=UUID | Use the organization bearer token. Scrape Prometheus text or collect OTLP/JSON for forwarding to a metrics receiver. Run and step totals are per environment. Cell-wide database size and network interface bytes appear under prod. |
+| POST /replica | Send tenant `id`, `bucket`, `region`, `endpoint`, `accessKeyId` and `secretAccessKey`. Use the regional AWS S3 HTTPS endpoint or the account R2 HTTPS endpoint with region auto. Use `remove: true` to stop future exports. |
+
+The hard cap checks the monthly seat commitment plus prepaid reservations in the UTC calendar month. Metered activity incurs no overage. The agent samples retained runs and completed step keys roughly once a minute with a read-only connection and a private checkpoint. A restored epoch starts with a new baseline. A run removed between samples may be missed. Network bytes include traffic on the cell interface. Manual credit purchases are separate. Pending refills reserve headroom until settled. Active subscriptions have a 24-hour renewal grace window, with immediate suspension for delinquency, cancellation, full refund or a disputed current invoice. Hibernation stops the free engine after 15 idle minutes without unfinished runs or cron entries. The supervisor retains the lease, storage and replica. A retried authenticated request wakes the cell.
+
+Store the returned alert signing key securely. Verify the hex HMAC-SHA256 in X-Vein-Signature over X-Vein-Timestamp, a literal dot and the exact body. Reject stale timestamps and deduplicate by notification ID. Run alerts link to the authenticated inspector, where replay requires an explicit click. Delivery retries may duplicate messages.
+
+For each BYO export, supervise `bun host-agent/upgrade.ts` separately with TENANT, EPOCH, DIRECTORY, a private CHECKPOINT database, read-only primary R2 settings as for mirror.ts and a dedicated random EXPORT_TOKEN. Map its SHA-256 digest to `tenantUUID:epoch` in control's EXPORT_DIGESTS JSON. Issue write-only customer credentials scoped to the tenant prefix. The exporter copies raw Litestream segments independently of managed backups. Rotate grants after promotion.
+
+Stage a verified, root-owned executable under `/usr/local/lib/vein/X.Y.Z/vein` in a trusted directory on each target host. Restrict rollouts to backward-compatible schemas. POST `/upgrade` with OPERATOR_TOKEN, tenant `id`, `epoch` and `version`. Monitor desired_version, engine_version and upgrade_ok in /overview before advancing across hosts. A host drains one cell at a time, saves a SQLite snapshot including committed WAL data, checks /healthz and restarts the previous binary on failure. Rollback preserves writes. Worker journal ingestion continues during the restart, while direct delivery, sync and execution can pause. Verify both versions, disk headroom, real sandbox renewals, provider delivery and recovery before production use.
 
 ## Pool and recovery drill
 

@@ -1,3 +1,5 @@
+import { Plans, replica, seal, open, region } from "./plans";
+import { Alerts } from "./alerts";
 import { Quorum } from "./quorum";
 import { local, catalog } from "./db";
 import { Service, isId, requireThat, uuid } from "./service";
@@ -48,6 +50,9 @@ const orgs = new Map<string, string>(
 const machines = new Map<string, string>(
   dev ? [] : Object.entries(JSON.parse(env("HOST_DIGESTS"))),
 );
+const exporters = new Map<string, string>(
+  dev ? [] : Object.entries(JSON.parse(process.env.EXPORT_DIGESTS ?? "{}")),
+);
 const edge = dev ? uuid() : env("EDGE_TOKEN");
 const mirrorToken = dev ? uuid() : env("MIRROR_TOKEN");
 const watermarkToken = dev ? uuid() : env("WATERMARK_TOKEN");
@@ -81,6 +86,13 @@ function billing() {
   }));
 }
 if (dev) await db.query("insert into accounts values('studio',5800)");
+const plans = new Plans(db),
+  alerts = new Alerts(service);
+if (!dev)
+  setInterval(
+    () => alerts.flush().catch(() => console.error("Alert sweep failed")),
+    15000,
+  );
 const projecting = new Set<string>();
 const json = Response.json;
 async function api(req: Request) {
@@ -99,21 +111,40 @@ async function api(req: Request) {
     );
   if (req.method === "GET" && path === "/healthz") return json({});
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
-  requireThat(req.method === "POST", 405);
+  const metrics = req.method === "GET" && ["/metrics", "/otlp"].includes(path);
+  requireThat(metrics || req.method === "POST", 405);
   if (path === "/stripe" && !dev) {
     await (
       await billing()
     ).fulfill(await req.text(), req.headers.get("stripe-signature") ?? "");
     return json({});
   }
-  requireThat(req.headers.get("content-type") === "application/json", 415);
+  if (!metrics)
+    requireThat(req.headers.get("content-type") === "application/json", 415);
   const bearer = req.headers.get("authorization") ?? "";
   const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : "";
   if (!dev && token.length < 32) throw new Response(null, { status: 401 });
   const hash = await digest(token);
+  const owner = dev ? "studio" : orgs.get(hash);
+  if (metrics) {
+    const id = new URL(req.url).searchParams.get("id") ?? "";
+    requireThat(owner, 401);
+    requireThat(isId(id), 400);
+    return alerts.metrics(owner, id, path === "/otlp");
+  }
   const b = (await req.json()) as any;
   requireThat(b && typeof b === "object", 400);
-  if (!["/overview", "/checkout", "/provision", "/assignments"].includes(path))
+  if (
+    ![
+      "/overview",
+      "/checkout",
+      "/provision",
+      "/assignments",
+      "/plans",
+      "/subscribe",
+      "/portal",
+    ].includes(path)
+  )
     requireThat(isId(b.id), 400);
   if (path === "/route" && hash === (await digest(edge)))
     return json({ token: await service.snapshot(b.id) });
@@ -226,7 +257,7 @@ async function api(req: Request) {
   if (host && path === "/assignments")
     return json(
       await db.query(
-        "select p.tenant,p.epoch,r.staged_digest,t.credential_version from cell_placement p join tenants t on t.id=p.tenant join epochs e using(tenant,epoch) left join recovery r on r.tenant=p.tenant and r.epoch=p.epoch-1 where e.host=$1 and not exists(select 1 from recovery old where old.tenant=p.tenant and old.epoch=p.epoch)",
+        "select p.tenant,p.epoch,p.desired_version,r.staged_digest,t.credential_version,coalesce(pl.tier='free',false) as hobby,coalesce(pl.tier in ('pro','enterprise') and (pl.paid_until<=now() or exists(select 1 from invoice_adjustments where invoice=pl.paid_invoice and (refunded or disputed))),false) as suspended from cell_placement p join tenants t on t.id=p.tenant left join plans pl on pl.owner=t.owner join epochs e using(tenant,epoch) left join recovery r on r.tenant=p.tenant and r.epoch=p.epoch-1 where e.host=$1 and not exists(select 1 from recovery old where old.tenant=p.tenant and old.epoch=p.epoch)",
         [host],
       ),
     );
@@ -245,21 +276,94 @@ async function api(req: Request) {
         b.pending,
       ),
     );
-  const owner = dev ? "studio" : orgs.get(hash);
+  if (host && path === "/usage") {
+    await alerts.report(host, b);
+    return json({});
+  }
+  if (host && path === "/upgrade-status") {
+    await db.query(
+      "update cell_placement p set engine_version=$4, upgrade_ok=$5 from epochs e where p.tenant=$1 and p.epoch=$2 and p.desired_version=$3 and e.tenant=p.tenant and e.epoch=p.epoch and e.host=$6",
+      [b.id, b.epoch, b.version, b.actual, b.ok, host],
+    );
+    return json({});
+  }
+  if (path === "/upgrade" && hash === (await digest(operator))) {
+    requireThat(
+      typeof b.version === "string" && /^\d+\.\d+\.\d+$/.test(b.version),
+      400,
+    );
+    requireThat(
+      (
+        await db.query(
+          "update cell_placement set desired_version=$3,upgrade_ok=null where tenant=$1 and epoch=$2 returning tenant",
+          [b.id, b.epoch, b.version],
+        )
+      ).length,
+    );
+    return json({});
+  }
+  if (
+    path === "/replica-target" &&
+    exporters.get(hash) === b.id + ":" + b.epoch
+  ) {
+    const [row] = await db.query(
+      "select ciphertext from replicas join cell_placement using(tenant) where tenant=$1 and epoch=$2",
+      [b.id, b.epoch],
+    );
+    return json(
+      row ? open(service.derive("replicas"), b.id, row.ciphertext) : null,
+    );
+  }
   requireThat(owner, 401);
   switch (path) {
+    case "/plans":
+      return json(await plans.configure(owner, b));
+    case "/subscribe":
+    case "/portal": {
+      requireThat(!dev, 503);
+      const { stripe } = await billing();
+      return json(
+        path === "/subscribe"
+          ? await plans.subscribe(stripe, owner, b)
+          : await plans.portal(stripe, owner),
+      );
+    }
+    case "/alerts":
+      return json(await alerts.rule(owner, b));
+    case "/replica": {
+      requireThat(
+        (
+          await db.query("select 1 from tenants where id=$1 and owner=$2", [
+            b.id,
+            owner,
+          ])
+        ).length,
+        404,
+      );
+      if (b.remove === true)
+        await db.query("delete from replicas where tenant=$1", [b.id]);
+      else
+        await db.query(
+          "insert into replicas values($1,$2) on conflict(tenant) do update set ciphertext=$2",
+          [b.id, seal(service.derive("replicas"), b.id, replica(b))],
+        );
+      return json({});
+    }
     case "/overview": {
       const [account] = await db.query(
-        "select balance from accounts where id=$1",
+        "select balance,coalesce(tier,'prepaid') tier,cells,soft,hard,auto_topup from accounts left join plans on owner=id where id=$1",
         [owner],
       );
       requireThat(account, 403);
       return json({
         ...account,
+        regions: ["iad", "fra", "sin"].filter((k) =>
+          Object.hasOwn(service.hosts, k),
+        ),
         dev,
         quorum: !!quorum,
         tenants: await db.query(
-          `select t.id,t.name,t.credential_version,p.epoch,e.host,p.backup_at,
+          `select t.id,t.name,t.credential_version,p.epoch,e.host,p.backup_at,p.engine_version,p.desired_version,p.upgrade_ok,
  coalesce(l.expires>clock_timestamp(),false) active from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) left join leases l using(tenant,epoch) where t.owner=$1 order by t.name`,
           [owner],
         ),
@@ -274,8 +378,31 @@ async function api(req: Request) {
       });
     }
     case "/provision":
-      return json(await service.provision(owner, b.name, b.operation));
+      requireThat(
+        isId(b.operation) && Object.hasOwn(service.hosts, region(b.region)),
+        400,
+      );
+      if (
+        !dev &&
+        (
+          await db.query(
+            "select 1 from plans where owner=$1 and auto_topup and not exists(select 1 from tenants where owner=$1 and operation=$2)",
+            [owner, b.operation],
+          )
+        ).length
+      ) {
+        requireThat(
+          typeof b.name === "string" && /^[\w -]{1,48}$/.test(b.name),
+          400,
+        );
+        await plans.refill((await billing()).stripe, owner, b.operation);
+      }
+      return json(
+        await service.provision(owner, b.name, b.operation, b.region),
+      );
     case "/signing-key":
+    case "/inspect":
+    case "/replay":
     case "/sync": {
       requireThat(isId(b.id), 400);
       const [cell] = await db.query(
@@ -289,6 +416,31 @@ async function api(req: Request) {
       );
       if (path === "/signing-key")
         return json({ signingKey: service.derive("signing:" + b.id) });
+      if (path !== "/sync") {
+        requireThat(
+          !dev &&
+            new URL(service.hosts[cell.host]).protocol === "https:" &&
+            typeof b.run === "string" &&
+            /^[\w-]{1,128}$/.test(b.run),
+          400,
+        );
+        const result = await fetch(
+          service.hosts[cell.host] + path + "/" + b.id,
+          {
+            method: "POST",
+            headers: {
+              authorization:
+                "Bearer " + service.derive("admin:" + cell.epoch + ":" + b.id),
+              "X-Vein-Cell-Epoch": String(cell.epoch),
+            },
+            body: JSON.stringify({ run: b.run }),
+            redirect: "error",
+            signal: AbortSignal.timeout(6000),
+          },
+        );
+        requireThat(result.ok, result.status);
+        return json(await result.json());
+      }
       requireThat(
         !dev &&
           typeof b.url === "string" &&
@@ -370,7 +522,7 @@ Bun.serve({
     for (const [k, v] of Object.entries({
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Headers": "Authorization, Content-Type",
-      "Access-Control-Allow-Methods": "POST",
+      "Access-Control-Allow-Methods": "GET, POST",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
     }))

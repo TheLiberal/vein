@@ -1,3 +1,4 @@
+import { Plans } from "./plans";
 import Stripe from "stripe";
 import { Service, requireThat, isId } from "./service";
 export const sandbox = "acct_1UpTw1EZjd1wk0xc";
@@ -19,10 +20,10 @@ export class Billing {
   async create(owner: string, cents: number, operation: string) {
     requireThat(isId(operation), 400);
     const [order] = await this.service.db.query(
-      "insert into checkout(owner,operation,cents) values($1,$2,$3) on conflict(owner,operation) do update set owner=excluded.owner returning cents,id",
+      "insert into checkout(owner,operation,cents) values($1,$2,$3) on conflict(owner,operation) do update set owner=excluded.owner returning cents,id,automatic",
       [owner, operation, cents],
     );
-    requireThat(order.cents === cents);
+    requireThat(!order.automatic && order.cents === cents);
     const url = "https://app.vein.run/";
     const session = await this.stripe.checkout.sessions.create(
       {
@@ -71,14 +72,88 @@ export class Billing {
       !event.livemode && (!event.account || event.account === sandbox),
       400,
     );
+    const plans = new Plans(this.service.db);
+    if (
+      event.type === "payment_intent.succeeded" ||
+      event.type === "payment_intent.canceled"
+    )
+      return plans.settle(event.data.object);
+    if (
+      event.type === "customer.subscription.updated" ||
+      event.type === "customer.subscription.deleted"
+    )
+      return plans.reconcile(this.stripe, undefined, event.data.object.id);
+    if (
+      event.type === "invoice.paid" ||
+      event.type === "invoice.payment_failed"
+    ) {
+      const sub = event.data.object.parent?.subscription_details?.subscription;
+      if (typeof sub === "string")
+        await plans.reconcile(this.stripe, undefined, sub);
+      return;
+    }
+    if (
+      event.type === "checkout.session.expired" ||
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded"
+    ) {
+      const session = event.data.object;
+      if (session.mode === "subscription")
+        return plans.reconcile(this.stripe, session);
+    }
     if (
       event.type === "charge.refunded" ||
       event.type === "charge.dispute.created" ||
+      event.type === "charge.dispute.funds_withdrawn" ||
       event.type === "charge.dispute.closed"
     ) {
       const charge = event.data.object;
+      // Inquiries have not withdrawn funds. They can later escalate to disputes.
+      if (
+        event.type !== "charge.refunded" &&
+        charge.status?.startsWith("warning_")
+      )
+        return;
       const intent = charge.payment_intent;
       requireThat(typeof intent === "string" && charge.currency === "usd", 400);
+      if (
+        !(
+          await this.service.db.query(
+            "select 1 from checkout where intent=$1",
+            [intent],
+          )
+        ).length
+      ) {
+        const payments = await this.stripe.invoicePayments.list({
+          payment: { type: "payment_intent", payment_intent: intent },
+          expand: ["data.invoice"],
+        });
+        const invoice = payments.data[0]?.invoice;
+        requireThat(
+          invoice &&
+            typeof invoice !== "string" &&
+            "parent" in invoice &&
+            invoice.parent?.subscription_details?.subscription,
+          503,
+        );
+        if (event.type === "charge.refunded" && !event.data.object.refunded)
+          return;
+        const closed = event.type === "charge.dispute.closed";
+        const refunded = event.type === "charge.refunded";
+        await this.service.db.query(
+          `insert into invoice_adjustments values($1,$2,$3,$4,$5)
+ on conflict(invoice,intent) do update set refunded=invoice_adjustments.refunded or excluded.refunded,
+ disputed=case when invoice_adjustments.resolved or excluded.refunded then invoice_adjustments.disputed else excluded.disputed end,resolved=invoice_adjustments.resolved or excluded.resolved`,
+          [
+            invoice.id,
+            intent,
+            refunded,
+            !refunded && (!closed || charge.status !== "won"),
+            closed,
+          ],
+        );
+        return;
+      }
       await this.service.db.transaction(async (q) => {
         const [row] = await q(
           "select * from checkout where intent=$1 for update",
@@ -95,7 +170,9 @@ export class Billing {
           "status" in charge &&
           charge.status === "won"
             ? 0
-            : event.type === "charge.dispute.created" && !row.closed
+            : (event.type === "charge.dispute.created" ||
+                  event.type === "charge.dispute.funds_withdrawn") &&
+                !row.closed
               ? charge.amount
               : event.type === "charge.dispute.closed"
                 ? charge.amount
@@ -139,7 +216,7 @@ export class Billing {
     );
     await this.service.db.transaction(async (q) => {
       const [row] = await q(
-        "update checkout set id=$1,intent=$2 where owner=$3 and operation=$4 and cents=$5 and (id is null or id=$1) and (intent is null or intent=$2) returning owner,cents",
+        "update checkout set id=$1,intent=$2 where owner=$3 and operation=$4 and cents=$5 and not automatic and (id is null or id=$1) and (intent is null or intent=$2) returning owner,cents",
         [
           s.id,
           s.payment_intent,

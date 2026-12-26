@@ -101,6 +101,36 @@ function render() {
   const { tenants, keys, balance, ledger } = state;
   const tenant = tenants.find((t) => t.id === selected) ?? tenants[0];
   selected = tenant?.id;
+  const run =
+    /^\/tenants\/([a-f0-9-]+)\/([\w-]+)\/runs\/([\w-]+)(?:\?replay=1)?$/.exec(
+      page,
+    );
+  if (run && tenants.some((t) => t.id === run[1])) {
+    const args = { id: run[1], run: run[3] };
+    view.innerHTML =
+      "<h1>Run inspector</h1><pre></pre><button disabled>Replay run</button>";
+    const output = view.querySelector("pre"),
+      button = view.querySelector("button");
+    api("inspect", args)
+      .then((data) => {
+        output.textContent = JSON.stringify(data, null, 2);
+        button.disabled = false;
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            output.textContent = JSON.stringify(
+              await api("replay", args),
+              null,
+              2,
+            );
+          } catch (e) {
+            report(e);
+          }
+        };
+      })
+      .catch(report);
+    return;
+  }
   const picker = tenant
     ? "<label>Tenant<select>" +
       tenants
@@ -231,11 +261,19 @@ function render() {
     $("#new").onclick = () =>
       modal(
         "New tenant",
-        '<label>Name<input name="name" required maxlength="48" pattern="[a-zA-Z0-9_ \\-]+" placeholder="Production"></label><p>Reserve $29 from your ' +
-          money(balance) +
-          " balance.</p>",
-        "Reserve $29",
-        (f, operation) => api("provision", { name: f.get("name"), operation }),
+        '<label>Name<input name="name" required maxlength="48" pattern="[a-zA-Z0-9_ \\-]+" placeholder="Production"></label><label>Region<select name="region">' +
+          state.regions.map((r) => "<option>" + r + "</option>").join("") +
+          "</select></label>" +
+          (state.tier === "prepaid"
+            ? "<p>Reserve $29 from your " + money(balance) + " balance.</p>"
+            : "<p>Uses one cell from your " + state.tier + " plan.</p>"),
+        state.tier === "prepaid" ? "Reserve $29" : "Create cell",
+        (f, operation) =>
+          api("provision", {
+            name: f.get("name"),
+            region: f.get("region"),
+            operation,
+          }),
       );
   }
   if ($("main select"))
