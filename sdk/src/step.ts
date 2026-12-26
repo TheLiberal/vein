@@ -115,10 +115,41 @@ function normalizeStepId(idOrOptions: StepIdOrOptions): { id: string; name: stri
   return { id: idOrOptions.id, name: idOrOptions.name ?? idOrOptions.id };
 }
 
+const unitMs = new Map<string, number>([
+  ["ms", 1], ["", 1],
+  ...["s", "sec", "secs", "second", "seconds"].map(u => [u, 1000] as const),
+  ...["m", "min", "mins", "minute", "minutes"].map(u => [u, 60000] as const),
+  ...["h", "hr", "hrs", "hour", "hours"].map(u => [u, 3600000] as const),
+  ...["d", "day", "days"].map(u => [u, 86400000] as const),
+  ...["w", "wk", "wks", "week", "weeks"].map(u => [u, 604800000] as const),
+]);
+
+function deadlineString(date: Date): string {
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 0 || date.getUTCFullYear() > 9999) {
+    throw new NonRetriableError("Invalid step deadline");
+  }
+  return new Date(date.getTime()).toISOString();
+}
+
 function durationToString(d: TimeStr | number | Date): string {
-  if (d instanceof Date) return d.toISOString();
-  if (typeof d === "number") return `${Math.max(0, Math.floor(d))}ms`;
-  return String(d);
+  if (d instanceof Date) return deadlineString(d);
+  if (typeof d === "number") {
+    if (!Number.isSafeInteger(Math.floor(d))) throw new NonRetriableError("Invalid step duration");
+    return `${Math.max(0, Math.floor(d))}ms`;
+  }
+  // Accept the engine's compound units and convert decimal segments to milliseconds.
+  if (typeof d !== "string") throw new NonRetriableError("Invalid step duration");
+  const text = d.trim();
+  const part = /([0-9]+(?:\.[0-9]+)?|\.[0-9]+)[ \t]*([a-z]*)[ \t]*/y;
+  let ms = 0;
+  while (part.lastIndex < text.length) {
+    const match = part.exec(text);
+    const scale = match && unitMs.get(match[2]);
+    if (!match || !scale || text[part.lastIndex] === ".") throw new NonRetriableError("Invalid step duration");
+    ms += Number(match[1]) * scale;
+  }
+  if (!text || !Number.isSafeInteger(Math.round(ms))) throw new NonRetriableError("Invalid step duration");
+  return /^\d+[a-z]+$/.test(text) ? text : `${Math.round(ms)}ms`;
 }
 
 function validEnvelope(entry: unknown): boolean {
@@ -414,12 +445,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const id = nextId(rawId);
       if (hasMemoized(id)) return replaySleep(id);
 
-      const iso =
-        time instanceof Date
-          ? time.toISOString()
-          : typeof time === "number"
-            ? new Date(time).toISOString()
-            : String(time);
+      const iso = deadlineString(time instanceof Date ? time : new Date(time));
 
       control({
         op: "Sleep",

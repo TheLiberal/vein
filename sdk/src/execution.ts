@@ -82,18 +82,22 @@ export async function executeTurn(
       controller.dispose();
       hooks.reverse();
       for (const hook of hooks) await cleanup("afterExecution", () => hook.afterExecution?.());
+      let json: string | undefined;
       if (!interrupt) {
         for (const hook of hooks) {
           const output = await hook.transformOutput?.({ result });
           if (output?.result) result = { ...result, ...output.result };
         }
-        for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result }));
+        // A serializer can fail after transformation. Notify completion hooks
+        // only once the wire outcome is known.
+        if (result.error === undefined) {
+          try { json = JSON.stringify(result.data) ?? "null"; }
+          catch (error) { result = { error: error ?? new Error("Result serialization failed") }; }
+        }
+        for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result: { ...result } }));
       }
       for (const hook of hooks) await cleanup("beforeResponse", () => hook.beforeResponse?.());
-      // Serialize once inside the turn's error boundary so HTTP and TestEngine
-      // observe the same top-level JSON and retry classification.
-      if (interrupt || result.error !== undefined) return { interrupt, result: { error: result.error } };
-      return { result: { json: JSON.stringify(result.data) ?? "null" } };
+      return { interrupt, result: { json, error: result.error } };
     } catch (error) {
       return { result: { error: error ?? new Error("Turn failed without an error") } };
     } finally {

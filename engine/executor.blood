@@ -211,9 +211,14 @@ priv fn parse_opcode(obj: std.json.Value, now: i64) -> StepOpcode {
                 .None => ""
             }
             let timeout = if opts.get_view("timeout").is_some() { op_string(opts, "timeout") } else { "1h" }
-            let ms = try { parse_duration_ms(timeout)? } catch { _ => return .Malformed("invalid event timeout") }
-            if now > 9223372036854775807 - ms { return .Malformed("event timeout overflow") }
-            .Wait { id, event, condition, expires: now + ms }
+            let expires = if timeout.contains("T") {
+                try { parse_iso8601_ms(timeout)? } catch { _ => return .Malformed("invalid event deadline") }
+            } else {
+                let ms = try { parse_duration_ms(timeout)? } catch { _ => return .Malformed("invalid event timeout") }
+                if now > 9223372036854775807 - ms { return .Malformed("event timeout overflow") }
+                now + ms
+            }
+            .Wait { id, event, condition, expires }
         }
         "InvokeFunction" => {
             let target = op_string(opts, "function_id")

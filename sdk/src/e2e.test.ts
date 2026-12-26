@@ -124,7 +124,7 @@ const invokeTimeoutFn = vein.createFunction(
   { id: "invoke-timeout", retries: 0 }, { event: "test/invoke-timeout" },
   async ({ step }) => {
     try {
-      await step.invoke("slow-child", { function: childFn, data: { slow: true }, timeout: "100ms" });
+      await step.invoke("slow-child", { function: childFn, data: { slow: true }, timeout: "0.1s" });
       return "unexpected success";
     } catch (error: any) {
       return [error.name, error.cause?.name, error.stepId];
@@ -138,7 +138,7 @@ const waitForEventFn = vein.createFunction(
   async ({ event, step }) => {
     const approval = await step.waitForEvent("await-approval", {
       event: "test/approved",
-      timeout: "10s",
+      timeout: new Date(Date.now() + 10000),
       if: "event.data.ticketId == async.data.ticketId",
     });
     return { approvedBy: approval?.data?.by ?? null };

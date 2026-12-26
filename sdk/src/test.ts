@@ -155,7 +155,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;
         return {
           result: result.json === undefined ? undefined : JSON.parse(result.json),
-          error: error === undefined || error instanceof Error ? error : new Error(describeError(error).message),
+          error: error === undefined || error instanceof Error ? error : Object.assign(new Error(), describeError(error)),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
       }

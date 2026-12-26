@@ -1456,3 +1456,51 @@ test("middleware output serializers retain terminal error classification", async
   expect(out.error?.message).toBe("terminal");
   expect(out.turns).toBe(1);
 });
+
+test("duration normalization and deadline validation match across HTTP and TestEngine", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const deadline = new Date("2031-02-03T04:05:06.789Z");
+  const task = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+    await step.invoke("child", { function: "child", timeout: "0.5s" });
+    await step.sleep("delay", "1m0.25s");
+    await step.waitForEvent("event", { event: "done", timeout: deadline });
+  });
+  const result = await new TestEngine({ function: task }).execute();
+  expect(result.opcodes.map(op => op.opts?.timeout ?? op.opts?.duration))
+    .toEqual(["500ms", "60250ms", deadline.toISOString()]);
+  const { POST } = serve({ client, functions: [task] });
+  const steps: Record<string, unknown> = {};
+  for (const op of result.opcodes) {
+    const response = await POST(post({ name: "go" }, steps));
+    expect(response.status).toBe(206);
+    expect((await response.json())[0].opts).toEqual(op.opts);
+    steps[op.id] = { data: null };
+  }
+  for (const timeout of ["bogus", "1.2.3s", Infinity, new Date(NaN)]) {
+    const invalid = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+      step.waitForEvent("wait", { event: "done", timeout }));
+    const response = await serve({ client, functions: [invalid] }).POST(post({ name: "go" }));
+    expect(response.status).toBe(400);
+    expect((await new TestEngine({ function: invalid }).execute()).error).toBeInstanceOf(NonRetriableError);
+  }
+});
+
+test("finished and TestEngine see structured serializer failures on every attempt", async () => {
+  const failure = { name: "UpstreamError", message: "bad", stack: "custom stack" };
+  const observations: unknown[] = [];
+  const client = new Inngest({ id: "app", isDev: true, middleware: [
+    new InngestMiddleware({ name: "observe", init: () => ({ onFunctionRun: () => ({
+      finished: ({ result }) => { observations.push(result.error); },
+    }) }) }),
+  ] });
+  const task = client.createFunction({ id: "task", retries: 1 }, { event: "go" }, () => ({
+    toJSON() { throw failure; },
+  }));
+  const response = await serve({ client, functions: [task] }).POST(post({ name: "go" }));
+  expect(response.status).toBe(500);
+  expect(await response.json()).toEqual(failure);
+  const out = await new TestEngine({ function: task }).execute();
+  expect(out.error).toBeInstanceOf(Error);
+  expect(out.error).toMatchObject(failure);
+  expect(observations).toEqual([failure, failure, failure]);
+});
