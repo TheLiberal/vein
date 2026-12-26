@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "vein-sdk",
+      "name": "@vein-dev/sdk",
       "devDependencies": {
         "@types/node": "22",
         "esbuild": "^0.28.2",

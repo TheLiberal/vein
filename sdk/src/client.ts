@@ -1,5 +1,6 @@
 import { wireEvents } from "./inputs.js";
 import { initializeMiddleware } from "./middleware.js";
+import { SDK_HEADER } from "./version.js";
 import { InngestFunction } from "./function.js";
 import type { InngestMiddleware } from "./middleware.js";
 import type {
@@ -196,7 +197,7 @@ export class Inngest<
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Inngest-SDK": "vein:v0.3.0",
+        "X-Inngest-SDK": SDK_HEADER,
         ...(this.env ? { "X-Inngest-Env": this.env } : {}),
       },
       body: JSON.stringify(payloads),

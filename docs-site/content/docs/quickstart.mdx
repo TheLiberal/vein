@@ -1,9 +1,11 @@
 ---
 title: Quickstart (Zero Blood Install)
-description: Install @vein-dev/sdk, boot the prebuilt Blood engine with npx @vein-dev/cli dev, and run your first multi-step durable function in 60 seconds.
+description: Install @vein-dev/sdk, boot the prebuilt Blood engine with the repository CLI, and run your first multi-step durable function in 60 seconds.
 ---
 
-You do **not** need the Blood compiler installed to use Vein. `@vein-dev/cli` automatically downloads the prebuilt native binary for your platform (`darwin/arm64`, `darwin/x86_64`, `linux/arm64`, `linux/x86_64`) from GitHub Releases and verifies its **SHA-256 checksum** against `checksums.txt` before executing it.
+You do **not** need the Blood compiler installed to use Vein. The repository CLI (0.4.2) automatically downloads the prebuilt native binary for your platform (`darwin/arm64`, `linux/arm64`, `linux/x86_64`) from GitHub Releases and verifies its **SHA-256 checksum** against `checksums.txt` before executing it.
+
+This guide uses the published SDK for local development. For production, follow the [source SDK and ownership proof instructions](/docs/migration-from-inngest#production-sdk).
 
 ## 1. Install the SDK
 
@@ -13,7 +15,7 @@ You can install `@vein-dev/sdk` directly, or alias it as `inngest` so all existi
 # Option A: Drop-in alias for existing Inngest projects (recommended)
 bun add inngest@npm:@vein-dev/sdk
 
-# Option B: Direct install for greenfield projects
+# Option B: Direct install (replace inngest imports below with @vein-dev/sdk)
 bun add @vein-dev/sdk
 ```
 
@@ -23,13 +25,16 @@ bun add @vein-dev/sdk
 
 ## 2. Start the Local Vein Engine
 
-Boot the local dev engine with `@vein-dev/cli`:
+The npm CLI 0.4.0 requires an existing engine. For automatic downloads, build the CLI from a Vein checkout. Run this in a separate terminal from your app:
 
 ```bash
-npx @vein-dev/cli dev --port 8288 --app http://localhost:3000/api/inngest
+git clone https://github.com/TheLiberal/vein.git
+cd vein
+(cd cli && bun install --frozen-lockfile && bun run build)
+node cli/dist/cli.js dev --port 8288
 ```
 
-On first run, the CLI caches the verified native binary in `~/.cache/vein/v0.4.1/vein` and starts:
+On first run, the CLI caches the verified native binary in `~/.cache/vein/v0.4.2/vein` and starts:
 
 - **Engine API & Event Ingest:** `http://127.0.0.1:8288`
 - **Built-in Dark Inspector UI:** `http://127.0.0.1:8288/`
@@ -43,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/install.sh | s
 
 ## 3. Define Your First Durable Function
 
-Create `src/vein/functions.ts` (or run `npx @vein-dev/cli init` to scaffold one):
+Create `src/vein/functions.ts` (or run `node /absolute/path/to/vein/cli/dist/cli.js init` to scaffold one):
 
 ```ts
 import { Inngest } from "inngest"; // resolved to @vein-dev/sdk via alias
@@ -120,18 +125,18 @@ INNGEST_BASE_URL=http://127.0.0.1:8288
 
 ## 5. Sync, Emit an Event, and Inspect the Trace
 
-Pull-sync your app (if you didn't pass `--app` to `vein dev`) and fire a test event:
+Start your Next.js app on port 3000 (for example, `bun run dev` in your app directory). Once the route is available, run the sync command below in a separate terminal. Verify that at least one function synced before sending an event. The engine only tries `--app` once at startup.
 
 ```bash
 # Pull-sync function definitions from your running app
-npx @vein-dev/cli sync http://localhost:3000/api/inngest
+node /absolute/path/to/vein/cli/dist/cli.js sync http://localhost:3000/api/inngest
 
 # Emit an event to trigger onboard-user
-npx @vein-dev/cli send app/user.created '{"userId":"u_123","orgId":"org_1","email":"ada@example.com"}'
+node /absolute/path/to/vein/cli/dist/cli.js send app/user.created '{"userId":"u_123","orgId":"org_1","email":"ada@example.com"}'
 
 # Check runs and inspect the memoized step trace
-npx @vein-dev/cli runs
-npx @vein-dev/cli inspect <runId>
+node /absolute/path/to/vein/cli/dist/cli.js runs
+node /absolute/path/to/vein/cli/dist/cli.js inspect <runId>
 ```
 
 Open **`http://127.0.0.1:8288/`** to view the built-in dark Inspector UI — live event stream, per-step memoized JSON outputs, sleeping/waiting timers, one-click run replay, and Dead-Letter Queue controls.
@@ -140,4 +145,4 @@ Open **`http://127.0.0.1:8288/`** to view the built-in dark Inspector UI — liv
 
 - Already using Inngest? Follow the [60-Second Migration Guide](/docs/migration-from-inngest).
 - Need private VPC workers with no inbound HTTP port? See [Persistent Workers (`connect()`)](/docs/sdk/encryption-and-connect).
-- Ready to deploy to production? Jump to [One-Click Deployment Guides](/docs/self-hosting/deploy).
+- Ready to deploy to production? Jump to [Deployment Guides](/docs/self-hosting/deploy).

@@ -7,10 +7,12 @@ The Vein monorepo includes **3 complete, runnable showcase apps** in `examples/`
 
 ## Prerequisites
 
-Start a local Vein engine in one terminal:
+Start each terminal in the Vein repository root. In the first terminal, build the local SDK and CLI with Bun, then start the engine with Node.js. Leave it running while you try the examples.
 
 ```bash
-npx @vein-dev/cli dev --port 8288
+(cd sdk && bun install --frozen-lockfile && bun run build)
+(cd cli && bun install --frozen-lockfile && bun run build)
+node cli/dist/cli.js dev --port 8288
 ```
 
 ---
@@ -62,10 +64,14 @@ export const deepResearch = vein.createFunction(
 ### Run It
 
 ```bash
-cd examples/ai-research-pipeline && bun run src/server.ts
+cd examples/ai-research-pipeline && bun install && bun run dev
+```
 
-# In another terminal: sync & trigger
-npx @vein-dev/cli sync http://127.0.0.1:4101/api/inngest
+In another terminal, from the repository root:
+
+```bash
+
+node cli/dist/cli.js sync http://127.0.0.1:4101/api/inngest
 curl -X POST http://127.0.0.1:4101/start \
   -H "Content-Type: application/json" \
   -d '{"topic":"Zero-GC Durable Execution"}'
@@ -123,12 +129,18 @@ export const deployApprovalWorkflow = vein.createFunction(
 ### Run It
 
 ```bash
-cd examples/human-in-the-loop-approvals && bun run src/server.ts
+cd examples/human-in-the-loop-approvals && bun install && bun run dev
+```
+
+In another terminal, from the repository root:
+
+```bash
 
 # Sync, request deploy, then approve (or abort)
-npx @vein-dev/cli sync http://127.0.0.1:4102/api/inngest
-npx @vein-dev/cli send deploy/requested '{"deployId":"dep_42","service":"api","commitSha":"a1b2c3","requester":"ada"}'
-npx @vein-dev/cli send deploy/decided '{"deployId":"dep_42","approved":true,"reviewer":"grace"}'
+node cli/dist/cli.js sync http://127.0.0.1:4102/api/inngest
+node cli/dist/cli.js send deploy/requested '{"deployId":"dep_42","service":"api","commitSha":"a1b2c3","requester":"ada"}'
+# Wait until the run shows WAITING in the Inspector at http://127.0.0.1:8288/
+node cli/dist/cli.js send deploy/decided '{"deployId":"dep_42","approved":true,"reviewer":"grace"}'
 ```
 
 ---
@@ -144,10 +156,15 @@ Demonstrates high-throughput multi-tenant Stripe webhook ingestion:
 ### Run It
 
 ```bash
-cd examples/webhook-fanout-engine && bun run src/server.ts
+cd examples/webhook-fanout-engine && bun install && bun run dev
+```
+
+In another terminal, from the repository root:
+
+```bash
 
 # Sync and fire duplicate/bursty webhooks
-npx @vein-dev/cli sync http://127.0.0.1:4103/api/inngest
-npx @vein-dev/cli send stripe/subscription.updated '{"tenantId":"t_9","plan":"scale","seats":25}'
-npx @vein-dev/cli send stripe/invoice.paid '{"invoiceId":"inv_1001","amountCents":9900,"email":"billing@acme.io"}'
+node cli/dist/cli.js sync http://127.0.0.1:4103/api/inngest
+node cli/dist/cli.js send stripe/subscription.updated '{"tenantId":"t_9","plan":"scale","seats":25}'
+node cli/dist/cli.js send stripe/invoice.paid '{"invoiceId":"inv_1001","amountCents":9900,"email":"billing@acme.io"}'
 ```

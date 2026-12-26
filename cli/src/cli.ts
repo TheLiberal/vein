@@ -1,61 +1,70 @@
 #!/usr/bin/env node
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, platform, arch } from "node:os";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { homedir, platform, arch, constants as osConstants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { releaseAsset, installBinary } from "./binary.js";
+import { apiJson, listPage, queryString } from "./http.js";
 import { runMcpStdioServer } from "./mcp.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CLI_VERSION = "0.4.2";
+function readCliVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf8"));
+    if (typeof pkg.version === "string" && pkg.version) return pkg.version;
+  } catch {}
+  return "0.4.2";
+}
+
+const CLI_VERSION = readCliVersion();
 const REPO = "TheLiberal/vein";
 const DEFAULT_URL = process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
 
-function adminHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
-  if (process.env.VEIN_ADMIN_TOKEN) {
-    headers["Authorization"] = `Bearer ${process.env.VEIN_ADMIN_TOKEN}`;
-  }
-  return headers;
-}
-
 function getFlag(args: string[], name: string, fallback?: string): string | undefined {
   const idx = args.indexOf(name);
-  if (idx !== -1 && idx + 1 < args.length) return args[idx + 1];
-  return fallback;
+  if (idx === -1) return fallback;
+  const value = args[idx + 1];
+  if (!value?.trim() || value.startsWith("--") || idx !== args.lastIndexOf(name)) {
+    throw new Error(`Expected a single value for ${name}`);
+  }
+  return value;
 }
 
 function hasFlag(args: string[], name: string): boolean {
   return args.includes(name);
 }
 
+function validateConfiguredBinary(): string | undefined {
+  if (process.env.VEIN_BIN === undefined) return undefined;
+  const configured = resolve(process.env.VEIN_BIN);
+  try {
+    if (!statSync(configured).isFile()) throw new Error("Not a file");
+    accessSync(configured, fsConstants.X_OK);
+  } catch {
+    throw new Error(`VEIN_BIN must point to an executable file: ${configured}`);
+  }
+  return configured;
+}
+
 async function ensureEngineBinary(): Promise<string> {
+  const configured = validateConfiguredBinary();
+  if (configured !== undefined) return configured;
   const cacheDir = join(homedir(), ".cache", "vein", `v${CLI_VERSION}`);
   const cachedBin = join(cacheDir, "vein");
   const candidates = [
-    process.env.VEIN_BIN,
     resolve(__dirname, "../../bin/vein"),
     resolve(__dirname, "../bin/vein"),
     cachedBin,
-    join(homedir(), ".local", "bin", "vein"),
-    "/usr/local/bin/vein",
   ].filter(Boolean) as string[];
   for (const c of candidates) {
-    if (existsSync(c)) return c;
+    if (existsSync(c) && realpathSync(c) !== realpathSync(process.argv[1]!)) return c;
   }
 
-  const osMap: Record<string, string> = { linux: "linux", darwin: "darwin" };
-  const archMap: Record<string, string> = { x64: "x86_64", arm64: "arm64" };
-  const osName = osMap[platform()];
-  const archName = archMap[arch()];
-  if (!osName || !archName) {
-    throw new Error(`No prebuilt Vein binary for ${platform()}/${arch()}. Set VEIN_BIN or build from source.`);
-  }
-
-  const asset = `vein-${osName}-${archName}.tar.gz`;
+  const asset = releaseAsset(platform(), arch());
   const base = `https://github.com/${REPO}/releases/download/v${CLI_VERSION}`;
-  console.error(`\x1b[31m●\x1b[0m Downloading Vein v${CLI_VERSION} (${osName}/${archName})...`);
+  console.error(`\x1b[31m●\x1b[0m Downloading Vein v${CLI_VERSION} (${platform()}/${arch()})...`);
   const [tarRes, sumRes] = await Promise.all([
     fetch(`${base}/${asset}`),
     fetch(`${base}/checksums.txt`),
@@ -76,11 +85,7 @@ async function ensureEngineBinary(): Promise<string> {
     throw new Error(`SHA-256 mismatch for ${asset}: expected ${expectedSha}, got ${actualSha}`);
   }
 
-  mkdirSync(cacheDir, { recursive: true });
-  const tarPath = join(cacheDir, asset);
-  writeFileSync(tarPath, tarBuf);
-  execFileSync("tar", ["-xzf", tarPath, "-C", cacheDir]);
-  chmodSync(cachedBin, 0o755);
+  installBinary(cacheDir, tarBuf);
   return cachedBin;
 }
 
@@ -90,7 +95,7 @@ function printHelp() {
 
   Usage:
     vein dev [--port 8288] [--db vein.db] [--app http://localhost:3000/api/inngest]
-    vein start [--port 8288] [--db /data/vein.db] [--signing-key KEY]
+    vein start [--port 8288] [--db /data/vein.db] (requires VEIN_SIGNING_KEY)
     vein mcp [--url http://127.0.0.1:8288]         Start MCP stdio server for AI agents
     vein status [--url URL]                         Show engine health & run metrics
     vein sync <appUrl> [--url URL]                  Pull-sync an app endpoint
@@ -122,178 +127,125 @@ async function main() {
   }
 
   if (cmd === "dev" || cmd === "start") {
-    const bin = await ensureEngineBinary();
+
     const port = getFlag(args, "--port", process.env.VEIN_PORT ?? "8288")!;
     const db = getFlag(args, "--db", process.env.VEIN_DB ?? (cmd === "dev" ? ".vein-dev.db" : "vein.db"))!;
     const pollMs = getFlag(args, "--poll-ms", process.env.VEIN_POLL_MS ?? "20")!;
-    const signingKey = getFlag(args, "--signing-key", process.env.VEIN_SIGNING_KEY ?? process.env.INNGEST_SIGNING_KEY ?? "signkey-test-vein")!;
+    validateConfiguredBinary();
+    const signingKey = getFlag(args, "--signing-key", process.env.VEIN_SIGNING_KEY || process.env.INNGEST_SIGNING_KEY);
+    // Match the engine's prefix removal before checking for default key material.
+    const material = signingKey?.trim().replace(/^signkey-(prod|test)-/, "").trim();
+    if (cmd === "start" && (!material || material === "vein")) {
+      throw new Error("Set a non-test VEIN_SIGNING_KEY for production, or use vein dev locally.");
+    }
+    const bin = await ensureEngineBinary();
     const appUrl = getFlag(args, "--app", process.env.VEIN_APP_URL);
-    const spawnArgs = ["--port", port, "--db", db, "--poll-ms", pollMs, "--signing-key", signingKey];
-    if (cmd === "start") spawnArgs.push("--sync-mode", "full");
+    const spawnArgs = ["--port", port, "--db", db, "--poll-ms", pollMs];
+    if (cmd === "start") spawnArgs.push("--prod", "--sync-mode", "full");
     if (appUrl) spawnArgs.push("--app-url", appUrl);
 
     console.error(`\x1b[31m●\x1b[0m Starting Vein (${cmd}) -> http://127.0.0.1:${port}`);
     console.error(`  Inspector UI : http://127.0.0.1:${port}/`);
     console.error(`  MCP Server   : vein mcp --url http://127.0.0.1:${port}`);
-    const child = spawn(bin, spawnArgs, { stdio: "inherit" });
-    child.on("exit", (code) => process.exit(code ?? 0));
+    const child = spawn(bin, spawnArgs, {
+      stdio: "inherit",
+      env: signingKey === undefined ? process.env : { ...process.env, VEIN_SIGNING_KEY: signingKey },
+    });
+    let forwarded: NodeJS.Signals | undefined;
+    function forward(signal: NodeJS.Signals) {
+      forwarded ??= signal;
+      child.kill(signal);
+    }
+    process.on("SIGINT", forward);
+    process.on("SIGTERM", forward);
+    child.once("error", (error) => {
+      console.error(error.message);
+      process.exitCode = 1;
+    });
+    child.once("close", (code, signal) => {
+      process.off("SIGINT", forward);
+      process.off("SIGTERM", forward);
+      const reason = signal ?? forwarded;
+      process.exitCode = reason ? 128 + osConstants.signals[reason] : (code ?? 1);
+    });
     return;
   }
+
+  const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+  const post = (path: string, body?: unknown) => apiJson(baseUrl + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const positional = () => {
+    if (!args[1]?.trim() || args[1].startsWith("--") || [".", ".."].includes(args[1])) {
+      throw new Error(`Missing or invalid argument for vein ${cmd}`);
+    }
+    return args[1];
+  };
 
   if (cmd === "status") {
-    const res = (await fetch(`${baseUrl}/health`).then((r) => r.json())) as any;
-    console.log(JSON.stringify(res, null, 2));
+    print(await apiJson(baseUrl + "/health"));
     return;
   }
-
   if (cmd === "sync") {
-    const appUrl = args[1];
-    if (!appUrl) {
-      console.error("Usage: vein sync <appUrl>");
-      process.exit(1);
-    }
-    const res = await fetch(`${baseUrl}/api/v1/apps/sync`, {
-      method: "POST",
-      headers: adminHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ url: appUrl }),
-    }).then((r) => r.json());
-    console.log(JSON.stringify(res, null, 2));
+    print(await post("/api/v1/apps/sync", { url: positional() }));
     return;
   }
-
   if (cmd === "send") {
-    const name = args[1];
-    if (!name) {
-      console.error("Usage: vein send <eventName> [jsonData]");
-      process.exit(1);
-    }
-    const rawData = args[2] && !args[2].startsWith("--") ? args[2] : "{}";
-    const id = getFlag(args, "--id");
-    const eventKey = process.env.VEIN_EVENT_KEY || process.env.INNGEST_EVENT_KEY || "cli";
-    const res = await fetch(`${baseUrl}/e/${encodeURIComponent(eventKey)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, data: JSON.parse(rawData), ...(id ? { id } : {}) }),
-    }).then((r) => r.json());
-    console.log(JSON.stringify(res, null, 2));
+    const data = args[2] && !args[2].startsWith("--") ? JSON.parse(args[2]) : {};
+    const key = process.env.VEIN_EVENT_KEY || process.env.INNGEST_EVENT_KEY || "cli";
+    print(await post(`/e/${encodeURIComponent(key)}`, { name: positional(), data, id: getFlag(args, "--id") }));
     return;
   }
-
   if (cmd === "functions") {
-    const resp = await fetch(`${baseUrl}/v1/functions`, { headers: adminHeaders() });
-    const res = (await resp.json()) as { data: any[] };
-    if (!resp.ok) {
-      console.log(JSON.stringify(res, null, 2));
-      process.exit(1);
-    }
+    const res = await apiJson(baseUrl + "/v1/functions");
     for (const f of res.data ?? []) {
       console.log(`${f.id.padEnd(42)} retries=${f.retries} triggers=${JSON.stringify(f.triggers)}`);
     }
     return;
   }
-
-  if (cmd === "runs") {
-    const status = getFlag(args, "--status");
-    const fn = getFlag(args, "--fn");
-    const limit = Number(getFlag(args, "--limit", "25"));
-    const resp = await fetch(`${baseUrl}/v1/runs`, { headers: adminHeaders() });
-    const res = (await resp.json()) as { data: any[] };
-    if (!resp.ok) {
-      console.log(JSON.stringify(res, null, 2));
-      process.exit(1);
+  if (cmd === "runs" || cmd === "events") {
+    const query = queryString({
+      limit: getFlag(args, "--limit", "25"),
+      cursor: getFlag(args, "--cursor"),
+      env: getFlag(args, "--env"),
+      ...(cmd === "runs" ? { status: getFlag(args, "--status"), functionId: getFlag(args, "--fn"), compact: "true" }
+        : { name: getFlag(args, "--name") }),
+    });
+    const res = await listPage(`${baseUrl}/v1/${cmd}?${query}`);
+    for (const r of res.data ?? []) {
+      console.log(cmd === "runs"
+        ? `${r.id}  ${r.status.padEnd(10)}  attempt=${r.attempt}/${r.maxAttempts}  ${r.functionId}`
+        : `${r.id}  ${r.name.padEnd(32)}  ${JSON.stringify(r.data)}`);
     }
-    let list = res.data ?? [];
-    if (status) list = list.filter((r) => r.status === status);
-    if (fn) list = list.filter((r) => r.functionId.includes(fn));
-    for (const r of list.slice(0, limit)) {
-      console.log(`${r.id}  ${r.status.padEnd(10)}  attempt=${r.attempt}/${r.maxAttempts}  ${r.functionId}`);
-    }
+    if (res.nextCursor) console.error(`Next page: --cursor ${res.nextCursor}`);
     return;
   }
-
   if (cmd === "inspect") {
-    const runId = args[1];
-    if (!runId) {
-      console.error("Usage: vein inspect <runId>");
-      process.exit(1);
-    }
-    const resp = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}`, {
-      headers: adminHeaders(),
-    });
-    const res = await resp.json();
-    console.log(JSON.stringify(res, null, 2));
-    if (!resp.ok) process.exit(1);
+    print(await apiJson(`${baseUrl}/v1/runs/${encodeURIComponent(positional())}`));
     return;
   }
-
-  if (cmd === "replay") {
-    if (hasFlag(args, "--failed")) {
-      const fn = getFlag(args, "--fn", "");
-      const env = getFlag(args, "--env", "");
-      const resp = await fetch(`${baseUrl}/v1/runs/replay-failed`, {
-        method: "POST",
-        headers: adminHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ functionId: fn, ...(env ? { env } : {}) }),
-      });
-      const res = await resp.json();
-      console.log(JSON.stringify(res, null, 2));
-      if (!resp.ok) process.exit(1);
-      return;
+  if (cmd === "replay" || cmd === "cancel") {
+    // Never let an unrecognized or missing scope become a global replay.
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i]!;
+      if (["--url", "--fn", "--env"].includes(arg)) {
+        getFlag(args, arg);
+        i++;
+      } else if (arg === "--failed" && cmd === "replay") {
+        continue;
+      } else if (i !== 1 || arg.startsWith("--") || hasFlag(args, "--failed") || hasFlag(args, "--fn")) {
+        throw new Error(`Invalid argument for vein ${cmd}: ${arg}`);
+      }
     }
-    const runId = args[1];
-    if (!runId) {
-      console.error("Usage: vein replay <runId> | vein replay --failed [--fn <id>] [--env <env>]");
-      process.exit(1);
-    }
-    const resp = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}/replay`, {
-      method: "POST",
-      headers: adminHeaders(),
-    });
-    const res = await resp.json();
-    console.log(JSON.stringify(res, null, 2));
-    if (!resp.ok) process.exit(1);
-    return;
-  }
-
-  if (cmd === "cancel") {
-    const fn = getFlag(args, "--fn");
-    if (fn) {
-      const env = getFlag(args, "--env", "");
-      const resp = await fetch(`${baseUrl}/v1/runs/cancel-fn`, {
-        method: "POST",
-        headers: adminHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ functionId: fn, ...(env ? { env } : {}) }),
-      });
-      const res = await resp.json();
-      console.log(JSON.stringify(res, null, 2));
-      if (!resp.ok) process.exit(1);
-      return;
-    }
-    const runId = args[1];
-    if (!runId) {
-      console.error("Usage: vein cancel <runId> | vein cancel --fn <id> [--env <env>]");
-      process.exit(1);
-    }
-    const resp = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}/cancel`, {
-      method: "POST",
-      headers: adminHeaders(),
-    });
-    const res = await resp.json();
-    console.log(JSON.stringify(res, null, 2));
-    if (!resp.ok) process.exit(1);
-    return;
-  }
-
-  if (cmd === "events") {
-    const limit = Number(getFlag(args, "--limit", "25"));
-    const resp = await fetch(`${baseUrl}/v1/events`, { headers: adminHeaders() });
-    const res = (await resp.json()) as { data: any[] };
-    if (!resp.ok) {
-      console.log(JSON.stringify(res, null, 2));
-      process.exit(1);
-    }
-    for (const e of (res.data ?? []).slice(0, limit)) {
-      console.log(`${e.id}  ${e.name.padEnd(32)}  ${JSON.stringify(e.data)}`);
+    const functionId = getFlag(args, "--fn");
+    if (cmd === "replay" ? hasFlag(args, "--failed") : !!functionId) {
+      const action = cmd === "replay" ? "replay-failed" : "cancel-fn";
+      print(await post(`/v1/bulk/${action}`, { functionId, env: getFlag(args, "--env") }));
+    } else {
+      if (hasFlag(args, "--env")) throw new Error("--env is supported only for bulk actions");
+      print(await post(`/v1/runs/${encodeURIComponent(positional())}/${cmd}`));
     }
     return;
   }
@@ -312,17 +264,18 @@ async function main() {
     let bin = "";
     try {
       bin = await ensureEngineBinary();
-    } catch {
-      bin = "not found (will auto-download on vein dev)";
+    } catch (error) {
+      console.error(String(error));
     }
     const binOk = existsSync(bin);
     let serverOk = false;
     try {
-      const r = await fetch(`${baseUrl}/health`);
-      serverOk = r.ok;
+      await apiJson(baseUrl + "/health");
+      serverOk = true;
     } catch {
       serverOk = false;
     }
+    if (!binOk || !serverOk) process.exitCode = 1;
     console.log(
       JSON.stringify(
         {
