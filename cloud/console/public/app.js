@@ -1,3 +1,4 @@
+import { inspectTenant, forget } from "./inspect.js";
 const $ = (s) => document.querySelector(s);
 const local = location.origin === "http://127.0.0.1:4317";
 const view = $("#view"),
@@ -26,8 +27,11 @@ async function api(path, body = {}) {
       {
         401: "Check your organization token.",
         402: "Top up your balance before provisioning.",
-        409: "That name is already in use.",
-        425: "Wait for the cell to become active before creating a key.",
+        409: path.startsWith("tenant/")
+          ? "State changed or operation unsupported for this run. Refresh and retry."
+          : "That name is already in use.",
+        413: "Request or result too large. Narrow the scope or reduce the payload.",
+        425: "This action needs a live cell. Local demo tenants have no engine.",
       }[res.status] ?? "Could not confirm the change. Refresh and retry.",
     );
   return res.json();
@@ -87,6 +91,8 @@ async function load() {
     render();
   } catch (e) {
     token = "";
+    state = undefined;
+    forget();
     if (!local) await load();
     report(e);
   }
@@ -117,7 +123,19 @@ function render() {
         .join("") +
       "</select></label>"
     : "<p>Create a tenant in Overview first.</p>";
-  if (page === "billing") {
+  if (["runs", "events", "functions", "dlq"].includes(page)) {
+    view.innerHTML =
+      '<div class="row"><h1></h1><div>' +
+      picker +
+      '</div></div><div id="inspector"></div>';
+    $("main h1").textContent = {
+      runs: "Runs",
+      events: "Events",
+      functions: "Functions & crons",
+      dlq: "Dead letters & bulk actions",
+    }[page];
+    if (tenant) inspectTenant($("#inspector"), page, tenant.id, api);
+  } else if (page === "billing") {
     view.innerHTML =
       '<h1>Billing</h1><article class="row"><div><p>Prepaid balance</p><h1>' +
       money(balance) +
@@ -240,6 +258,7 @@ function render() {
   }
   if ($("main select"))
     $("main select").onchange = (e) => {
+      forget();
       selected = e.target.value;
       render();
     };

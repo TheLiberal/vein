@@ -1,3 +1,4 @@
+import { tenantProxy } from "./proxy";
 import { Quorum } from "./quorum";
 import { local, catalog } from "./db";
 import { Service, isId, requireThat, uuid } from "./service";
@@ -88,7 +89,14 @@ async function api(req: Request) {
   if (
     dev &&
     req.method === "GET" &&
-    ["/", "/style.css", "/app.js", "/favicon.svg"].includes(path)
+    [
+      "/",
+      "/style.css",
+      "/app.js",
+      "/inspect.js",
+      "/payload.js",
+      "/favicon.svg",
+    ].includes(path)
   )
     return new Response(
       Bun.file(
@@ -111,6 +119,16 @@ async function api(req: Request) {
   const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : "";
   if (!dev && token.length < 32) throw new Response(null, { status: 401 });
   const hash = await digest(token);
+  if (path.startsWith("/tenant/")) {
+    const owner = orgs.get(hash);
+    requireThat(owner, dev ? 425 : 401);
+    return tenantProxy(
+      service,
+      owner,
+      path,
+      await req.json().catch(() => null),
+    );
+  }
   const b = (await req.json()) as any;
   requireThat(b && typeof b === "object", 400);
   if (!["/overview", "/checkout", "/provision", "/assignments"].includes(path))

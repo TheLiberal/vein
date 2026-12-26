@@ -1,3 +1,4 @@
+import { consoleRequest } from "./console";
 import { receipt } from "./receipts";
 import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
@@ -509,17 +510,22 @@ if (import.meta.main && process.argv[2] === "stage") {
           headers: { "X-Vein-Cell-Epoch": String(epoch) },
         });
       if (!cell.serving) return new Response(null, { status: 503 });
+      const inspect = path === "/console/" + id;
       const sync = path === "/sync/" + id;
       if (
         req.method !== "POST" ||
-        (!sync && path !== "/ingest/" + id) ||
+        (!inspect && !sync && path !== "/ingest/" + id) ||
         (await digest(req.headers.get("authorization") ?? "")) !==
-          (await digest("Bearer " + (sync ? cell.admin : cell.ingress)))
+          (await digest(
+            "Bearer " + (sync || inspect ? cell.admin : cell.ingress),
+          ))
       )
         return new Response(null, { status: 403 });
       if (req.headers.get("x-vein-cell-epoch") !== String(epoch))
         return new Response(null, { status: 421 });
       const data = await req.arrayBuffer();
+      if (inspect)
+        return consoleRequest(data, cell, () => leaseStillHeld(cell));
       if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
       if (
         !sync &&
