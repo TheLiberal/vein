@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "module": "preserve",
+    "target": "ES2022"
+  },
+  "files": ["schemas.ts"]
+}

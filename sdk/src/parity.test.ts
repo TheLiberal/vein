@@ -163,7 +163,7 @@ test("middleware retries failed init and slow step errors keep Retry-After", asy
   expect(count).toBe(2);
 });
 
-test("TestEngine commits successes across retries and fails terminal step errors", async () => {
+test("TestEngine commits successes across retries and replays terminal step errors", async () => {
   let successes = 0;
   const client = new Inngest({ id: "app" });
   const fn = client.createFunction({ id: "task", retries: 3 }, { event: "go" }, async ({ step, attempt }) => {
@@ -172,11 +172,11 @@ test("TestEngine commits successes across retries and fails terminal step errors
         if (!attempt) throw new Error("retry");
         throw new NonRetriableError("terminal");
       })]);
-    } catch { return "unexpected success"; }
+    } catch (error) { return (error as Error).message; }
   });
   const run = await new TestEngine({ function: fn }).execute();
-  expect(run.error?.message).toBe("terminal");
-  expect(run.turns).toBe(2);
+  expect(run.result).toBe("terminal");
+  expect(run.turns).toBe(3);
   expect(successes).toBe(1);
 });
 
@@ -505,7 +505,7 @@ test("encrypted replay keeps protocol StepError catchable and rejects malformed 
     const { POST } = serve({ client, functions: [fn] });
     const res = await POST(post(event, steps));
     expect(res.status).toBe(parallel ? 206 : 200);
-    if (!parallel) expect(await res.json()).toBe("StepError");
+    if (!parallel) expect(await res.json()).toBe("Error");
     expect((await POST(post(event, { a: { error: "bad" } }))).status).toBe(400);
     expect((await POST(post(event, { a: { data: {} } }))).status).toBe(400);
   }
@@ -958,11 +958,53 @@ test("terminal parallel failures take priority regardless of settlement order", 
   ]));
   const result = await new TestEngine({ function: fn }).execute();
   expect(result.error?.message).toBe("invalid");
-  expect(result.turns).toBe(1);
+  expect(result.turns).toBe(2);
   const response = await serve({ client, functions: [fn] }).POST(post({ name: "start" }));
-  expect(response.headers.get("x-inngest-no-retry")).toBe("true");
-  expect(response.headers.get("retry-after")).toBeNull();
-  expect((await response.json()).map((op: any) => op.id)).toEqual(["fatal", "second", "transient"]);
+  expect(response.headers.get("x-inngest-no-retry")).toBeNull();
+  expect(response.headers.get("retry-after")).toBe("60");
+  expect((await response.json()).map((op: any) => [op.id, !!op.replayError])).toEqual([["transient", false], ["fatal", true], ["second", true]]);
+});
+
+test("an uncaught replay error is terminal even after a sibling write starts", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task", retries: 2 }, { event: "go" }, ({ step }) => {
+    let written!: () => void;
+    const signal = new Promise<void>(resolve => { written = resolve; });
+    const error = step.run("failed", () => 0).catch(e => e);
+    return Promise.all([
+      step.run("write", async () => { written(); await Bun.sleep(20); return 42; }),
+      signal.then(async () => { throw await error; }),
+    ]);
+  });
+  const steps = { failed: { error: { name: "Error", message: "outage", __veinAttempt: 2 } } };
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }, steps));
+  expect(res.status).toBe(206);
+  expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+  const ops = await res.json();
+  expect(ops[0].error.failedStepIds).toEqual(["failed"]);
+  expect(ops[1].data).toBe(42);
+});
+
+test("a successful sibling retry leaves a fresh budget for recovery", async () => {
+  const client = new Inngest({ id: "app" });
+  const calls = { fatal: 0, transient: 0, fallback: 0 };
+  const fn = client.createFunction({ id: "task", retries: 1 }, { event: "go" }, async ({ step }) => {
+    const results = await Promise.allSettled([
+      step.run("fatal", () => { calls.fatal++; throw new NonRetriableError("stop"); }),
+      step.run("transient", () => {
+        if (++calls.transient === 1) throw new Error("retry");
+        return 42;
+      }),
+    ]);
+    if (results[0].status !== "rejected" || results[1].status !== "fulfilled") throw new Error("wrong settlement");
+    return step.run("fallback", () => {
+      if (++calls.fallback === 1) throw new Error("retry");
+      return "recovered";
+    });
+  });
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.result).toBe("recovered");
+  expect(calls).toEqual({ fatal: 1, transient: 2, fallback: 2 });
 });
 
 test("TestEngine snapshots wait and invoke mocks before initialization and writes", async () => {
@@ -1050,7 +1092,7 @@ test("cleanup errors cannot discard committed writes or terminal failures", asyn
   expect((await res.json()).map((op: any) => op.id)).toEqual(["terminal", "write"]);
   expect(logged).toHaveLength(2);
   const out = await new TestEngine({ function: fn }).execute();
-  expect(out.turns).toBe(1);
+  expect(out.turns).toBe(2);
   expect(out.steps.write).toEqual({ data: 2 });
   expect(out.error?.message).toBe("stop");
   expect(writes).toBe(2);
@@ -1111,7 +1153,7 @@ test("sendEvent and invoke keep JSON serialization and capture mutable payloads"
   expect(out.error).toBeUndefined();
   expect(out.sentEvents[0].data).toEqual({ amount: "USD 5", url: "https://example.org/path", nested: { key: 1 } });
   expect(out.opcodes.filter(op => op.op === "InvokeFunction").map(op => op.opts?.payload))
-    .toEqual([0, 1, 2].map(n => ({ data: { n }, user: { id: String(n) } })));
+    .toEqual([0, 1, 2].map(n => ({ returnFinishedEvent: true, data: { n }, user: { id: String(n) } })));
 });
 
 test("durable fetch keeps Bun proxy routing with captured headers and body", async () => {
@@ -1353,7 +1395,7 @@ test("child payload serialization uses original proxy receivers", async () => {
     step.invoke("child", { function: "child", data: value, user: value }));
   const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
   expect(res.status).toBe(206);
-  expect((await res.json())[0].opts.payload).toEqual({ data: { id: 42 }, user: { id: 42 } });
+  expect((await res.json())[0].opts.payload).toEqual({ returnFinishedEvent: true, data: { id: 42 }, user: { id: 42 } });
 });
 
 test("replacing a durable fetch body leaves the original request reusable", async () => {
@@ -1611,7 +1653,7 @@ test("started writes survive returned and thrown middleware errors without expos
   }
 });
 
-test("a caught parallel rejection cannot hide a started terminal step", async () => {
+test("a caught parallel rejection resumes only after started steps are committed", async () => {
   const client = new Inngest({ id: "app", isDev: true });
   const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
     let written!: () => void;
@@ -1631,9 +1673,9 @@ test("a caught parallel rejection cannot hide a started terminal step", async ()
   expect(ops[0].error.message).toBe("stop");
   expect(ops.find((op: any) => op.id === "write").data).toBe(42);
   const out = await new TestEngine({ function: fn }).execute();
-  expect(out.error?.message).toBe("stop");
+  expect(out.result).toBe("fallback");
   expect(out.steps.write).toEqual({ data: 42 });
-  expect(out.turns).toBe(1);
+  expect(out.turns).toBe(2);
 });
 
 test("successful fallback waits for started writes to commit before final replay", async () => {
@@ -1697,15 +1739,15 @@ test("malformed retry metadata cannot discard writes, terminal failures or compl
         continue;
       }
       expect(res.status).toBe(206);
-      expect(res.headers.get("x-inngest-no-retry")).toBe("true");
-      expect(res.headers.has("retry-after")).toBe(false);
-      expect((await res.json())[0].error.message).toBe("stop");
+      expect(res.headers.get("x-inngest-no-retry")).toBe(source === "step" ? null : "true");
+      expect(res.headers.has("retry-after")).toBe(source === "step");
+      expect((await res.json()).find((op: any) => op.id === "terminal").error.message).toBe("stop");
       const out = await new TestEngine({ function: fn }).execute();
       expect(out.steps.write).toEqual({ data: 2 });
       expect(out.error?.message).toBe("stop");
-      expect(out.turns).toBe(1);
+      expect(out.turns).toBe(source === "step" ? 2 : 1);
       expect(writes).toBe(2);
-      expect(finished).toBe(source === "middleware" ? 2 : 0);
+      expect(finished).toBe(source === "middleware" ? 2 : 1);
     }
   }
 });
@@ -1780,7 +1822,7 @@ test("changing error getters cannot corrupt a batch with a completed write", asy
   expect(res.status).toBe(206);
   const ops = await res.json();
   expect(ops[0].data).toBe(42);
-  expect(ops[1].error).toEqual({ name: "ProviderError", message: "Oops", stack: "trace" });
+  expect(ops[1].error).toEqual({ name: "ProviderError", message: "Oops", stack: "trace", __veinAttempt: 0 });
   const out = await new TestEngine({ function: fn }).execute();
   expect(out.steps.write).toEqual({ data: 42 });
   expect(out.error?.message).toBe("Oops");
@@ -1881,7 +1923,7 @@ test("invocation options and target method are read once before dispatch", async
   const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
   expect(res.status).toBe(206);
   expect((await res.json())[0].opts).toEqual({
-    function_id: "app-child", timeout: "15m", payload: { data: { order: 1 }, user: { id: 1 }, v: "1" },
+    function_id: "app-child", timeout: "15m", payload: { returnFinishedEvent: true, data: { order: 1 }, user: { id: 1 }, v: "1" },
   });
   expect([targets, methods, orders, users, versions, delays]).toEqual([1, 1, 1, 1, 1, 1]);
 });

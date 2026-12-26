@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
   describeError,
+  replayedStepIds,
   safeInstanceOf,
   readRetryAfter,
   isTerminalError,
@@ -157,6 +158,7 @@ export interface StepRunnerContext {
   runId?: string;
   replayCount?: number;
   legacyStepIds?: boolean;
+  finalAttempt?: boolean;
 }
 
 export interface StepCodec {
@@ -268,7 +270,17 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     }
     // Both consumers use the first failure. Prioritize the error that stops
     // retries, preserving registration order within each group.
-    const noRetry = terminalFailures.size > 0;
+    // A terminal step is memoized independently of retryable siblings.
+    // Handler failures have no durable await to resume.
+    if (handlerError === undefined) {
+      for (const op of opcodes) {
+        if (op.op === "StepError" && (ctx.finalAttempt || terminalFailures.has(op.id))) {
+          op.replayError = true;
+        }
+      }
+    }
+    const noRetry = terminalFailures.size > 0 && (handlerError !== undefined ||
+      !opcodes.some(op => op.op === "StepError" && !op.replayError));
     if (noRetry) {
       opcodes.sort((a, b) => Number(terminalFailures.has(b.id)) - Number(terminalFailures.has(a.id)));
     }
@@ -310,7 +322,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   }
 
   function recordFailure(id: string, name: string, err: unknown): StepOpcode {
-    if (isTerminalError(err)) {
+    if (isTerminalError(err) || (id === handlerFailureId && safeInstanceOf(err, StepError))) {
       terminalFailures.add(id);
     }
     const error = describeError(err);
@@ -350,6 +362,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   // duplicate IDs stable regardless of WebCrypto completion order.
   let replayQueue = Promise.resolve();
   let decoding = false;
+  // Promise.all exposes just one rejection. Track every exhausted error
+  // released together, so a bulk replay can retry the failed siblings.
+  let failedBatch: string[] = [];
   const decoders: Array<() => Promise<() => void>> = [];
   function replay<T>(decode: () => T | Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
@@ -375,6 +390,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
           const batch = decoders.splice(0);
           release.push(...await Promise.all(batch.map(run => run())));
         }
+        failedBatch = [];
         decoding = false;
         if (disposed) return;
         for (const complete of release) complete();
@@ -397,7 +413,16 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const cause = entry.error.__veinLegacyCause;
       throw new StepError(cause?.message ?? "Step failed", stepId, cause);
     }
-    throw new StepError(entry.error.message, stepId, entry.error);
+    const { __veinAttempt, ...cause } = entry.error;
+    const failure = new StepError(entry.error.message, stepId, cause);
+    if (Number.isInteger(__veinAttempt)) {
+      const group = decoding ? failedBatch : [];
+      group.push(id);
+      replayedStepIds.set(failure, group);
+    }
+    // Inngest preserves the original name while retaining instanceof StepError.
+    if (entry.error.name) failure.name = entry.error.name;
+    throw failure;
   }
 
   // v0.4.2 returned saved results directly from async step methods. Adding a
@@ -603,7 +628,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         name,
         opts: {
           function_id: fnId,
-          payload: JSON.parse(JSON.stringify({ data, user, v })),
+          payload: JSON.parse(JSON.stringify({ data, user, v, returnFinishedEvent: true })),
           ...(timeout !== undefined ? { timeout } : {}),
         },
       });

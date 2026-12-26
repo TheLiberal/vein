@@ -188,6 +188,11 @@ priv fn parse_opcode(obj: std.json.Value, now: i64) -> StepOpcode {
         if op_string(err, "name").is_empty() {
             return .StepError("{\"name\":\"Error\",\"message\":${json_quote(msg)}}")
         }
+        // New SDKs request a final replay so user code can catch StepError.
+        // Old clients expect the engine to terminate or retry the run directly.
+        if obj.get_view("replayError") is .Some(flag) {
+            if (flag.as_bool() ?? false) { return .Step { id, data: "{\"error\":$err}" } }
+        }
         return .StepError("$err")
     }
     if kind != "Sleep" && kind != "WaitForEvent" && kind != "InvokeFunction" { return .Unknown(kind) }
@@ -285,6 +290,7 @@ pub fn apply_run_response(
         let results: Vec<str> = []
         let control: Option<StepOpcode> = .None
         let failure: Option<str> = .None
+        let reset_attempt = false
         let invalid: Option<str> = .None
         // Settlement order is arbitrary. Collect every sibling result before choosing one transition.
         match parsed {
@@ -295,7 +301,15 @@ pub fn apply_run_response(
                 for i in 0..items.len() {
                     let op = parse_opcode(items[i], finish_ms)
                     match op {
-                        .Step { id, data } => { ids.push(id.clone()); results.push(data.clone()) }
+                        .Step { id, data } => {
+                            // Do not change retry accounting for older clients.
+                            if op_string(items[i], "op") == "StepError" { reset_attempt = true }
+                            if items[i].get_view("resetAttempt") is .Some(flag) {
+                                if (flag.as_bool() ?? false) { reset_attempt = true }
+                            }
+                            ids.push(id.clone())
+                            results.push(data.clone())
+                        }
                         .Unknown(name) => invalid = .Some("Unknown 206 opcode: $name")
                         .Malformed(reason) => invalid = .Some("Malformed 206 opcode: $reason")
                         // The SDK places terminal failures first. Retain the
@@ -323,7 +337,7 @@ pub fn apply_run_response(
             .Some(.Sleep { id, wake }) => (try st.sleep_run_with_steps(run.id, run.claim_gen, steps, id, wake)).is_ok()
             .Some(.Wait { id, event, condition, expires }) => (try st.wait_for_event_with_steps(run.id, run.claim_gen, steps, id, event, condition, expires, finish_ms)).is_ok()
             .Some(.Invoke { id, target, payload, deadline }) => (try st.invoke_child_with_steps(run.id, run.claim_gen, steps, id, target, payload, deadline, finish_ms)).is_ok()
-            _ => (try st.save_steps_and_requeue(run.id, run.claim_gen, steps, finish_ms)).is_ok()
+            _ => (try st.save_steps_and_requeue(run.id, run.claim_gen, steps, finish_ms, reset_attempt)).is_ok()
         }
     }
 

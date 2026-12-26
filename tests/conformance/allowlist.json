@@ -1,0 +1,8 @@
+{
+  "NonRetriableError": {
+    "oracle": "Error",
+    "vein": "NonRetriableError",
+    "reason": "Vein preserves the terminal error class on the wire and in onFailure, as asserted in sdk/src/e2e.test.ts.",
+    "sites": ["fatal", "child", "invoke-failure", "onFailure"]
+  }
+}

@@ -55,6 +55,7 @@ export interface StepOpcode {
   name: string;
   data?: unknown;
   opts?: Record<string, unknown>;
+  replayError?: boolean;
   error?: { name: string; message: string; stack?: string };
 }
 
@@ -87,7 +88,10 @@ export const internalEvents = {
   ScheduledTimer: "inngest/scheduled.timer",
 } as const;
 
-export function describeError(value: unknown): { name: string; message: string; stack?: string } {
+// Keep the storage ID private, including for repeated or escaped step names.
+export const replayedStepIds = new WeakMap<object, string[]>();
+
+export function describeError(value: unknown): { name: string; message: string; stack?: string; failedStepIds?: string[] } {
   try {
     const err = value as { message?: unknown; name?: unknown; stack?: unknown } | null;
     // Validate the same values we serialize, even for stateful getters.
@@ -96,7 +100,9 @@ export function describeError(value: unknown): { name: string; message: string; 
     const stack = err?.stack;
     const name = typeof rawName === "string" && rawName ? rawName : "Error";
     const message = typeof rawMessage === "string" ? rawMessage : String(value);
-    return { name, message: message || name, stack: typeof stack === "string" ? stack : undefined };
+    const failedStepIds = replayedStepIds.get(value as object);
+    return { name, message: message || name, stack: typeof stack === "string" ? stack : undefined,
+      ...(failedStepIds ? { failedStepIds } : {}) };
   } catch {
     return { name: "Error", message: "Unknown error" };
   }

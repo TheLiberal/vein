@@ -109,7 +109,7 @@ const summary = await step.invoke("summarize-architecture", {
 
 - The Blood engine creates a linked child run (`InvokeFunction` opcode), suspends the parent run with zero RAM, and wakes the parent with the child's serialized output (or error) as soon as the child completes.
 - An optional `timeout` limits how long the parent waits. At the deadline the parent receives a catchable `StepError` with `cause.name === "TimeoutError"`. The child keeps running and its eventual result cannot replace the timeout.
-- TypeScript infers the return type of `step.invoke` directly from the target `InngestFunction`'s handler return type.
+- If the child is cancelled, new invocations resolve with an `inngest/function.finished` event whose `data._inngest.status` is `"Cancelled"`. Check for that event before acting on the result. TypeScript infers the normal child return type and does not include this cancellation event. Invocations started by older SDKs keep their existing `CancelledError` behavior.
 
 ## `step.fetch` & `step.ai`
 
@@ -153,4 +153,8 @@ if (res.status === 429) {
 
 ### `StepError`
 
-A failed `step.run` retries the run within its retry budget. When the budget is exhausted or the step throws `NonRetriableError`, the engine fails the run. Use `onFailure` for compensation. An error envelope from a child invocation throws a catchable `StepError` with `stepId` and `cause`.
+Upgrade the engine before the SDK. Older engines cannot replay exhausted step errors and may retry terminal steps in a mixed parallel batch.
+
+When a step exhausts its retries or throws `NonRetriableError`, Vein saves the error and replays the handler. Catch `StepError` around the step to recover. An uncaught error fails the run and triggers any configured `onFailure` handler. A failed child invocation also throws `StepError`.
+
+Use `error instanceof StepError` to identify a step failure. Its `name` preserves the underlying error name. Inspect `stepId` and `cause` for details. A fallback step after a caught `step.run` failure gets a fresh retry budget. In a parallel batch, a terminal step does not consume a retryable sibling's remaining attempts.

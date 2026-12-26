@@ -1,0 +1,13 @@
+{
+  "name": "vein-conformance",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@vein-dev/sdk": "file:../../sdk",
+    "inngest": "3.54.2",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "test": "tsc && tsc -p tsconfig.vein.json && bun run.ts"
+  }
+}

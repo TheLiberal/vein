@@ -129,6 +129,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
       const steps = JSON.parse(JSON.stringify(memoized));
       const controller = createStepTurn({
         memoizedSteps: steps,
+        finalAttempt: attempt + 1 >= maxAttempts,
         appId: client.id,
         runId,
         replayCount: 0,
@@ -152,7 +153,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
       const { interrupt, result } = await executeTurn(this.opts.function, ctx, steps, controller);
       if (!interrupt) {
         const error = result.error;
-        if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;
+        if (error !== undefined && !isTerminalError(error) && !safeInstanceOf(error, StepError) && ++attempt < maxAttempts) continue;
         return {
           result: result.json === undefined ? undefined : JSON.parse(result.json),
           error: error === undefined || safeInstanceOf(error, Error) ? error : Object.assign(new Error(), describeError(error)),
@@ -161,8 +162,9 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
       }
 
       opcodes.push(...interrupt.opcodes);
-      const failure = interrupt.opcodes.find(op => op.op === "StepError");
+      const failure = interrupt.opcodes.find(op => op.op === "StepError" && !op.replayError);
       for (const op of interrupt.opcodes) {
+        if (op.replayError) memoized[op.id] = { error: op.error };
         if (op.op === "StepRun" || op.op === "Step") memoized[op.id] = { data: op.data };
       }
       if (failure) {
@@ -175,6 +177,8 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
       }
+
+      if (interrupt.opcodes.some(op => op.replayError || op.op === "StepRun")) attempt = 0;
 
       // Like the engine, commit at most one control operation after sibling successes.
       for (const op of interrupt.opcodes) {

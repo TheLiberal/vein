@@ -34,7 +34,9 @@ export async function executeTurn(
       name: failure?.name ?? "Error", stack: failure?.stack,
     });
   }
-  return _setCurrentAsyncCtx(ctx, async () => {
+  // Keep direct reads of middleware fields live without adding cycles to ctx.
+  const scope = Object.assign(Object.create(ctx), { app: client, execution: { ctx } });
+  return _setCurrentAsyncCtx(scope, async () => {
     const hooks: MiddlewareRunHooks[] = [];
     // Cleanup is observational. A failed hook or logger must never replace
     // settled opcodes, which may represent writes that already happened.

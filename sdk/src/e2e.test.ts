@@ -6,6 +6,7 @@ import {
   Inngest,
   InngestMiddleware,
   NonRetriableError,
+  RetryAfterError,
   serve,
 } from "./index.js";
 
@@ -249,7 +250,29 @@ async function waitFor<T>(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
+let repaired = false;
+let commits = 0;
+let executions = 0;
+let otherExecutions = 0;
+const replayFailed = vein.createFunction(
+  { id: "repair", retries: 1 }, { event: "test/repair" },
+  async ({ step }) => Promise.all([
+    step.run("saved", () => ++commits),
+    step.run("other", () => {
+      otherExecutions++;
+      if (!repaired) throw new RetryAfterError("also unavailable", "1s");
+      return "online";
+    }),
+    step.run("fault", () => {
+      executions++;
+      if (!repaired) throw new RetryAfterError("outage", "1s");
+      return "fixed";
+    }),
+  ]),
+);
+
 const registeredFunctions = [
+  replayFailed,
   multiStepFn,
   downstreamFn,
   childFn,
@@ -329,6 +352,26 @@ afterAll(() => {
 });
 
 describe("Vein Blood Engine + TypeScript SDK E2E", () => {
+  test("bulk replay retries exhausted parallel steps and preserves their successful sibling", async () => {
+    await vein.send({ name: "test/repair", data: {} });
+    const read = async (status: string) => {
+      const runs = await fetch(`${VEIN_URL}/v1/runs`).then(r => r.json());
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-repair" && r.status === status);
+    };
+    const failed = await waitFor(() => read("FAILED"));
+    expect(failed.attempt).toBe(1);
+    expect(executions).toBe(2);
+    repaired = true;
+    const response = await fetch(`${VEIN_URL}/v1/runs/replay-failed`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ functionId: "vein-e2e-repair", env: "prod" }),
+    });
+    expect((await response.json()).count).toBe(1);
+    const completed = await waitFor(() => read("COMPLETED"));
+    expect(completed.output).toEqual([1, "online", "fixed"]);
+    expect([commits, executions, otherExecutions]).toEqual([1, 3, 3]);
+  });
+
   test("health and built-in inspector UI work", async () => {
     const h = (await fetch(`${VEIN_URL}/health`).then((r) => r.json())) as any;
     expect(h.engine).toBe("vein");
@@ -387,7 +430,7 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
       const runs = await fetch(`${VEIN_URL}/v1/runs`).then(r => r.json());
       return runs.data.find((r: any) => r.functionId === "vein-e2e-invoke-timeout" && r.status === "COMPLETED");
     });
-    expect(run.output).toEqual(["StepError", "TimeoutError", "slow-child"]);
+    expect(run.output).toEqual(["TimeoutError", "TimeoutError", "slow-child"]);
   });
 
   test("step.waitForEvent suspends and wakes on matching CEL event", async () => {
