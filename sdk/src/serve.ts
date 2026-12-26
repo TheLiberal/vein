@@ -416,7 +416,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       return Response.json(payload, { status, headers });
     }
 
-    return new Response(JSON.stringify(resultBox.data) ?? "null", {
+    return new Response(resultBox.json, {
       status: 200,
       headers: {
         "Content-Type": "application/json",

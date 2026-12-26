@@ -1423,3 +1423,36 @@ test("TestEngine treats child mocks and final values as top-level JSON results",
     expect(out.result).toBeNull();
   }
 });
+
+test("failed final JSON serialization produces a structured HTTP and TestEngine error", async () => {
+  const cyclic: any = {};
+  cyclic.self = cyclic;
+  for (const value of [1n, cyclic, { toJSON() { throw new Error("serializer failed"); } }]) {
+    const client = new Inngest({ id: "app", isDev: true });
+    const fn = client.createFunction({ id: "task", retries: 1 }, { event: "go" }, () => value);
+    const response = await serve({ client, functions: [fn], streaming: "force" }).POST(post({ name: "go" }));
+    expect(response.status).toBe(500);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    const payload = await response.json();
+    expect(payload.message).toBeTruthy();
+    const out = await new TestEngine({ function: fn }).execute();
+    expect(out.error?.message).toBe(payload.message);
+    expect(out.turns).toBe(2);
+  }
+});
+
+test("middleware output serializers retain terminal error classification", async () => {
+  const client = new Inngest({ id: "app", isDev: true, middleware: [
+    new InngestMiddleware({ name: "output", init: () => ({ onFunctionRun: () => ({
+      transformOutput: () => ({ result: { data: { toJSON() { throw new NonRetriableError("terminal"); } } } }),
+    }) }) }),
+  ] });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, () => 1);
+  const response = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  expect(response.status).toBe(400);
+  expect(response.headers.get("x-inngest-no-retry")).toBe("true");
+  expect((await response.json()).message).toBe("terminal");
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.error?.message).toBe("terminal");
+  expect(out.turns).toBe(1);
+});

@@ -22,7 +22,7 @@ export async function executeTurn(
   controller: StepTurnController,
   reqArgs: readonly any[] = [],
   appId = fn.client.id
-): Promise<{ interrupt?: StepInterrupt; result: Result }> {
+): Promise<{ interrupt?: StepInterrupt; result: { json?: string; error?: unknown } }> {
   const client = fn.client;
   let handler = fn.fn;
   const event = ctx.event;
@@ -90,9 +90,12 @@ export async function executeTurn(
         for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result }));
       }
       for (const hook of hooks) await cleanup("beforeResponse", () => hook.beforeResponse?.());
-      return { interrupt, result };
+      // Serialize once inside the turn's error boundary so HTTP and TestEngine
+      // observe the same top-level JSON and retry classification.
+      if (interrupt || result.error !== undefined) return { interrupt, result: { error: result.error } };
+      return { result: { json: JSON.stringify(result.data) ?? "null" } };
     } catch (error) {
-      return { result: { error: error ?? new Error("Middleware failed") } };
+      return { result: { error: error ?? new Error("Turn failed without an error") } };
     } finally {
       controller.dispose();
     }

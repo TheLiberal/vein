@@ -151,15 +151,10 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
 
       const { interrupt, result } = await executeTurn(this.opts.function, ctx, steps, controller);
       if (!interrupt) {
-        let error = result.error;
-        let output;
-        if (error === undefined) {
-          try { output = wireResult(result.data); }
-          catch (cause) { error = cause; }
-        }
+        const error = result.error;
         if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;
         return {
-          result: output,
+          result: result.json === undefined ? undefined : JSON.parse(result.json),
           error: error === undefined || error instanceof Error ? error : new Error(describeError(error).message),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
