@@ -4,7 +4,7 @@
 import { executeTurn, validEventBatch } from "./execution.js";
 import { internalEvents, describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
-import { createStepTurn, validStepMap } from "./step.js";
+import { createStepTurn, isRecord, validStepMap } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
 
 export interface TestEngineOptions<TFn extends InngestFunction<any, any> = InngestFunction<any, any>> {
@@ -80,13 +80,26 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
 
     // Validate the wire representation too. JSON can omit fields or replace
     // values through toJSON before the first middleware hook sees them.
+    const waits = this.opts.waitForEventMocks === undefined ? {} : this.opts.waitForEventMocks;
+    const invokes = this.opts.invokeMocks === undefined ? {} : this.opts.invokeMocks;
+    if (!isRecord(waits) || !isRecord(invokes)) return invalid("Invalid mock map");
+    let waitMocks: Record<string, EventPayload | null>;
+    let invokeMocks: Record<string, unknown>;
     let inputs: string;
     let snapshot: { event: EventPayload; events: EventPayload[]; steps: Record<string, any> };
     try {
+      waitMocks = JSON.parse(JSON.stringify(waits));
+      invokeMocks = JSON.parse(JSON.stringify(invokes));
       inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });
       snapshot = { ...JSON.parse(inputs), steps: JSON.parse(JSON.stringify(fixtures)) };
     } catch {
       return invalid("Fixtures must be JSON serializable");
+    }
+    if (!isRecord(waitMocks) || !isRecord(invokeMocks) ||
+        Object.keys(waits).some(key => !Object.hasOwn(waitMocks, key)) ||
+        Object.keys(invokes).some(key => !Object.hasOwn(invokeMocks, key)) ||
+        Object.values(waitMocks).some(event => event !== null && typeof event?.name !== "string")) {
+      return invalid("Invalid mock map");
     }
     if (typeof snapshot.event?.name !== "string" || !validEventBatch(snapshot.events) ||
         !snapshot.events.length) return invalid("Invalid event batch");
@@ -162,13 +175,11 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
           memoized[op.id] = { data: null };
         } else if (op.op === "WaitForEvent") {
           const evKey = op.opts?.event ? String(op.opts.event) : undefined;
-          const mock =
-            this.opts.waitForEventMocks?.[op.id] ??
-            (evKey ? this.opts.waitForEventMocks?.[evKey] : undefined) ??
-            null;
+          const mock = Object.hasOwn(waitMocks, op.id) ? waitMocks[op.id]
+            : evKey && Object.hasOwn(waitMocks, evKey) ? waitMocks[evKey] : null;
           memoized[op.id] = { data: mock };
         } else if (op.op === "InvokeFunction") {
-          const mock = this.opts.invokeMocks?.[op.id] ?? null;
+          const mock = Object.hasOwn(invokeMocks, op.id) ? invokeMocks[op.id] : null;
           memoized[op.id] = { data: mock };
         } else continue;
         break;

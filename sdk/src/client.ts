@@ -7,7 +7,6 @@ import type {
   EventPayload,
   EventsFromRecord,
   FailureEventArgs,
-  FailureEventPayload,
   FunctionOptions,
   Logger,
   MergeCtx,
@@ -117,13 +116,13 @@ export class Inngest<
     TFailureHandler extends (
       ctx: Omit<
         MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>,
-        "event"
+        "event" | "events"
       > &
         FailureEventArgs<TriggerEvent<TTrigger, TEvents>>
     ) => any = (
       ctx: Omit<
         MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>,
-        "event"
+        "event" | "events"
       > &
         FailureEventArgs<TriggerEvent<TTrigger, TEvents>>
     ) => any,

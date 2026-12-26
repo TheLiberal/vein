@@ -158,7 +158,10 @@ const nonRetriableFn = vein.createFunction(
   { event: "test/fatal" },
   async ({ event, step }) => {
     if (event.data.insideStep) {
-      return step.run("fatal", () => { throw new NonRetriableError("Step failed"); });
+      return Promise.all([
+        step.run("fatal", () => { throw new NonRetriableError("Step failed"); }),
+        step.run("transient", () => { throw new Error("Network failed"); }),
+      ]);
     }
     await Bun.sleep(45);
     throw new NonRetriableError("Invalid input — do not retry");

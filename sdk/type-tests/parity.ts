@@ -58,3 +58,13 @@ client.createFunction({ id: "branded" }, { event: "created" }, async ({ step }) 
   const amount: number = saved.amount;
   return { id, amount };
 });
+
+client.createFunction({
+  id: "compensate",
+  onFailure: ({ events }) => {
+    const id: string = events[0].data.event.data.id;
+    // @ts-expect-error failure notifications nest the original payload
+    events[0].data.id;
+    return id;
+  },
+}, { event: "created" }, () => 1);

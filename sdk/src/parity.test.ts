@@ -934,3 +934,43 @@ test("failure notifications have a separate two-attempt budget", async () => {
     else expect(result.result).toBe("recovered");
   }
 });
+
+test("terminal parallel failures take priority regardless of settlement order", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => Promise.all([
+    step.run("transient", () => { throw new RetryAfterError("network", "1m"); }),
+    step.run("fatal", async () => { await Bun.sleep(5); throw new NonRetriableError("invalid"); }),
+    step.run("second", () => { throw new NonRetriableError("second"); }),
+  ]));
+  const result = await new TestEngine({ function: fn }).execute();
+  expect(result.error?.message).toBe("invalid");
+  expect(result.turns).toBe(1);
+  const response = await serve({ client, functions: [fn] }).POST(post({ name: "start" }));
+  expect(response.headers.get("x-inngest-no-retry")).toBe("true");
+  expect(response.headers.get("retry-after")).toBeNull();
+  expect((await response.json()).map((op: any) => op.id)).toEqual(["fatal", "second", "transient"]);
+});
+
+test("TestEngine snapshots wait and invoke mocks before initialization and writes", async () => {
+  let calls = 0;
+  const client = new Inngest({ id: "app", middleware: [
+    new InngestMiddleware({ name: "observe", init: () => { calls++; return {}; } }),
+  ] });
+  const mocks = { invokeMocks: { child: { value: 1 } }, waitForEventMocks: { wait: { name: "go", data: 2 } } };
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+    await step.run("write", () => {
+      calls++;
+      mocks.invokeMocks.child.value++;
+      mocks.waitForEventMocks.wait.data++;
+    });
+    const child = await step.invoke("child", { function: "child" });
+    const event = await step.waitForEvent("wait", { event: "go", timeout: "1m" });
+    return [child, event?.data];
+  });
+  for (const invalid of [{ invokeMocks: { child: 1n } }, { waitForEventMocks: { wait: { name: "go", data: 1n } } }]) {
+    const out = await new TestEngine({ function: fn, ...invalid }).execute();
+    expect(out.error).toBeInstanceOf(NonRetriableError);
+    expect(calls).toBe(0);
+  }
+  expect((await new TestEngine({ function: fn, ...mocks }).execute()).result).toEqual([{ value: 1 }, 2]);
+});

@@ -23,7 +23,7 @@ for (const name of readdirSync("dist/cjs").filter(name => name.endsWith(".cjs"))
   // Point ESM types at the same declarations, including class-private members.
   const moduleName = "./cjs/" + name;
   const declarations = [`export * from "${moduleName}";`];
-  if (exports.includes("default")) declarations.push(`export { default } from "${moduleName}";`);
+  if (name === "fastify.cjs") declarations.push(`export { fastifyPlugin as default } from "${moduleName}";`);
   writeFileSync("dist/" + name.replace(/\.cjs$/, ".d.ts"), declarations.join("\n") + "\n");
   // Share class identity and the middleware cache. Keep modules importing Node
   // built-ins as native ESM so bundlers never synthesize a dynamic require.

@@ -101,6 +101,7 @@ export interface FailureEventArgs<
   TEvent extends EventPayload = EventPayload,
 > {
   event: FailureEventPayload<TEvent>;
+  events: [FailureEventPayload<TEvent>, ...FailureEventPayload<TEvent>[]];
   error: Error;
 }
 

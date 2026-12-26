@@ -276,7 +276,9 @@ pub fn apply_run_response(
                         .Step { id, data } => pending.steps_json = merge_step_json(pending.steps_json.clone(), id, data)
                         .Unknown(name) => invalid = .Some("Unknown 206 opcode: $name")
                         .Malformed(reason) => invalid = .Some("Malformed 206 opcode: $reason")
-                        .StepError(msg) => failure = .Some(msg.clone())
+                        // The SDK places terminal failures first. Retain the
+                        // first failure while still committing every success.
+                        .StepError(msg) => { if failure.is_none() { failure = .Some(msg.clone()) } }
                         _ => { if control.is_none() { control = .Some(op.clone()) } }
                     }
                 }

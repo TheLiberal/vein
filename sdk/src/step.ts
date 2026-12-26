@@ -55,7 +55,7 @@ function durationToString(d: TimeStr | number | Date): string {
   return String(d);
 }
 
-function isRecord(value: unknown): value is Record<string, any> {
+export function isRecord(value: unknown): value is Record<string, any> {
   if (value === null || typeof value !== "object") return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
@@ -113,10 +113,9 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
 
 function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnController {
   const seenCounts = new Map<string, number>();
-  const pendingOpcodes: StepOpcode[] = [];
-  const pendingTasks: Array<() => Promise<void>> = [];
+  const pendingTasks: Array<() => Promise<StepOpcode>> = [];
   let batchClosed = false;
-  let noRetry = false;
+  const terminalFailures = new Set<string>();
   let retryAfter: string | undefined;
   let flushScheduled = false;
   let disposed = false;
@@ -158,16 +157,22 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     if (disposed) return;
     // Fresh callbacks can unlock more ready work on replay. Only block
     // on a sleep, wait or child once all runnable branches have drained.
-    if (pendingControl && !pendingTasks.length) pendingOpcodes.push(pendingControl);
-    if (!pendingTasks.length && !pendingOpcodes.length) {
+    if (!pendingTasks.length && !pendingControl) {
       flushScheduled = false;
       return;
     }
-    await Promise.all(pendingTasks.map(task => task()));
-    if (!disposed && pendingOpcodes.length > 0) {
-      disposed = true;
-      resolveTurn(new StepInterrupt(pendingOpcodes, noRetry, retryAfter));
+    const opcodes = pendingTasks.length
+      ? await Promise.all(pendingTasks.map(task => task()))
+      : [pendingControl!];
+    if (disposed) return;
+    // Both consumers use the first failure. Prioritize the error that stops
+    // retries, preserving registration order within each group.
+    const noRetry = terminalFailures.size > 0;
+    if (noRetry) {
+      opcodes.sort((a, b) => Number(terminalFailures.has(b.id)) - Number(terminalFailures.has(a.id)));
     }
+    disposed = true;
+    resolveTurn(new StepInterrupt(opcodes, noRetry, noRetry ? undefined : retryAfter));
   }
 
   function control(op: StepOpcode) {
@@ -192,7 +197,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     });
   }
 
-  function enqueue(task: () => Promise<void>) {
+  function enqueue(task: () => Promise<StepOpcode>) {
     // Only execute the first wave of fresh callbacks. A branch whose prerequisite
     // succeeded on a previous attempt must not claim the next occurrence before
     // a sibling has retried its failed prerequisite.
@@ -202,16 +207,16 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     scheduleFlush();
   }
 
-  function recordFailure(id: string, name: string, err: unknown) {
+  function recordFailure(id: string, name: string, err: unknown): StepOpcode {
     if (isTerminalError(err)) {
-      noRetry = true;
+      terminalFailures.add(id);
     }
     if (err instanceof RetryAfterError || (err instanceof Error && err.name === "RetryAfterError")) {
       const delay = formatRetryAfterSeconds((err as RetryAfterError).retryAfter ?? "60s");
       if (!retryAfter || Number(delay) > Number(retryAfter)) retryAfter = delay;
     }
     const error = describeError(err);
-    pendingOpcodes.push({ op: "StepError", id, name, error });
+    return { op: "StepError", id, name, error };
   }
 
   let fetchCount = 0;
@@ -309,9 +314,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       enqueue(async () => {
         try {
           const serialized = await execute();
-          pendingOpcodes.push({ op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized });
+          return { op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized };
         } catch (err) {
-          recordFailure(id, name, err);
+          return recordFailure(id, name, err);
         }
       });
       return neverResolve<StepReturn<Awaited<T>>>();
@@ -419,9 +424,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       enqueue(async () => {
         try {
           const res = await send();
-          pendingOpcodes.push({ op: "StepRun", id, name, data: codec ? await codec.encode(id, res) : res });
+          return { op: "StepRun", id, name, data: codec ? await codec.encode(id, res) : res };
         } catch (err) {
-          recordFailure(id, name, err);
+          return recordFailure(id, name, err);
         }
       });
       return neverResolve<{ ids: string[] }>();
