@@ -80,6 +80,10 @@ export async function executeTurn(
       }
       // Close the turn before async cleanup can let abandoned sibling writes start.
       controller.dispose();
+      if (!interrupt && result.error !== undefined) {
+        const batch = controller.drainStarted(result.error);
+        if (batch) interrupt = await batch;
+      }
       hooks.reverse();
       for (const hook of hooks) await cleanup("afterExecution", () => hook.afterExecution?.());
       let json: string | undefined;

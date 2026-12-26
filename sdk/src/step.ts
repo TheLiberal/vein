@@ -176,6 +176,8 @@ export interface StepCodec {
   event(event: EventPayload): Promise<EventPayload>;
 }
 
+export const handlerFailureId = "__vein:handler";
+
 export interface StepTurnController {
   setSteps(steps: Record<string, any>): void;
   setCodec(codec: StepCodec): void;
@@ -185,6 +187,8 @@ export interface StepTurnController {
    * initiated in the current synchronous/microtask turn have settled.
    */
   turnInterrupt: Promise<StepInterrupt>;
+  /** Preserve writes already released before the handler settled. */
+  drainStarted(error: unknown): Promise<StepInterrupt> | undefined;
   /** Cancel the turn watcher when the handler finishes normally without new steps. */
   dispose(): void;
 }
@@ -205,6 +209,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
 function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnController {
   const seenCounts = new Map<string, number>();
   const pendingTasks: Promise<StepOpcode>[] = [];
+  let started: Promise<StepOpcode[]> | undefined;
   let releaseTasks!: () => void;
   const ready = new Promise<void>(resolve => { releaseTasks = resolve; });
   let batchClosed = false;
@@ -254,19 +259,24 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       flushScheduled = false;
       return;
     }
-    releaseTasks();
-    const opcodes = pendingTasks.length
-      ? await Promise.all(pendingTasks)
-      : [pendingControl!];
+    if (pendingTasks.length) {
+      started = Promise.all(pendingTasks);
+      releaseTasks();
+    }
+    const opcodes = started ? await started : [pendingControl!];
     if (disposed) return;
+    disposed = true;
+    resolveTurn(batchResult(opcodes));
+  }
+
+  function batchResult(opcodes: StepOpcode[]) {
     // Both consumers use the first failure. Prioritize the error that stops
     // retries, preserving registration order within each group.
     const noRetry = terminalFailures.size > 0;
     if (noRetry) {
       opcodes.sort((a, b) => Number(terminalFailures.has(b.id)) - Number(terminalFailures.has(a.id)));
     }
-    disposed = true;
-    resolveTurn(new StepInterrupt(opcodes, noRetry, noRetry ? undefined : retryAfter));
+    return new StepInterrupt(opcodes, noRetry, noRetry ? undefined : retryAfter);
   }
 
   function control(op: StepOpcode) {
@@ -611,6 +621,11 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     setCodec(value) { codec = value; },
     step: stepTools,
     turnInterrupt,
+    drainStarted(error) {
+      // The engine commits sibling successes before processing a StepError.
+      // A reserved ID keeps handler failures distinct from user steps.
+      return started?.then(ops => batchResult([...ops, recordFailure(handlerFailureId, "Handler", error)]));
+    },
     dispose() {
       disposed = true;
     },

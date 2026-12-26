@@ -1504,3 +1504,62 @@ test("finished and TestEngine see structured serializer failures on every attemp
   expect(out.error).toMatchObject(failure);
   expect(observations).toEqual([failure, failure, failure]);
 });
+
+test("handler rejection drains started writes and commits them before retry", async () => {
+  for (const transport of ["HTTP", "TestEngine"]) {
+    const calls: string[] = [];
+    const client = new Inngest({ id: "app", isDev: true });
+    const fn = client.createFunction({ id: "task", retries: 1 }, { event: "go" }, async ({ step, attempt }) => {
+      let started!: () => void;
+      const signal = new Promise<void>(resolve => { started = resolve; });
+      const [fast, slow] = await Promise.all([
+        step.run("fast", () => { calls.push("fast"); started(); return 1; }),
+        step.run("slow", async () => { await Bun.sleep(20); calls.push("slow"); return 2; }),
+        attempt === 0 ? signal.then(() => { throw new RetryAfterError("later", "2s"); }) : undefined,
+      ]);
+      return fast + slow;
+    });
+    if (transport === "HTTP") {
+      const { POST } = serve({ client, functions: [fn] });
+      const first = await POST(post({ name: "go" }));
+      expect(first.status).toBe(206);
+      expect(first.headers.get("retry-after")).toBe("2");
+      const ops = await first.json();
+      expect(ops.map((op: any) => op.op)).toEqual(["StepRun", "StepRun", "StepError"]);
+      expect(ops[2].error.message).toBe("later");
+      const steps = Object.fromEntries(ops.slice(0, 2).map((op: any) => [op.id, { data: op.data }]));
+      const retry = await POST(new Request("http://localhost/?fnId=task", { method: "POST",
+        body: JSON.stringify({ event: { name: "go" }, steps, ctx: { run_id: "run", attempt: 1 } }) }));
+      expect(await retry.json()).toBe(3);
+    } else {
+      const out = await new TestEngine({ function: fn }).execute();
+      expect(out.result).toBe(3);
+      expect(out.turns).toBe(2);
+    }
+    expect(calls).toEqual(["fast", "slow"]);
+  }
+});
+
+test("terminal handler errors take precedence over a started retryable step", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) => {
+    let written!: () => void;
+    const signal = new Promise<void>(resolve => { written = resolve; });
+    return Promise.all([
+      step.run("write", () => { written(); return 42; }),
+      step.run("slow", async () => { await Bun.sleep(10); throw new RetryAfterError("later", "2s"); }),
+      signal.then(() => { throw new NonRetriableError("stop"); }),
+    ]);
+  });
+  const response = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  expect(response.status).toBe(206);
+  expect(response.headers.get("x-inngest-no-retry")).toBe("true");
+  expect(response.headers.has("retry-after")).toBe(false);
+  const ops = await response.json();
+  expect(ops[0].error.message).toBe("stop");
+  expect(ops.find((op: any) => op.id === "write").data).toBe(42);
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.error?.name).toBe("NonRetriableError");
+  expect(out.turns).toBe(1);
+  expect(out.steps.write).toEqual({ data: 42 });
+});

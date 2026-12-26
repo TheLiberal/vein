@@ -145,6 +145,22 @@ const waitForEventFn = vein.createFunction(
   }
 );
 
+const startedWrites: string[] = [];
+const retryWritesFn = vein.createFunction(
+  { id: "retry-writes", retries: 1 },
+  { event: "test/retry-writes" },
+  async ({ attempt, step }) => {
+    let written!: () => void;
+    const signal = new Promise<void>(resolve => { written = resolve; });
+    const [a, b] = await Promise.all([
+      step.run("write", () => { startedWrites.push("write"); written(); return 1; }),
+      step.run("slow", async () => { await Bun.sleep(25); startedWrites.push("slow"); return 2; }),
+      attempt === 0 ? signal.then(() => { throw new Error("transient"); }) : undefined,
+    ]);
+    return { sum: a + b, attempt };
+  }
+);
+
 const flakyFn = vein.createFunction(
   { id: "flaky-job", retries: 2 },
   { event: "test/flaky" },
@@ -241,6 +257,7 @@ const registeredFunctions = [
   invokeTimeoutFn,
   waitForEventFn,
   flakyFn,
+  retryWritesFn,
   nonRetriableFn,
   cancelableFn,
   debouncedFn,
@@ -404,6 +421,16 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
       );
     });
     expect(doneRun.output).toEqual({ approvedBy: "alice" });
+  });
+
+  test("a handler rejection commits started sibling writes before retry", async () => {
+    await vein.send({ name: "test/retry-writes", data: {} });
+    const done = await waitFor(async () => {
+      const runs = await fetch(`${VEIN_URL}/v1/runs`).then(r => r.json());
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-retry-writes" && r.status === "COMPLETED");
+    });
+    expect(done.output).toEqual({ sum: 3, attempt: 1 });
+    expect(startedWrites).toEqual(["write", "slow"]);
   });
 
   test("automatic retry recovers from transient failure", async () => {

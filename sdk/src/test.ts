@@ -5,7 +5,7 @@ import { executeTurn, validEventBatch } from "./execution.js";
 import { internalEvents, describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { isRecord } from "./inputs.js";
-import { createStepTurn, validStepMap } from "./step.js";
+import { createStepTurn, handlerFailureId, validStepMap } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
 
 export interface TestEngineOptions<TFn extends InngestFunction<any, any> = InngestFunction<any, any>> {
@@ -169,7 +169,9 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         if (!interrupt.noRetry && ++attempt < maxAttempts) continue;
         return {
           result: undefined,
-          error: new StepError(failure.error?.message ?? "Step failed", failure.id, failure.error),
+          error: failure.id === handlerFailureId
+            ? (result.error instanceof Error ? result.error : Object.assign(new Error(), failure.error))
+            : new StepError(failure.error?.message ?? "Step failed", failure.id, failure.error),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
       }
