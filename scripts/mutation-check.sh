@@ -6,9 +6,19 @@ root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/vein-mutations.XXXXXXXX")
 tree=$tmp/tree
 cleanup() {
-  cd "$root"
-  if [[ -e "$tree/.git" ]]; then git worktree remove --force "$tree"; fi
-  rm -rf "$tmp"
+  local status=$? failed=0
+  trap - EXIT
+  trap '' HUP INT TERM
+  cd "$root" || failed=1
+  if [[ -e "$tree/.git" ]]; then
+    git -C "$root" worktree remove --force "$tree" || failed=1
+  fi
+  rm -rf "$tmp" || failed=1
+  if (( failed )); then
+    echo "Cleanup failed for $tree" >&2
+    if (( status == 0 )); then status=1; fi
+  fi
+  exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -19,17 +29,25 @@ cd "$tree"
 mkdir -p bin
 (cd sdk && bun install --frozen-lockfile)
 (cd cli && bun install --frozen-lockfile)
-(cd engine && blood pkg update && blood check && blood test -k "mutation witnesses" && blood build vein.main -o ../bin/vein --release)
+control() {
+  local name=$1 count=$2
+  shift 2
+  echo "Control: $name"
+  "$@" >"$tmp/control" 2>&1 || { cat "$tmp/control"; exit 1; }
+  grep -Eq "^ $count pass$|executed=$count passed=$count " "$tmp/control" || {
+    cat "$tmp/control"; echo "Expected $count passing test(s) for $name" >&2; exit 1;
+  }
+}
+
+(cd engine && blood pkg update && blood check &&
+  control models 2 blood test -k "mutation witnesses" &&
+  blood build vein.main -o ../bin/vein --release)
 
 survivors=()
 mutate() {
   local name=$1 file=$2 original=$3 replacement=$4 assertion=$5
   shift 5
-  echo "Control: $name"
-  "$@" >"$tmp/control" 2>&1 || { cat "$tmp/control"; exit 1; }
-  grep -Eq '^ 1 pass$|executed=1 passed=1 ' "$tmp/control" || {
-    cat "$tmp/control"; echo "Expected exactly one passing control for $name" >&2; exit 1;
-  }
+  control "$name" 1 "$@"
   python3 - "$file" "$original" "$replacement" <<'PY'
 from pathlib import Path
 import sys
@@ -63,14 +81,21 @@ rollback_test() {
   (cd engine && BLOOD_NO_VERDICT_CACHE=1 blood test -k 'store batch ingestion rolls back atomically')
 }
 # Exercise real cell promotion and fencing alongside the bounded epoch model.
-bun test --timeout 25000 bench/fencing.test.ts -t 'fenced epoch 1 cell'
+control fencing 1 bun test --timeout 25000 bench/fencing.test.ts -t 'fenced epoch 1 cell'
 security=sdk/src/security-auth-ssrf.test.ts
 mutate hmac sdk/src/serve.ts \
   'return constTimeEqual(expected, sig.toLowerCase());' 'return true;' \
   'expect(forged.status).toBe(401)' bun test "$security" -t 'SDK serve'
 mutate duplicate-step sdk/src/step.ts \
-  'return executeRun<StepReturn<Awaited<T>>>(id, name, () => fn(...args()));' \
-  'return executeRun<StepReturn<Awaited<T>>>(id, name, async () => { if (id === "step-one") await fn(...args()); return fn(...args()); });' \
+  'const id = nextId(rawId);
+
+      if (hasMemoized(id)) {
+        return replayData(id);' \
+  'const id = nextId(rawId);
+
+      if (hasMemoized(id)) {
+        if (id === "step-one") await fn(...input);
+        return replayData(id);' \
   'expect(step1Executions).toEqual' bun test sdk/src/e2e.test.ts -t 'multi-step memoization'
 mutate replay-confirmation cli/src/mcp.ts \
   'if ((args.dryRun === true) === (args.confirm === true))' \
