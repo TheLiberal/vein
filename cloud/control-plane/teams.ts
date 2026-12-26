@@ -37,9 +37,10 @@ const routes = {
     "/audit",
     "/audit.csv",
     "/team/metadata",
+    "/console/manage",
   ],
-  developer: ["/issue", "/revoke"],
-  readonly: ["/overview", "/metrics", "/otlp"],
+  developer: ["/issue", "/revoke", "/console/operate"],
+  readonly: ["/overview", "/metrics", "/otlp", "/console/read"],
 };
 const roles = Object.keys(routes);
 const scopes: Record<string, string[]> = {

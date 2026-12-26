@@ -176,3 +176,55 @@ p {
     font-size: 13px;
   }
 }
+#inspector form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+  margin: 18px 0;
+}
+#inspector form > * {
+  margin: 0;
+  min-width: 0;
+}
+#inspector article {
+  margin: 10px 0;
+  padding: 16px;
+}
+#inspector p {
+  margin: 8px 0;
+}
+#inspector svg {
+  width: 100%;
+  height: 10px;
+  background: #ffffff0d;
+  fill: #ff655f;
+  border-radius: 4px;
+}
+#inspector summary {
+  cursor: pointer;
+  padding: 12px 0;
+}
+#inspector textarea {
+  width: 100%;
+  min-height: 180px;
+  background: #070709;
+  color: white;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#inspector {
+  overflow-wrap: anywhere;
+}
+#inspector button {
+  overflow-wrap: anywhere;
+}
+#inspector [role="alert"] {
+  color: #ff8989;
+}
+#inspector dialog:has(input[type="password"]) {
+  margin-right: 0;
+  height: 100%;
+  max-height: 100%;
+  border-radius: 16px 0 0 16px;
+}

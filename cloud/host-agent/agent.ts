@@ -1,3 +1,4 @@
+import { consoleRequest } from "./console";
 import {
   Slots,
   drained,
@@ -1116,7 +1117,8 @@ if (import.meta.main && process.argv[2] === "stage") {
 
       const inspect = path === "/inspect/" + id,
         replay = path === "/replay/" + id;
-      const sync = path === "/sync/" + id || inspect || replay;
+      const consoleRoute = path === "/console/" + id;
+      const sync = path === "/sync/" + id || inspect || replay || consoleRoute;
       if (!sync && path !== "/ingest/" + id) {
         const generation = cell.generation;
         return sessionRequest(
@@ -1162,11 +1164,24 @@ if (import.meta.main && process.argv[2] === "stage") {
         cell.wake = true;
         return new Response(null, { status: 503 });
       }
+      const generation = cell.generation;
       cell.busy++;
       try {
         const data = await req.arrayBuffer();
         if (data.byteLength > 131072)
           return new Response(null, { status: 413 });
+        if (consoleRoute) {
+          // Keep the cell busy until the console operation finishes, including
+          // its final lease check and any dispatch wakeup.
+          return await consoleRequest(data, cell, () =>
+            cell.serving &&
+            !cell.suspended &&
+            !expired(id) &&
+            generation === cell.generation &&
+            slot === cell.slot &&
+            leaseStillHeld(cell),
+          );
+        }
         if (inspect || replay) {
           const { run } = JSON.parse(new TextDecoder().decode(data));
           if (

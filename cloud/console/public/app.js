@@ -1,3 +1,4 @@
+import { inspectTenant, forget } from "./inspect.js";
 import { begin, callback } from "./login.js";
 let org;
 const $ = (s) => document.querySelector(s);
@@ -30,8 +31,11 @@ async function api(path, body = {}) {
         403: "Access denied. For an existing account, sign in by email before linking a provider.",
         429: "Too many attempts. Try again in ten minutes.",
         402: "Top up your balance before provisioning.",
-        409: "That name is already in use.",
-        425: "Wait for the cell to become active before creating a key.",
+        409: path.startsWith("tenant/")
+          ? "State changed or operation unsupported for this run. Refresh and retry."
+          : "That name is already in use.",
+        413: "Request or result too large. Narrow the scope or reduce the payload.",
+        425: "This action needs a live cell. Local demo tenants have no engine.",
       }[res.status] ?? "Could not confirm the change. Refresh and retry.",
     );
   return res.json();
@@ -74,7 +78,15 @@ $("footer .quiet").onclick = () => dialog.close();
 dialog.onclose = () => {
   if (!dialog.open) $("#fields").replaceChildren();
 };
+function switchWorkspace(next) {
+  forget();
+  selected = state = undefined;
+  view.replaceChildren();
+  org = next;
+  return load();
+}
 async function load() {
+  const workspace = org;
   $("#error").textContent = "";
   if (!local && !token) {
     view.innerHTML =
@@ -104,7 +116,9 @@ async function load() {
     return;
   }
   try {
-    state = await api("overview");
+    const overview = await api("overview");
+    if (org !== workspace) return;
+    state = overview;
     if (token.startsWith("vs.") && !$("#join")) {
       $("header div").insertAdjacentHTML(
         "beforeend",
@@ -114,9 +128,9 @@ async function load() {
         const code = prompt("Invitation code");
         if (!code) return;
         try {
-          org = (await api("team/accept", { token: code })).org;
-          $("header select").add(new Option(org, org, false, true));
-          await load();
+          const next = (await api("team/accept", { token: code })).org;
+          $("header select").add(new Option(next, next, false, true));
+          await switchWorkspace(next);
         } catch (e) {
           report(e);
         }
@@ -125,10 +139,12 @@ async function load() {
         const name = prompt("Provider (github or google)");
         if (["github", "google"].includes(name)) begin(name, api).catch(report);
       };
-      $("#logout").onclick = () =>
+      $("#logout").onclick = () => {
+        forget();
         api("auth/logout")
           .then(() => location.replace("/"))
           .catch(report);
+      };
       const picker = document.createElement("select");
       picker.setAttribute("aria-label", "Workspace");
       for (const row of await api("auth/orgs"))
@@ -141,15 +157,16 @@ async function load() {
           ),
         );
       picker.onchange = () => {
-        org = picker.value;
-        load();
+        switchWorkspace(picker.value);
       };
       $("header div").prepend(picker);
     }
     render();
   } catch (e) {
+    if (org !== workspace) return;
     token = "";
     state = undefined;
+    forget();
     org = undefined;
     document
       .querySelectorAll("header button,header select")
@@ -214,7 +231,19 @@ function render() {
         .join("") +
       "</select></label>"
     : "<p>Create a tenant in Overview first.</p>";
-  if (page === "billing") {
+  if (["runs", "events", "functions", "dlq"].includes(page)) {
+    view.innerHTML =
+      '<div class="row"><h1></h1><div>' +
+      picker +
+      '</div></div><div id="inspector"></div>';
+    $("main h1").textContent = {
+      runs: "Runs",
+      events: "Events",
+      functions: "Functions & crons",
+      dlq: "Dead letters & bulk actions",
+    }[page];
+    if (tenant) inspectTenant($("#inspector"), page, tenant.id, api);
+  } else if (page === "billing") {
     view.innerHTML =
       '<h1>Billing</h1><article class="row"><div><p>Prepaid balance</p><h1>' +
       money(balance) +
@@ -345,6 +374,7 @@ function render() {
   }
   if ($("main select"))
     $("main select").onchange = (e) => {
+      forget();
       selected = e.target.value;
       render();
     };

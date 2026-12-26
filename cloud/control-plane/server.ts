@@ -1,3 +1,4 @@
+import { tenantProxy } from "./proxy";
 import { Plans, replica, seal, open, region } from "./plans";
 import { Alerts } from "./alerts";
 import { Environments } from "./envs";
@@ -144,7 +145,15 @@ async function api(req: Request, ip?: string) {
   if (
     dev &&
     req.method === "GET" &&
-    ["/", "/login.js", "/style.css", "/app.js", "/favicon.svg"].includes(path)
+    [
+      "/",
+      "/style.css",
+      "/app.js",
+      "/login.js",
+      "/inspect.js",
+      "/payload.js",
+      "/favicon.svg",
+    ].includes(path)
   )
     return new Response(
       Bun.file(
@@ -190,6 +199,10 @@ async function api(req: Request, ip?: string) {
     ["/audit", "/audit.csv", "/mcp/tenants"].includes(path)
   )
     return teams.handle(path, b, token, ip);
+  if (path.startsWith("/tenant/")) {
+    requireThat(!dev, 425);
+    return tenantProxy(service, teams, token, path, b, ip);
+  }
   if (
     ![
       "/overview",
