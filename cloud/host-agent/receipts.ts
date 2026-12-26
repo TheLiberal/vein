@@ -8,6 +8,7 @@ export function receipt(
   digest: string,
   seq: number,
   committed = false,
+  previous = seq - 1,
 ) {
   const db = new Database(file, { readwrite: true, create: false });
   try {
@@ -23,13 +24,20 @@ export function receipt(
     if (!old && !committed) return "pending";
     db.transaction(() => {
       if (!old) db.run("insert into cloud_receipts values(?,?)", [id, digest]);
-      if (!Number.isSafeInteger(seq) || seq < 1) return;
+      if (
+        !Number.isSafeInteger(seq) ||
+        seq < 1 ||
+        !Number.isSafeInteger(previous) ||
+        previous < 0 ||
+        previous >= seq
+      )
+        return;
       db.run(
         "create table if not exists cloud_replay(seq integer primary key)",
       );
       db.run(
-        "insert or ignore into cloud_replay select ? where ?=coalesce((select max(seq) from cloud_replay),0)+1",
-        [seq, seq],
+        "insert or ignore into cloud_replay select ? where ?<=coalesce((select max(seq) from cloud_replay),0)",
+        [seq, previous],
       );
       db.run(
         "delete from cloud_replay where seq<? and exists(select 1 from cloud_replay where seq=?)",

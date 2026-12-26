@@ -4,6 +4,6 @@ dbs:
       type: s3
       bucket: ${R2_BUCKET}
       endpoint: ${R2_ENDPOINT}
-      region: auto
+      region: ${REPLICA_REGION}
       path: ${EPOCH_PREFIX}
       sync-interval: 10s

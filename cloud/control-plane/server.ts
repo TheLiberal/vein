@@ -1,3 +1,4 @@
+import { Quorum } from "./quorum";
 import { local, catalog } from "./db";
 import { Service, isId, requireThat, uuid } from "./service";
 import { Billing } from "./billing";
@@ -9,6 +10,17 @@ const env = (k: string) => {
   return v;
 };
 const db = dev ? await local() : catalog(env("DATABASE_URL"));
+const urls: string[] = dev ? [] : JSON.parse(env("LEASE_DATABASE_URLS"));
+if (
+  !dev &&
+  (urls.length !== 3 ||
+    new Set([...urls, env("DATABASE_URL")].map((u) => new URL(u).hostname))
+      .size !== 4)
+)
+  throw Error("independent lease databases required");
+const quorum = dev
+  ? undefined
+  : new Quorum(urls.map((url) => catalog(url, true)));
 const service = new Service(
   db,
   dev ? uuid() : env("ROOT_SECRET"),
@@ -16,6 +28,7 @@ const service = new Service(
   dev ? { iad: "https://example.invalid" } : JSON.parse(env("HOSTS")),
   dev ? 254 : Number(env("POOL_SLOTS")),
   dev,
+  quorum,
 );
 requireThat(
   Number.isInteger(service.slots) && service.slots >= 1 && service.slots <= 254,
@@ -37,18 +50,22 @@ const machines = new Map<string, string>(
 );
 const edge = dev ? uuid() : env("EDGE_TOKEN");
 const mirrorToken = dev ? uuid() : env("MIRROR_TOKEN");
+const watermarkToken = dev ? uuid() : env("WATERMARK_TOKEN");
 const retirementToken = dev ? uuid() : env("RETIREMENT_TOKEN");
 const operator = dev ? uuid() : env("OPERATOR_TOKEN");
 requireThat(
-  [edge, operator, mirrorToken, retirementToken].every((t) => t.length >= 32) &&
+  [edge, operator, mirrorToken, retirementToken, watermarkToken].every(
+    (t) => t.length >= 32,
+  ) &&
     new Set([
       edge,
       operator,
       mirrorToken,
       retirementToken,
+      watermarkToken,
       service.root,
       service.signer,
-    ]).size === 6,
+    ]).size === 7,
   500,
 );
 // A Stripe outage must never prevent an authority restart.
@@ -64,6 +81,7 @@ function billing() {
   }));
 }
 if (dev) await db.query("insert into accounts values('studio',5800)");
+const projecting = new Set<string>();
 const json = Response.json;
 async function api(req: Request) {
   const path = new URL(req.url).pathname;
@@ -79,6 +97,7 @@ async function api(req: Request) {
           (path === "/" ? "/index.html" : path),
       ),
     );
+  if (req.method === "GET" && path === "/healthz") return json({});
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
   requireThat(req.method === "POST", 405);
   if (path === "/stripe" && !dev) {
@@ -98,13 +117,79 @@ async function api(req: Request) {
     requireThat(isId(b.id), 400);
   if (path === "/route" && hash === (await digest(edge)))
     return json({ token: await service.snapshot(b.id) });
+  if (
+    quorum &&
+    path === "/grant-check" &&
+    hash === (await digest(retirementToken))
+  ) {
+    await quorum.verify(b.id, b.epoch, b.host, b.session);
+    return json({});
+  }
+  if (quorum && path === "/renew" && machines.has(hash)) {
+    await quorum.renew(b.id, b.epoch, machines.get(hash)!, b.session);
+    if (!projecting.has(b.id)) {
+      projecting.add(b.id);
+      void db
+        .query(
+          "update leases set pending_digest=null,expires=clock_timestamp()+interval '15 seconds' where tenant=$1 and epoch=$2 and session=$3",
+          [b.id, b.epoch, b.session],
+        )
+        .catch(() => {})
+        .finally(() => projecting.delete(b.id));
+    }
+    return json({ epoch: b.epoch });
+  }
+  if (path === "/attest" && hash === (await digest(watermarkToken))) {
+    await service.attest(b.id, b.epoch, b.host, b.sha, b.txid, b.after);
+    return json({});
+  }
+  if (path === "/verified" && hash === (await digest(watermarkToken))) {
+    requireThat(typeof b.txid === "string" && /^[a-f0-9]{16}$/.test(b.txid));
+    requireThat(
+      (
+        await db.query(
+          "update cell_placement set verified_txid=greatest(verified_txid,$3) where tenant=$1 and epoch=$2 returning tenant",
+          [b.id, b.epoch, b.txid],
+        )
+      ).length,
+    );
+    return json({});
+  }
+  if (path === "/plan" && hash === (await digest(operator))) {
+    const [row] = await db.query(
+      "select p.epoch,e.host,t.credential_version version,t.reservation,l.ready,r.verified_digest sha,r.replay_after::float8 as after,r.restored_txid txid,coalesce(l.expires>clock_timestamp(),false) active from tenants t join cell_placement p on p.tenant=t.id join epochs e using(tenant,epoch) left join leases l using(tenant,epoch) left join recovery r on r.tenant=t.id and r.epoch=p.epoch-1 where t.id=$1",
+      [b.id],
+    );
+    requireThat(
+      row &&
+        Object.hasOwn(service.hosts, b.host) &&
+        row.reservation === "captured",
+    );
+    return json(row);
+  }
+  if (quorum && path === "/seal" && hash === (await digest(retirementToken))) {
+    requireThat(Object.hasOwn(service.hosts, b.host));
+    await db.transaction(async (q) => {
+      const r = await service.locked(q, b.id);
+      requireThat(r.epoch === b.epoch);
+      await quorum.seal(b.id, b.epoch);
+    });
+    return json({});
+  }
   if (path === "/retired" && hash === (await digest(retirementToken))) {
     await service.retire(b.id, b.epoch, b.host);
     return json({});
   }
   if (path === "/promote" && hash === (await digest(operator)))
     return json({
-      epoch: await service.promote(b.id, b.epoch, b.host, b.version),
+      epoch: await service.promote(
+        b.id,
+        b.epoch,
+        b.host,
+        b.version,
+        b.sha,
+        b.txid,
+      ),
     });
   if (
     !dev &&
@@ -141,21 +226,24 @@ async function api(req: Request) {
   if (host && path === "/assignments")
     return json(
       await db.query(
-        "select p.tenant,p.epoch,r.staged_digest from cell_placement p join epochs e using(tenant,epoch) left join recovery r on r.tenant=p.tenant and r.epoch=p.epoch-1 where e.host=$1 and not exists(select 1 from recovery old where old.tenant=p.tenant and old.epoch=p.epoch)",
+        "select p.tenant,p.epoch,r.staged_digest,t.credential_version from cell_placement p join tenants t on t.id=p.tenant join epochs e using(tenant,epoch) left join recovery r on r.tenant=p.tenant and r.epoch=p.epoch-1 where e.host=$1 and not exists(select 1 from recovery old where old.tenant=p.tenant and old.epoch=p.epoch)",
         [host],
       ),
     );
   if (host && path === "/bootstrap") {
-    const result = await db.query(
-      `insert into bootstraps select l.tenant from leases l join epochs e using(tenant,epoch) where l.tenant=$1 and l.session=$2 and l.epoch=1 and l.expires>clock_timestamp() and e.host=$3 on conflict do nothing returning tenant`,
-      [b.id, b.session, host],
-    );
-    requireThat(result.length);
+    await service.bootstrap(b.id, b.session, host);
     return json({});
   }
   if (host && path === "/heartbeat")
     return json(
-      await service.heartbeat(b.id, host, b.epoch, b.session, b.ready === true),
+      await service.heartbeat(
+        b.id,
+        host,
+        b.epoch,
+        b.session,
+        b.ready === true,
+        b.pending,
+      ),
     );
   const owner = dev ? "studio" : orgs.get(hash);
   requireThat(owner, 401);
@@ -169,6 +257,7 @@ async function api(req: Request) {
       return json({
         ...account,
         dev,
+        quorum: !!quorum,
         tenants: await db.query(
           `select t.id,t.name,t.credential_version,p.epoch,e.host,p.backup_at,
  coalesce(l.expires>clock_timestamp(),false) active from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) left join leases l using(tenant,epoch) where t.owner=$1 order by t.name`,

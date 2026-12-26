@@ -1,9 +1,11 @@
+import { alarms, retentionSeconds } from "./retention";
 import type {
   DurableObjectNamespace,
   DurableObjectState,
 } from "@cloudflare/workers-types";
 import { cellToken, digest, verify, validEventKey, type Route } from "../route";
 interface Env {
+  WATERMARK_TOKEN?: string;
   JOURNAL: DurableObjectNamespace;
   DIRECTORY: string;
   EDGE_TOKEN: string;
@@ -37,15 +39,22 @@ export default {
     } catch (e) {
       return e instanceof Response ? e : fail(400);
     }
-    const internal = ["/invalidate", "/replay", "/status"].includes(path);
+    const internal = [
+      "/invalidate",
+      "/replay",
+      "/status",
+      "/watermark",
+    ].includes(path);
     const match = path.match(
       /^\/e\/([a-f0-9-]{36})\.([a-f0-9]{64})\.([a-f0-9]{64})$/,
     );
+    const credential =
+      path === "/watermark" ? env.WATERMARK_TOKEN : env.EDGE_TOKEN;
     if (
       internal
-        ? !env.EDGE_TOKEN ||
+        ? !credential ||
           (await digest(req.headers.get("authorization") ?? "")) !==
-            (await digest("Bearer " + env.EDGE_TOKEN))
+            (await digest("Bearer " + credential))
         : !match
     )
       return fail(401);
@@ -106,6 +115,35 @@ export class Journal {
     this.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,body TEXT,delivered INTEGER DEFAULT 0)",
     );
+    const sql = this.storage.sql;
+    if (
+      !sql
+        .exec("pragma table_info(events)")
+        .toArray()
+        .some((r) => r.name === "sent")
+    )
+      sql.exec("alter table events add column sent integer");
+    sql.exec(
+      "create table if not exists progress(high integer,watermark integer,pruned integer)",
+    );
+    sql.exec(
+      "insert into progress select coalesce(max(seq),0),0,0 from events having not exists(select 1 from progress)",
+    );
+    sql.exec("create index if not exists delivery on events(delivered,seq)");
+  }
+  private prune() {
+    const sql = this.storage.sql;
+    this.storage.transactionSync(() => {
+      const rows = sql
+        .exec(
+          "select seq from events where delivered=1 and seq<=(select watermark from progress) and sent<=? order by seq limit 256",
+          Date.now() - retentionSeconds * 1000,
+        )
+        .toArray();
+      for (const r of rows) sql.exec("delete from events where seq=?", r.seq);
+      if (rows.length)
+        sql.exec("update progress set pruned=max(pruned,?)", rows.at(-1)!.seq);
+    });
   }
   private serial<T>(fn: () => Promise<T>) {
     const result = this.queue.then(fn);
@@ -185,19 +223,51 @@ export class Journal {
         );
         return Response.json({});
       }
-      if (path === "/status")
-        return Response.json(
-          sql
-            .exec(
-              "select delivered,count(*) as total,min(seq) as first,max(seq) as last from events group by delivered",
-            )
-            .toArray(),
+      const progress = sql.exec("select * from progress").one();
+      if (path === "/watermark") {
+        if (
+          !Number.isSafeInteger(after) ||
+          after < 0 ||
+          after > Number(progress.high)
+        )
+          return fail(400);
+        await this.storage.setAlarm(Date.now() + 10);
+        sql.exec("update progress set watermark=max(watermark,?)", after);
+        sql.exec(
+          "update events set sent=? where delivered=1 and sent is null and seq<=?",
+          Date.now(),
+          after,
         );
+        return Response.json({});
+      }
+      if (path === "/status") {
+        const groups = sql
+          .exec(
+            "select delivered,count(*) as total,min(seq) as first,max(seq) as last from events group by delivered",
+          )
+          .toArray();
+        const pending = Number(
+            groups.find((r) => r.delivered === 0)?.total ?? 0,
+          ),
+          bytes = sql.databaseSize;
+        return Response.json({
+          ...progress,
+          groups,
+          pending,
+          bytes,
+          alarms: alarms(pending, bytes),
+        });
+      }
       if (path === "/replay") {
         if (!Number.isSafeInteger(after) || after < 0) return fail(400);
+        if (after < Number(progress.pruned) || after > Number(progress.high))
+          return fail(409);
         await this.storage.setAlarm(Date.now() + 100);
         await this.storage.put("generation", crypto.randomUUID());
-        sql.exec("update events set delivered=0 where seq>?", after);
+        sql.exec(
+          "update events set delivered=0,sent=null where delivered=1 and seq>?",
+          after,
+        );
         return Response.json({});
       }
       let route = await this.route(tenant, false, token, true);
@@ -231,34 +301,69 @@ export class Journal {
         ids.push(event.id);
       }
       await this.storage.put("tenant", tenant);
-      if ((await this.storage.getAlarm()) === null)
+      if (((await this.storage.getAlarm()) ?? Infinity) > Date.now() + 100)
         await this.storage.setAlarm(Date.now() + 10);
       this.storage.transactionSync(() => {
-        for (const [id, body] of rows)
+        for (const [id, body] of rows) {
           sql.exec(
-            "insert or ignore into events(id,body) values(?,?)",
+            "insert or ignore into events(seq,id,body) select high+1,?,? from progress",
             id,
             body,
           );
+          sql.exec(
+            "update progress set high=max(high,(select max(seq) from events))",
+          );
+        }
       });
       return Response.json({ ids }, { status: 202 });
     }).catch((e) => (e instanceof Response ? e : fail(503)));
   }
-  async alarm() {
+  // Schedule under the same queue as ingestion and replay. Keep the durable
+  // alarm before the write so a failed scheduler cannot strand a new row.
+  private async prepareAlarm() {
     const sql = this.storage.sql;
     const tenant = await this.storage.get<string>("tenant");
     if (!tenant) return;
+    this.prune();
     const batch = sql
       .exec(
         "select seq,body from events where delivered=0 order by seq limit 16",
       )
       .toArray();
-    if (!batch.length) return;
+    if (!batch.length) {
+      const next = sql
+        .exec(
+          "select min(sent) as t from events where delivered=1 and seq<=(select watermark from progress)",
+        )
+        .one().t;
+      if (next !== null)
+        await this.storage.setAlarm(
+          Math.max(Date.now() + 100, Number(next) + retentionSeconds * 1000),
+        );
+      return;
+    }
     await this.storage.setAlarm(Date.now() + 15000);
+    return {
+      tenant,
+      batch,
+      generation: await this.storage.get<string>("generation"),
+    };
+  }
+  async alarm() {
+    const work = await this.serial(() => this.prepareAlarm());
+    if (!work) return;
+    const { tenant, batch, generation } = work;
+    const sql = this.storage.sql;
     try {
-      const generation = await this.storage.get<string>("generation");
       let route = await this.serial(() => this.route(tenant));
       for (const row of batch) {
+        // A signed cell request may bridge only durable quarantine rows.
+        const previous = sql
+          .exec(
+            "select max((select pruned from progress),coalesce(max(seq),0)) as n from events where seq<? and delivered!=-1",
+            row.seq,
+          )
+          .one().n;
         const result = await deliver(
           route,
           async () =>
@@ -274,6 +379,7 @@ export class Journal {
                 "X-Vein-Cell-Epoch": String(r.epoch),
                 "X-Vein-Credential-Version": String(r.version),
                 "X-Vein-Journal-Seq": String(row.seq),
+                "X-Vein-Journal-Previous": String(previous),
                 "content-type": "application/json",
               },
               body: String(row.body),
@@ -287,7 +393,11 @@ export class Journal {
           sql.exec("update events set delivered=-1 where seq=?", row.seq);
           continue;
         }
-        sql.exec("update events set delivered=1 where seq=?", row.seq);
+        sql.exec(
+          "update events set delivered=1,sent=? where seq=?",
+          Date.now(),
+          row.seq,
+        );
       }
       await this.storage.setAlarm(Date.now() + 10);
     } catch {

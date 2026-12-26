@@ -15,7 +15,7 @@ const r2 = vaultOnly
       bucket: required("R2_BUCKET"),
       accessKeyId: required("R2_ACCESS_KEY_ID"),
       secretAccessKey: required("R2_SECRET_ACCESS_KEY"),
-      region: "auto",
+      region: process.env.REPLICA_REGION ?? "auto",
     });
 const vault = new Bun.S3Client({
   bucket: required("VAULT_BUCKET"),

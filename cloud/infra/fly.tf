@@ -29,3 +29,15 @@ resource "fly_ip" "ingress" {
   app      = fly_app.vein[each.key].name
   type     = "v4"
 }
+
+# A second control process shares the app's TLS route and voter set.
+resource "fly_machine" "control_secondary" {
+  app      = fly_app.vein["control"].name
+  region   = "iad"
+  image    = var.images.control
+  cpus     = 2
+  cputype  = "performance"
+  memorymb = 4096
+  services = [{ protocol = "tcp", internal_port = 8080, ports = [{ port = 443, handlers = ["tls", "http"] }] }]
+  lifecycle { prevent_destroy = true }
+}
