@@ -2,7 +2,8 @@ import { cellToken, digest, verify } from "../route";
 import { cors, issue, scope, subscription, validName } from "./realtime";
 
 type Gateway = { DIRECTORY: string; EDGE_TOKEN: string; ROUTE_SECRET: string };
-export const connectLimit = 16 * 1024 * 1024;
+// Blood 0.5.0 uses the default 1 MiB HTTP request body limit.
+export const connectLimit = 1024 * 1024;
 export const operations = {
   "/fn/register": "PUT",
   "/v1/connect/poll": "POST",

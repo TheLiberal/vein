@@ -610,6 +610,10 @@ export async function sessionRequest(
   if (mint) return fail(204);
   const call: Session["call"] = async (endpoint, data) => {
     if (!active()) throw Error();
+    const tooLarge = () =>
+      Response.json({ error: "Request body exceeds 1 MiB" }, { status: 413 });
+    const body = data === undefined ? undefined : JSON.stringify(data);
+    if (body && Buffer.byteLength(body) > connectLimit) return tooLarge();
     const response = await fetch(origin + endpoint, {
       method:
         data === undefined
@@ -621,14 +625,18 @@ export async function sessionRequest(
         "x-vein-cell-epoch": String(epoch),
         "content-type": "application/json",
       },
-      body: data === undefined ? undefined : JSON.stringify(data),
+      body,
       redirect: "error",
       signal: AbortSignal.timeout(8000),
     });
-    if (
-      !active() ||
-      response.headers.get("x-vein-cell-epoch") !== String(epoch)
-    ) {
+    // Blood's HTTP parser can reject the body before the epoch middleware.
+    // Forward only the status, never an unfenced response body.
+    const observed = response.headers.get("x-vein-cell-epoch");
+    if (active() && response.status === 413 && observed === null) {
+      await response.body?.cancel();
+      return tooLarge();
+    }
+    if (!active() || observed !== String(epoch)) {
       await response.body?.cancel();
       throw Error();
     }

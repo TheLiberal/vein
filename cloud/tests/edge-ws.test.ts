@@ -37,10 +37,12 @@ async function fixture(payload?: string) {
         req.headers.get("x-vein-cell-epoch") !== "1"
       )
         return new Response(null, { status: 401 });
-      if (
-        url.pathname.endsWith("/ack") &&
-        ((await req.json()) as any).runId === "stale"
-      )
+      const ack = url.pathname.endsWith("/ack")
+        ? ((await req.json()) as { runId: string })
+        : undefined;
+      if (ack?.runId === "parser-limit")
+        return new Response("unfenced", { status: 413 });
+      if (ack?.runId === "stale")
         return Response.json(
           {},
           { status: 409, headers: { "x-vein-cell-epoch": "1" } },
@@ -340,4 +342,20 @@ test("tenant-prefixed event submission authenticates the unprefixed SDK key", as
   expect(forwarded).toBeUndefined();
   expect((await send(tenant)).status).toBe(200);
   expect(forwarded).toMatchObject({ tenant, key: await digest(key) });
+});
+
+test("connect enforces Blood's 1 MiB limit and preserves parser 413 without an epoch", async () => {
+  using f = await fixture();
+  const body = "x".repeat(1024 * 1024);
+  for (const path of ["/fn/register", "/v1/connect/ack"]) {
+    expect(
+      (await f.send(path, undefined, { url: "connect://", body })).status,
+    ).toBe(413);
+  }
+  const rejected = await f.send("/v1/connect/ack", undefined, {
+    runId: "parser-limit",
+  });
+  expect(rejected.status).toBe(413);
+  expect(await rejected.text()).toBe("");
+  expect(f.calls).toEqual([]);
 });
