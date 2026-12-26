@@ -7,8 +7,8 @@ import { local } from "../control-plane/db";
 import { Service, uuid } from "../control-plane/service";
 import { Environments } from "../control-plane/envs";
 import { Sources, transform } from "../control-plane/webhooks";
-import { ceiling, stopIdleEngine } from "../host-agent/agent";
-import { Limits, syncHeaders } from "../host-agent/egress";
+import { ceiling, callbacksFinished } from "../host-agent/agent";
+import { Limits, syncHeaders, parkCallback } from "../host-agent/egress";
 import { digest, verify } from "../route";
 let env: Environments, id: string;
 const calls: Request[] = [];
@@ -603,10 +603,12 @@ test("Vercel auto-creates within budget, ignores production and retries a stale 
 const engine =
   process.env.VEIN_DR_ENGINE ?? import.meta.dir + "/../../bin/vein";
 test.if(existsSync(engine))(
-  "ceiling change waits for a callback longer than the engine lease before stopping",
+  "ceiling change drains long callbacks and requeues a backlog without retries",
   async () => {
     const dir = mkdtempSync(tmpdir() + "/env-drain-");
     const file = dir + "/vein.db";
+    let parked: Set<string> | undefined;
+    let completed = 0;
     let polls = 0,
       started = false,
       finished = false;
@@ -619,8 +621,13 @@ test.if(existsSync(engine))(
           return new Response("ok", { headers: { "X-Vein-Cell-Epoch": "1" } });
         }
         if (req.method !== "POST") return new Response("");
+        if (parked) {
+          parked.add(req.headers.get("x-inngest-run-id")!);
+          return parkCallback(req.signal);
+        }
         started = true;
-        await Bun.sleep(4200);
+        if (!finished) await Bun.sleep(4200);
+        completed++;
         finished = true;
         return Response.json({ done: true });
       },
@@ -649,7 +656,7 @@ test.if(existsSync(engine))(
           stderr: "pipe",
         },
       );
-    let child = launch(10);
+    let child = launch(2);
     async function until(fn: () => boolean | Promise<boolean>) {
       for (let i = 0; i < 200; i++) {
         if (child.exitCode !== null)
@@ -675,7 +682,15 @@ test.if(existsSync(engine))(
             functions: [{ id: "long", triggers: [{ event: "test/go" }] }],
           },
         ],
-        ["/e/test-key", "POST", { name: "test/go", data: {} }],
+        [
+          "/e/test-key",
+          "POST",
+          Array.from({ length: 12 }, (_, i) => ({
+            id: "work-" + i,
+            name: "test/go",
+            data: { i },
+          })),
+        ],
       ] as const) {
         const r = await fetch(origin + path, {
           method,
@@ -689,16 +704,16 @@ test.if(existsSync(engine))(
       }
       await until(() => started);
       const count = polls;
-      const signal = async () => {
-        child.kill("SIGTERM");
-        return true;
-      };
-      expect(await stopIdleEngine(file, signal, child.exited)).toBe(false);
+      parked = new Set();
+      expect(callbacksFinished(file, parked)).toBe(false);
       await until(() => finished);
       expect(polls).toBeGreaterThan(count);
-      await until(() => stopIdleEngine(file, signal, child.exited));
+      await until(() => parked!.size === 2 && callbacksFinished(file, parked!));
+      expect(completed).toBeLessThan(12);
+      child.kill("SIGTERM");
       expect(await child.exited).toBe(0);
-      child = launch(2);
+      parked = undefined;
+      child = launch(1);
       await until(async () =>
         fetch(origin + "/readyz")
           .then((r) => r.ok)
@@ -706,9 +721,15 @@ test.if(existsSync(engine))(
       );
       const db = new Database(file, { readonly: true });
       try {
-        expect(db.query("select status from runs").all()).toEqual([
-          { status: "COMPLETED" },
-        ]);
+        await until(
+          () =>
+            db.query("select id from runs where status='COMPLETED'").all()
+              .length === 12,
+        );
+        expect(completed).toBe(12);
+        expect(db.query("select id from runs where attempt<>0").all()).toEqual(
+          [],
+        );
       } finally {
         db.close();
       }

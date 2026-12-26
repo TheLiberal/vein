@@ -13,6 +13,7 @@ export function allowed(address: string) {
 type Policy = {
   tenant: string;
   epoch?: number;
+  generation?: string;
   revision?: string;
   verified?: string[];
   url: string | null;
@@ -179,6 +180,21 @@ export class Limits {
     }
   }
 }
+// Do not return an HTTP error to the engine during a ceiling change. Its
+// shutdown closes the socket and requeues the undispatched claim.
+export async function parkCallback(signal: AbortSignal) {
+  if (!signal.aborted)
+    await new Promise<void>((resolve) => {
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+      const timer = setTimeout(done, 545000);
+      signal.addEventListener("abort", done, { once: true });
+    });
+  return new Response(null, { status: 503 });
+}
 if (import.meta.main) {
   const limits = new Limits();
   setInterval(() => limits.counts.clear(), 60000);
@@ -195,19 +211,29 @@ if (import.meta.main) {
         async function assignment() {
           const r = await fetch("http://127.0.0.1:9093/" + ip, {
             redirect: "error",
+            headers: {
+              "x-inngest-run-id":
+                req.method === "POST"
+                  ? (req.headers.get("x-inngest-run-id") ?? "")
+                  : "",
+            },
             signal: AbortSignal.timeout(1000),
           });
+          if (r.status === 202) return null;
           if (!r.ok) throw Error();
           return (await r.json()) as Policy;
         }
         const policy = await assignment();
+        if (!policy) return parkCallback(req.signal);
         let queued = false;
         return await limits.run(
           policy,
           async () => {
             if (queued) {
               const latest = await assignment();
+              if (!latest) return parkCallback(req.signal);
               if (
+                latest.generation !== policy.generation ||
                 latest.tenant !== policy.tenant ||
                 latest.epoch !== policy.epoch ||
                 req.signal.aborted

@@ -73,6 +73,8 @@ type Cell = {
   version: number;
   file: string;
   ceiling: number;
+  parked?: Set<string>;
+  generation: string;
 };
 const policies = new Map<
   string,
@@ -171,28 +173,22 @@ export async function assignSlot(dir: string, uid: number, assign = lchown) {
   }
   await assign(dir, uid, uid);
 }
-// v0.5.0 stops polling its local lease on SIGTERM. Let callbacks finish while
-// polls are still live. Exclude new claims between the idle check and shutdown.
-export async function stopIdleEngine(
-  file: string,
-  signal: () => Promise<boolean>,
-  exited: Promise<number>,
-) {
-  const db = new Database(file, { readwrite: true, create: false });
+// v0.5.0 stops local lease polling on SIGTERM. Close the outbound gate first.
+// Only requests held before dispatch may still be RUNNING at shutdown. The
+// engine requeues their claims without consuming a retry when closing sockets.
+export function callbacksFinished(file: string, parked: ReadonlySet<string>) {
+  let db: Database | undefined;
   try {
-    db.run("pragma busy_timeout=0");
-    try {
-      db.run("begin immediate");
-    } catch {
-      return false;
-    }
-    if (db.query("select 1 from runs where status='RUNNING' limit 1").get())
-      return false;
-    if (!(await signal())) return false;
-    await Promise.race([exited, Bun.sleep(750)]);
-    return true;
+    db = new Database(file, { readonly: true });
+    return db
+      .query<{ id: string }, []>("select id from runs where status='RUNNING'")
+      .all()
+      .every((row) => parked.has(row.id));
+  } catch {
+    // A busy catalog must not interrupt lease renewal or authorize a restart.
+    return false;
   } finally {
-    db.close();
+    db?.close();
   }
 }
 async function run(
@@ -346,6 +342,7 @@ async function run(
     version: latest.version,
     serving: false,
     ceiling: Number(secrets.VEIN_MAX_CONCURRENCY),
+    generation: uuid(),
     file,
   });
   const unit = "vein-cloud-" + id + "-" + epoch;
@@ -436,36 +433,31 @@ async function run(
         const cell = cells.get(id)!;
         const desired = ceiling(policies.get(id));
         if (captured && ready && !draining) {
-          cell.serving = desired === cell.ceiling;
-          if (!cell.serving) {
-            const running = child;
-            draining = await stopIdleEngine(
-              file,
-              async () => {
-                if (!lease.active() || expired(id)) return false;
-                if (!hasSystemd) {
-                  running.kill("SIGTERM");
-                  return true;
-                }
-                const signal = Bun.spawn(
-                  [
-                    "systemctl",
-                    "kill",
-                    "--kill-whom=main",
-                    "--signal=TERM",
-                    unit,
-                  ],
-                  { stdout: "ignore", stderr: "ignore", timeout: 1000 },
-                );
-                return (await signal.exited) === 0;
-              },
-              running.exited,
-            ).catch(() => false);
+          if (desired !== cell.ceiling) cell.parked ??= new Set();
+          if (cell.parked && callbacksFinished(file, cell.parked)) {
+            if (!lease.active() || expired(id)) break;
+            cell.serving = false;
+            if (hasSystemd) {
+              const signal = Bun.spawn(
+                [
+                  "systemctl",
+                  "kill",
+                  "--kill-whom=main",
+                  "--signal=TERM",
+                  unit,
+                ],
+                { stdout: "ignore", stderr: "ignore", timeout: 1000 },
+              );
+              if ((await signal.exited) !== 0) throw Error("signal failed");
+            } else child.kill("SIGTERM");
+            draining = true;
           }
         }
         if (draining && child.exitCode === 0 && lease.active()) {
           secrets.VEIN_MAX_CONCURRENCY = String(desired);
           cell.ceiling = desired;
+          cell.parked = undefined;
+          cell.generation = uuid();
           child = launch();
           draining = false;
           ready = false;
@@ -603,9 +595,15 @@ if (import.meta.main && process.argv[2] === "stage") {
         policy?.epoch !== cell.epoch
       )
         return new Response(null, { status: 403 });
+      const run = req.headers.get("x-inngest-run-id");
+      if (cell.parked && run) {
+        cell.parked.add(run);
+        return new Response(null, { status: 202 });
+      }
       // During a drain the running engine can still have its old fan-out in flight.
       return Response.json({
         ...policy,
+        generation: cell.generation,
         concurrency: Math.max(cell.ceiling, policy.concurrency ?? 300),
         per_minute: Math.max(cell.ceiling, policy.per_minute ?? 300),
       });
