@@ -444,7 +444,7 @@ priv fn build_run_request(
         let r = http.ClientRequest.post(target_dest)
             .with_json_body(payload)
             .with_header("X-Inngest-Signature", sig)?
-            .with_header("X-Inngest-SDK", "vein:v0.5.0")?
+            .with_header("X-Inngest-SDK", "vein:v0.5.1")?
             .with_header("X-Inngest-Server-Kind", server_kind)?
             .with_header("X-Inngest-Run-Id", run.id.clone())?
             .with_header("X-Inngest-Attempt", "${run.attempt}")?
@@ -570,6 +570,27 @@ priv fn dispatch_run_nonblocking(
         return
     }
     let host = parsed.host.clone()
+
+    // Fast path 0: Outbound proxy configured — delegate DNS & SSRF IP checks to host-side proxy!
+    if !outbound_proxy.is_empty() {
+        submit_resolved_run(
+            mut core,
+            reactor_cfg,
+            mut cached_roots,
+            mut in_flight,
+            mut completed,
+            move run,
+            proxy_addrs.clone(),
+            signing_key,
+            ts_now,
+            force_fresh,
+            retried_stale,
+            prod_mode,
+            outbound_proxy,
+            cell_epoch,
+        )
+        return
+    }
 
     // Fast path 1: IP literal (IPv4 or IPv6) — zero DNS!
     if is_ipv4_literal(host.clone()) || http.parse_ip(host.clone()).is_some() {
@@ -1525,7 +1546,7 @@ pub fn verify_app_url_ownership(
     if prod_mode && is_default_signing_key(signing_key.clone()) {
         return .Some("VEIN_SIGNING_KEY must be set to a non-default key in --prod mode")
     }
-    if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
+    if validate_outbound_url_with_proxy(clean_url.clone(), prod_mode, outbound_proxy.clone()) is .Some(err_reason) {
         return .Some(err_reason)
     }
     let challenge = new_id()
@@ -1594,7 +1615,7 @@ pub fn sync_app_url(
     if prod_mode && is_default_signing_key(signing_key.clone()) {
         return .Err("policy:VEIN_SIGNING_KEY must be set to a non-default key in --prod mode")
     }
-    if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
+    if validate_outbound_url_with_proxy(clean_url.clone(), prod_mode, outbound_proxy.clone()) is .Some(err_reason) {
         return .Err("policy:$err_reason")
     }
     let challenge = new_id()

@@ -124,7 +124,7 @@ priv fn json_response(status: u16, body: str) -> http.Response {
     http.Response.bytes(status, std.bytes.of_str(body))
         .with_header("Content-Type", "application/json; charset=utf-8")
         .with_header("Access-Control-Allow-Origin", "*")
-        .with_header("X-Vein-Engine", "blood-0.5.0")
+        .with_header("X-Vein-Engine", "blood-0.5.1")
 }
 
 priv fn html_response(status: u16, body: str) -> http.Response {
@@ -800,7 +800,7 @@ priv layer VeinApp(
                     .None => ""
                 }
                 if app_url != "connect://" {
-                    if validate_outbound_url(app_url.clone(), prod_mode) is .Some(err_reason) {
+                    if validate_outbound_url_with_proxy(app_url.clone(), prod_mode, outbound_proxy.clone()) is .Some(err_reason) {
                         return with_epoch_header(
                             move json_response(403u16, "{\"error\":${json_quote(err_reason)},\"status\":403}"),
                             cell_epoch,
@@ -873,7 +873,7 @@ priv layer VeinApp(
                 if url.is_empty() {
                     return with_epoch_header(move json_response(400u16, "{\"error\":\"Missing url\"}"), cell_epoch)
                 }
-                if validate_outbound_url(url.clone(), prod_mode) is .Some(err_reason) {
+                if validate_outbound_url_with_proxy(url.clone(), prod_mode, outbound_proxy.clone()) is .Some(err_reason) {
                     return with_epoch_header(
                         move json_response(403u16, "{\"error\":${json_quote(err_reason)},\"status\":403}"),
                         cell_epoch,
@@ -1975,7 +1975,7 @@ pub fn main() -> u8 {
                 ""
             }
             let proxy_label = if use_proxy { " · proxy=ON" } else { "" }
-            std.sys.Stdio.eprintln("vein 0.5.0 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$state_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+            std.sys.Stdio.eprintln("vein 0.5.1 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$state_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
             let reactor_cfg = http.ClientReactorConfig {
                 allow_http: transport_allow_http,

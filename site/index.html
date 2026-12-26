@@ -165,6 +165,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 8px 24px; }
   <div class="wrap">
     <a class="brand" href="#top"><img src="./img/logo-2d-mark.webp" alt="" width="40" height="40"><span>Vein</span></a>
     <nav class="nav-links" aria-label="Main">
+      <a href="/docs">Docs</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#sdk">SDK &amp; MCP</a>
       <a href="#cloud">Cloud</a>
@@ -187,7 +188,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 8px 24px; }
           <pre id="install">curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/install.sh | sh</pre>
           <button class="copy" id="copy" type="button" aria-live="polite">Copy</button>
         </div>
-        <p class="note">Prebuilt binaries for Apple Silicon and Linux. For containers, Litestream or scoped bulk actions, <a href="https://github.com/TheLiberal/vein/blob/main/docs-site/content/docs/self-hosting/deploy.mdx">build from source</a>.</p>
+        <p class="note">Prebuilt binaries for Apple Silicon and Linux. For containers, Litestream or scoped bulk actions, <a href="/docs/self-hosting/deploy">see the deploy guide</a>.</p>
         <div class="ctas">
           <a class="btn btn-main" href="https://github.com/TheLiberal/vein">Self-host from GitHub</a>
           <a class="btn btn-glass glass" href="#cloud">Vein Cloud</a>
@@ -201,7 +202,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 8px 24px; }
       <div>
         <h2>Change one line. Keep every function.</h2>
         <p class="quiet">Alias the package and your imports, middleware, and Next.js, Express, Hono or Edge handlers stay as they are.</p>
-        <p class="quiet">Alias the package and your imports, middleware, and Next.js, Express, Hono or Edge handlers stay as they are. Unit-test multi-step workflows in under 2 ms with <code>@vein-dev/sdk/test</code>. The <a href="https://github.com/TheLiberal/vein/blob/main/docs/MIGRATION.md">migration guide</a> covers the rest.</p>
+        <p class="quiet">Alias the package and your imports, middleware, and Next.js, Express, Hono or Edge handlers stay as they are. Unit-test multi-step workflows in under 2 ms with <code>@vein-dev/sdk/test</code>. The <a href="/docs/migration-from-inngest">migration guide</a> covers the rest.</p>
       </div>
       <div class="code glass" tabindex="0" role="region" aria-label="package.json change">
 <pre><span class="quiet">// package.json</span>
@@ -218,7 +219,7 @@ import { serve } from "inngest/next";</pre>
   <section id="benchmarks">
     <div class="wrap">
       <h2>Measured, not estimated</h2>
-      <p class="lead quiet">The scripts are in the repo, and <a href="https://github.com/TheLiberal/vein/blob/main/docs/BENCHMARKS.md">the full report</a> includes the check where Vein came out slightly slower.</p>
+      <p class="lead quiet">The scripts are in the repo, and <a href="/docs/benchmarks">the full report</a> includes the check where Vein came out slightly slower.</p>
 
       <div class="bench">
         <h3>Type-checking 620 functions</h3>
@@ -279,7 +280,7 @@ node cli/dist/cli.js replay &lt;runId&gt;
 node cli/dist/cli.js mcp --url http://127.0.0.1:8288</pre>
         </div>
       </div>
-      <p class="quiet">The <a href="https://github.com/TheLiberal/vein/blob/main/docs-site/content/docs/cli-and-mcp.mdx">MCP reference</a> covers all 19 tools and the three JSON resources for engine status, registered functions and recent failures. Browse 25 compact functions at a time and send events to a specific environment. Trigger-and-wait reports unmatched event names early.</p>
+      <p class="quiet">The <a href="/docs/cli-and-mcp">MCP reference</a> covers all 19 tools and the three JSON resources for engine status, registered functions and recent failures. Browse 25 compact functions at a time and send events to a specific environment. Trigger-and-wait reports unmatched event names early.</p>
       <p class="quiet">On Cloud deployments with management routing enabled, use <code>vein mcp --url https://api.vein.run</code> with a scoped token and tenant ID. Public routing is pending integration. Owners can download a SQLite copy with <code>vein pull --out ./vein-prod.db</code> and inspect runs offline with <code>vein mcp --snapshot ./vein-prod.db</code>.</p>
       <h3 class="apps-title">Example apps</h3>
       <ul class="apps">
@@ -302,7 +303,7 @@ node cli/dist/cli.js mcp --url http://127.0.0.1:8288</pre>
           <tr><th scope="row">Backups</th><td data-plan="Self-hosted">Built-in Litestream S3/R2 replication</td><td data-plan="Cloud, planned">5–10s R2 LTX + bundled 60s S3 Object Lock (WORM) + Event Journal</td></tr>
           <tr><th scope="row">Deploy</th><td data-plan="Self-hosted">Source builds for Docker, hosted containers or a VPS</td><td data-plan="Cloud, planned">1 process + 1 SQLite DB + 1 signing key per tenant (Fly + AWS)</td></tr>
           <tr><th scope="row">Failover</th><td data-plan="Self-hosted">You run it</td><td data-plan="Cloud, planned">Async DR on Pro/Dedicated; 3-domain consensus HA on $299+ Enterprise</td></tr>
-          <tr><th scope="row">Read more</th><td data-plan="Self-hosted"><a href="https://github.com/TheLiberal/vein/blob/main/docs/HOSTING.md">Hosting guide</a></td><td data-plan="Cloud, planned"><a href="https://github.com/TheLiberal/vein/blob/main/docs/CLOUD_ARCHITECTURE.md">Cloud architecture</a></td></tr>
+          <tr><th scope="row">Read more</th><td data-plan="Self-hosted"><a href="/docs/self-hosting/ha-multi-cloud">Self-hosted HA guide</a></td><td data-plan="Cloud"><a href="/docs/cloud">Vein Cloud docs</a></td></tr>
         </tbody>
       </table>
     </div>

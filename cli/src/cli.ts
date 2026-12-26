@@ -17,7 +17,7 @@ function readCliVersion(): string {
     const pkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf8"));
     if (typeof pkg.version === "string" && pkg.version) return pkg.version;
   } catch {}
-  return "0.5.0";
+  return "0.5.1";
 }
 
 const CLI_VERSION = readCliVersion();

@@ -405,6 +405,15 @@ pub fn validate_outbound_url(url: str, prod_mode: bool) -> Option<str> needs { h
     }
 }
 
+/// Validate an outbound URL, delegating DNS and IP checks to `outbound_proxy` when configured
+/// (isolated tenant cells block port 53 and route all egress through a host-side SSRF proxy).
+pub fn validate_outbound_url_with_proxy(url: str, prod_mode: bool, outbound_proxy: str) -> Option<str> needs { http.HostLookup } {
+    if !outbound_proxy.is_empty() {
+        return check_outbound_url_syntax(url, prod_mode)
+    }
+    validate_outbound_url(url, prod_mode)
+}
+
 /// Validate that a configured `VEIN_OUTBOUND_PROXY` URL is a valid http:// or https:// URL.
 pub fn validate_proxy_url(proxy_url: str) -> Option<str> {
     let trimmed = proxy_url.trim()

@@ -1310,6 +1310,13 @@ if (import.meta.main && process.argv[2] === "stage") {
         );
         if (!sync && r.ok && leaseStillHeld(cell))
           receipt(cell.file, eventId, bodyHash, seq, true, previous);
+        if (sync) {
+          const text = await r.text().catch(() => "");
+          return new Response(text || null, {
+            status: r.status,
+            headers: text ? { "content-type": "application/json" } : undefined,
+          });
+        }
         return new Response(null, { status: r.status });
       } finally {
         cell.busy--;

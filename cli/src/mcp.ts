@@ -17,7 +17,7 @@ function readMcpVersion(): string {
     const pkg = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"));
     if (typeof pkg.version === "string" && pkg.version) return pkg.version;
   } catch {}
-  return "0.5.0";
+  return "0.5.1";
 }
 const MCP_VERSION = readMcpVersion();
 

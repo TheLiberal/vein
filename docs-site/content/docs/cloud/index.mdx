@@ -1,0 +1,46 @@
+---
+title: Vein Cloud Overview
+description: Managed durable execution at vein.run — isolated Blood + SQLite cells, zero-event-loss Cloudflare Durable Object journal, 3-region lease quorum, Run Inspector, Environments, Webhooks, and zero-lock-in vein pull.
+---
+
+**Vein Cloud** (`https://api.vein.run` · Console at `https://app.vein.run`) is the managed, multi-cloud HA deployment of Vein. Every tenant runs in an isolated Blood + SQLite WAL cell with continuous Litestream replication and **zero vendor lock-in** — you can export your complete SQLite database at any time with `vein pull`, or deploy the exact same stack yourself using the [Self-Hosted HA Guide](/docs/self-hosting/ha-multi-cloud).
+
+## Architecture Guarantees
+
+- **0-Event-Loss Edge Journal:** `POST https://api.vein.run/e/<event-key>` writes to a per-tenant Cloudflare Durable Object SQLite journal before returning `HTTP 202`, then delivers to your active Blood cell with epoch-fenced receipts.
+- **3-Region Lease Quorum:** Control-plane leases require consensus across 3 independent regional voters so a single-cloud or single-region outage can never cause split-brain execution.
+- **Isolated Tenant Cells:** Each tenant runs in its own Linux network namespace (`netns`), `nftables` egress policy, unprivileged UID (`setpriv`), and private NVMe SQLite WAL file replicated continuously via Litestream to R2/S3.
+- **Same Wire Protocol:** Point any existing Inngest v3 or `@vein-dev/sdk` app at Vein Cloud by setting `INNGEST_BASE_URL=https://api.vein.run` and your tenant's `INNGEST_EVENT_KEY` / `INNGEST_SIGNING_KEY`.
+
+## Core Capabilities
+
+| Capability | Details |
+|---|---|
+| **Auth, Teams & RBAC** | Passkeys (WebAuthn), GitHub & Google OAuth, magic links, `owner` / `admin` / `developer` / `readonly` roles, scoped org API keys (`admin`, `readonly`, `mcp`, `ingest`), CIDR IP allowlists, Enterprise SAML, and CSV/JSON audit logs. |
+| **Console Run Inspector** | Live Run Inspector, step waterfall, queue/throttle/concurrency diagnostics ("Why is this run waiting?"), pause/rewind/replay, and browser-side decryption for E2EE payloads. |
+| **Remote CLI & 19-Tool MCP** | Run `vein login`, `vein status --url https://api.vein.run`, `vein runs --url https://api.vein.run`, or `vein mcp --url https://api.vein.run` against your cloud tenant with scoped RBAC. |
+| **Zero-Lock-In `vein pull`** | Stream a sanitized, SHA-256-verified SQLite 3 snapshot straight from your live cell (`vein pull --out ./vein.db`) and inspect offline (`vein runs --snapshot ./vein.db`) without dispatching work. |
+| **Environments & Preview Sync** | Isolated `production`, `staging`, and ephemeral `preview` cells with signed Vercel & GitHub preview deployment webhooks. |
+| **Signed Inbound Webhooks** | First-class signed webhook sources (Stripe, GitHub, Resend, generic HMAC) that verify signatures at the edge and emit durable Vein events with idempotent journal IDs. |
+| **Edge `connect()` & Realtime** | Persistent worker WebSockets (`connect()`) and browser/server Realtime SSE + WebSocket subscriptions over `api.vein.run`. |
+| **Alerting, OTel & Billing** | Per-environment failure/DLQ alerts (Slack, Discord, PagerDuty, webhooks), Prometheus `/metrics` & OTLP export, Free/Pro/Enterprise plans, hard/soft spend caps, BYO-S3 replicas, and zero-downtime rolling engine upgrades. |
+
+## Quick Connect from Any App
+
+```bash
+export INNGEST_BASE_URL="https://api.vein.run"
+export INNGEST_EVENT_KEY="<your-vein-cloud-event-key>"
+export INNGEST_SIGNING_KEY="<your-vein-cloud-signing-key>"
+export VEIN_SERVE_HOST="https://your-app.example.com"
+```
+
+Then inspect your live cloud tenant from your terminal or AI coding agent:
+
+```bash
+export VEIN_CLOUD_TOKEN="<your-org-or-scoped-token>"
+export VEIN_TENANT_ID="<your-tenant-uuid>"
+
+vein status --url https://api.vein.run
+vein runs --url https://api.vein.run
+vein pull --url https://api.vein.run --out ./vein-backup.db
+```

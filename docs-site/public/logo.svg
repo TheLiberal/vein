@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="vein-grad" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF453A" />
+      <stop offset="55%" stop-color="#E52521" />
+      <stop offset="100%" stop-color="#991111" />
+    </linearGradient>
+    <filter id="vein-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#09090C" />
+  <rect x="2" y="2" width="124" height="124" rx="26" stroke="#22222C" stroke-width="2" />
+  <!-- Precision vascular Y-conduit -->
+  <path d="M36 28 L64 68 L92 28" stroke="url(#vein-grad)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M64 68 L64 102" stroke="url(#vein-grad)" stroke-width="11" stroke-linecap="round" />
+  <!-- Secondary branch conduit -->
+  <path d="M64 68 L94 86" stroke="#FF453A" stroke-opacity="0.45" stroke-width="5" stroke-linecap="round" />
+  <!-- Arterial pulse nodes -->
+  <circle cx="36" cy="28" r="6.5" fill="#ECE8E0" />
+  <circle cx="92" cy="28" r="6.5" fill="#ECE8E0" />
+  <circle cx="64" cy="68" r="9" fill="#FF3B30" filter="url(#vein-glow)" />
+  <circle cx="64" cy="68" r="3.5" fill="#FFF5F5" />
+  <circle cx="64" cy="102" r="5.5" fill="#10B981" />
+  <circle cx="94" cy="86" r="4" fill="#F59E0B" />
+</svg>
