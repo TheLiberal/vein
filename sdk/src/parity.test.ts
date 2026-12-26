@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { expect, test } from "bun:test";
 import {
   createStepTools, encryptionMiddleware, Inngest, InngestMiddleware, NonRetriableError, RetryAfterError, serve, TestEngine,
@@ -976,4 +977,43 @@ test("TestEngine snapshots wait and invoke mocks before initialization and write
     expect(calls).toBe(0);
   }
   expect((await new TestEngine({ function: fn, ...mocks }).execute()).result).toEqual([{ value: 1 }, 2]);
+});
+
+test("queued callbacks and sends preserve each caller's async context across replay", async () => {
+  const tenant = new AsyncLocalStorage<string>();
+  const sent: string[] = [];
+  const client = new Inngest({ id: "app", isDev: true, fetch: async (_, init) => {
+    const [event] = JSON.parse(String(init?.body));
+    sent.push(event.name + ":" + tenant.getStore());
+    return Response.json({ ids: [event.id] });
+  } });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+    await step.sleep("before", 1);
+    return Promise.all(["A", "B"].map(key => tenant.run(key, async () => {
+      const value = await step.run("load-" + key, async () => {
+        await Promise.resolve();
+        return tenant.getStore();
+      });
+      await step.sendEvent("emit-" + key, { name: key, id: key, data: {} });
+      return value;
+    })));
+  });
+  const { POST } = serve({ client, functions: [fn] });
+  const steps: Record<string, any> = { before: { data: null } };
+  for (let i = 0; i < 2; i++) {
+    const res = await POST(post({ name: "start" }, steps));
+    expect(res.status).toBe(206);
+    for (const op of await res.json()) steps[op.id] = { data: op.data };
+  }
+  expect(await (await POST(post({ name: "start" }, steps))).json()).toEqual(["A", "B"]);
+  expect(sent.sort()).toEqual(["A:A", "B:B"]);
+});
+
+test("void child invoke mocks replay as null", async () => {
+  const client = new Inngest({ id: "app" });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+    step.invoke("child", { function: "child" }));
+  const out = await new TestEngine({ function: fn, invokeMocks: { child: undefined } }).execute();
+  expect(out.error).toBeUndefined();
+  expect(out.result).toBeNull();
 });

@@ -89,7 +89,9 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
     let snapshot: { event: EventPayload; events: EventPayload[]; steps: Record<string, any> };
     try {
       waitMocks = JSON.parse(JSON.stringify(waits));
-      invokeMocks = JSON.parse(JSON.stringify(invokes));
+      // A child without a return value completes with JSON null.
+      const results = Object.fromEntries(Object.entries(invokes).map(([id, value]) => [id, value ?? null]));
+      invokeMocks = JSON.parse(JSON.stringify(results));
       inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });
       snapshot = { ...JSON.parse(inputs), steps: JSON.parse(JSON.stringify(fixtures)) };
     } catch {

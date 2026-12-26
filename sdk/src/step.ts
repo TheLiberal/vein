@@ -115,7 +115,9 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
 
 function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnController {
   const seenCounts = new Map<string, number>();
-  const pendingTasks: Array<() => Promise<StepOpcode>> = [];
+  const pendingTasks: Promise<StepOpcode>[] = [];
+  let releaseTasks!: () => void;
+  const ready = new Promise<void>(resolve => { releaseTasks = resolve; });
   let batchClosed = false;
   const terminalFailures = new Set<string>();
   let retryAfter: string | undefined;
@@ -163,8 +165,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       flushScheduled = false;
       return;
     }
+    releaseTasks();
     const opcodes = pendingTasks.length
-      ? await Promise.all(pendingTasks.map(task => task()))
+      ? await Promise.all(pendingTasks)
       : [pendingControl!];
     if (disposed) return;
     // Both consumers use the first failure. Prioritize the error that stops
@@ -205,7 +208,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     // a sibling has retried its failed prerequisite.
     if (batchClosed) return;
     if (!pendingTasks.length) void Promise.resolve().then(() => { batchClosed = true; });
-    pendingTasks.push(task);
+    // Register the continuation in the caller's async context. The flush
+    // releases the batch only after replay validation has finished.
+    pendingTasks.push(ready.then(task));
     scheduleFlush();
   }
 
