@@ -1378,3 +1378,34 @@ test("encrypted events distinguish serialized null from absent data", async () =
   expect(await (await POST(post(sent[0]))).json()).toEqual([null]);
   expect(await (await POST(post(sent[1]))).json()).toEqual([{}]);
 });
+
+test("omitted top-level JSON results become null in steps and HTTP responses", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  for (const value of [undefined, Symbol("test"), () => 1, { toJSON: () => undefined }]) {
+    const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+      const result = await step.run("empty", () => value);
+      if (result !== null) throw new Error("expected null replay");
+      return value;
+    });
+    const { POST } = serve({ client, functions: [fn] });
+    const first = await POST(post({ name: "go" }));
+    expect(first.status).toBe(206);
+    const [op] = await first.json();
+    expect(op.op).toBe("StepRun");
+    expect(op.data).toBeNull();
+    const final = await POST(post({ name: "go" }, { empty: { data: op.data } }));
+    expect(final.status).toBe(200);
+    expect(await final.text()).toBe("null");
+  }
+});
+
+test("child invocations distinguish explicit null from missing data", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  for (const data of [null, undefined]) {
+    const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+      step.invoke("child", { function: "child", data }));
+    const response = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+    expect(response.status).toBe(206);
+    expect((await response.json())[0].opts.payload.data).toEqual(data === undefined ? {} : null);
+  }
+});

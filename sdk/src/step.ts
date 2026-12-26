@@ -40,7 +40,13 @@ function yieldToEventLoop(): Promise<void> {
       port2.close();
       resolve();
     };
-    port2.postMessage(null);
+    try {
+      port2.postMessage(null);
+    } catch {
+      port1.close();
+      port2.close();
+      fallbackTimer(resolve, 0);
+    }
   });
 }
 
@@ -354,7 +360,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   function executeRun<T>(id: string, name: string, fn: () => unknown): Promise<T> {
     const execute = async () => {
       const result = await activeStep.run(ctx, fn);
-      return result === undefined ? null : JSON.parse(JSON.stringify(result));
+      return JSON.parse(JSON.stringify(result) ?? "null");
     };
     if (!managed) return execute();
     enqueue(async () => {
@@ -526,7 +532,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         opts: {
           function_id: fnId,
           payload: JSON.parse(JSON.stringify({
-            data: opts.data ?? {},
+            data: opts.data === undefined ? {} : opts.data,
             ...(opts.user ? { user: opts.user } : {}),
             ...(opts.v ? { v: opts.v } : {}),
           })),
