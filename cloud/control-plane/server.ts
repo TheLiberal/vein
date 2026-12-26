@@ -1,4 +1,6 @@
 import { tenantProxy } from "./proxy";
+import { Plans, replica, seal, open, region } from "./plans";
+import { Alerts } from "./alerts";
 import { Environments } from "./envs";
 import { Sources } from "./webhooks";
 import { Auth, config, cleanup } from "./auth";
@@ -72,6 +74,9 @@ if (!dev)
 const machines = new Map<string, string>(
   dev ? [] : Object.entries(JSON.parse(env("HOST_DIGESTS"))),
 );
+const exporters = new Map<string, string>(
+  dev ? [] : Object.entries(JSON.parse(process.env.EXPORT_DIGESTS ?? "{}")),
+);
 const edge = dev ? uuid() : env("EDGE_TOKEN");
 const mirrorToken = dev ? uuid() : env("MIRROR_TOKEN");
 const watermarkToken = dev ? uuid() : env("WATERMARK_TOKEN");
@@ -105,6 +110,13 @@ function billing() {
   }));
 }
 if (dev) await db.query("insert into accounts values('studio',5800)");
+const plans = new Plans(db),
+  alerts = new Alerts(service);
+if (!dev)
+  setInterval(
+    () => alerts.flush().catch(() => console.error("Alert sweep failed")),
+    15000,
+  );
 async function invalidate(tenant: string, version: number) {
   if (dev) return;
   const res = await fetch("https://api.vein.run/invalidate", {
@@ -152,7 +164,8 @@ async function api(req: Request, ip?: string) {
     );
   if (req.method === "GET" && path === "/healthz") return json({});
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
-  requireThat(req.method === "POST", 405);
+  const metrics = req.method === "GET" && ["/metrics", "/otlp"].includes(path);
+  requireThat(metrics || req.method === "POST", 405);
   if (!dev && path.startsWith("/wh/")) {
     await sources.receive(path.slice(4), req);
     return json({}, { status: 202 });
@@ -167,12 +180,16 @@ async function api(req: Request, ip?: string) {
     ).fulfill(await req.text(), req.headers.get("stripe-signature") ?? "");
     return json({});
   }
-  requireThat(req.headers.get("content-type") === "application/json", 415);
+  if (!metrics)
+    requireThat(req.headers.get("content-type") === "application/json", 415);
   const bearer = req.headers.get("authorization") ?? "";
   const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : "";
 
   const hash = await digest(token);
-  const b = (await req.json().catch(() => null)) as any;
+  const params = new URL(req.url).searchParams;
+  const b = metrics
+    ? { id: params.get("id"), org: params.get("org") ?? undefined }
+    : ((await req.json().catch(() => null)) as any);
   requireThat(b && typeof b === "object", 400);
   if (path.startsWith("/auth/")) return auth.handle(path, b, token, ip);
   requireThat(dev || token.length >= 32, 401);
@@ -186,7 +203,17 @@ async function api(req: Request, ip?: string) {
     requireThat(!dev, 425);
     return tenantProxy(service, teams, token, path, b, ip);
   }
-  if (!["/overview", "/checkout", "/provision", "/assignments"].includes(path))
+  if (
+    ![
+      "/overview",
+      "/checkout",
+      "/provision",
+      "/assignments",
+      "/plans",
+      "/subscribe",
+      "/portal",
+    ].includes(path)
+  )
     requireThat(isId(b.id), 400);
   if (path === "/route" && hash === (await digest(edge)))
     return json({ token: await service.snapshot(b.id) });
@@ -315,6 +342,44 @@ async function api(req: Request, ip?: string) {
         b.pending,
       ),
     );
+  if (host && path === "/usage") {
+    await alerts.report(host, b);
+    return json({});
+  }
+  if (host && path === "/upgrade-status") {
+    await db.query(
+      "update cell_placement p set engine_version=$4, upgrade_ok=$5 from epochs e where p.tenant=$1 and p.epoch=$2 and p.desired_version=$3 and e.tenant=p.tenant and e.epoch=p.epoch and e.host=$6",
+      [b.id, b.epoch, b.version, b.actual, b.ok, host],
+    );
+    return json({});
+  }
+  if (path === "/upgrade" && hash === (await digest(operator))) {
+    requireThat(
+      typeof b.version === "string" && /^\d+\.\d+\.\d+$/.test(b.version),
+      400,
+    );
+    requireThat(
+      (
+        await db.query(
+          "update cell_placement set desired_version=$3,upgrade_ok=null where tenant=$1 and epoch=$2 returning tenant",
+          [b.id, b.epoch, b.version],
+        )
+      ).length,
+    );
+    return json({});
+  }
+  if (
+    path === "/replica-target" &&
+    exporters.get(hash) === b.id + ":" + b.epoch
+  ) {
+    const [row] = await db.query(
+      "select ciphertext from replicas join cell_placement using(tenant) where tenant=$1 and epoch=$2",
+      [b.id, b.epoch],
+    );
+    return json(
+      row ? open(service.derive("replicas"), b.id, row.ciphertext) : null,
+    );
+  }
   const { org: owner, actor } = await teams.authorize(
     db.query,
     path,
@@ -322,7 +387,49 @@ async function api(req: Request, ip?: string) {
     b.org,
     ip,
   );
+  if (metrics) return alerts.metrics(owner, b.id, path === "/otlp");
+  if (["/plans", "/subscribe", "/portal", "/alerts", "/replica"].includes(path))
+    await audit(
+      db.query,
+      owner,
+      actor,
+      path.slice(1) + ".request",
+      b.id ?? owner,
+    );
   switch (path) {
+    case "/plans":
+      return json(await plans.configure(owner, b));
+    case "/subscribe":
+    case "/portal": {
+      requireThat(!dev, 503);
+      const { stripe } = await billing();
+      return json(
+        path === "/subscribe"
+          ? await plans.subscribe(stripe, owner, b)
+          : await plans.portal(stripe, owner),
+      );
+    }
+    case "/alerts":
+      return json(await alerts.rule(owner, b));
+    case "/replica": {
+      requireThat(
+        (
+          await db.query("select 1 from tenants where id=$1 and owner=$2", [
+            b.id,
+            owner,
+          ])
+        ).length,
+        404,
+      );
+      if (b.remove === true)
+        await db.query("delete from replicas where tenant=$1", [b.id]);
+      else
+        await db.query(
+          "insert into replicas values($1,$2) on conflict(tenant) do update set ciphertext=$2",
+          [b.id, seal(service.derive("replicas"), b.id, replica(b))],
+        );
+      return json({});
+    }
     case "/environments":
       return json(await environments.manage(owner, b, actor));
     case "/sources":
@@ -351,16 +458,19 @@ async function api(req: Request, ip?: string) {
     }
     case "/overview": {
       const [account] = await db.query(
-        "select balance from accounts where id=$1",
+        "select balance,coalesce(tier,'prepaid') tier,cells,soft,hard,auto_topup from accounts left join plans on owner=id where id=$1",
         [owner],
       );
       requireThat(account, 403);
       return json({
         ...account,
+        regions: ["iad", "fra", "sin"].filter((k) =>
+          Object.hasOwn(service.hosts, k),
+        ),
         dev,
         quorum: !!quorum,
         tenants: await db.query(
-          `select t.id,t.name,t.credential_version,p.epoch,e.host,p.backup_at,
+          `select t.id,t.name,t.credential_version,p.epoch,e.host,p.backup_at,p.engine_version,p.desired_version,p.upgrade_ok,
  coalesce(l.expires>clock_timestamp(),false) active from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) left join leases l using(tenant,epoch) where t.owner=$1 order by t.name`,
           [owner],
         ),
@@ -375,8 +485,31 @@ async function api(req: Request, ip?: string) {
       });
     }
     case "/provision":
-      return json(await service.provision(owner, b.name, b.operation, actor));
+      requireThat(
+        isId(b.operation) && Object.hasOwn(service.hosts, region(b.region)),
+        400,
+      );
+      if (
+        !dev &&
+        (
+          await db.query(
+            "select 1 from plans where owner=$1 and auto_topup and not exists(select 1 from tenants where owner=$1 and operation=$2)",
+            [owner, b.operation],
+          )
+        ).length
+      ) {
+        requireThat(
+          typeof b.name === "string" && /^[\w -]{1,48}$/.test(b.name),
+          400,
+        );
+        await plans.refill((await billing()).stripe, owner, b.operation);
+      }
+      return json(
+        await service.provision(owner, b.name, b.operation, actor, b.region),
+      );
     case "/signing-key":
+    case "/inspect":
+    case "/replay":
     case "/sync": {
       requireThat(isId(b.id), 400);
       const [cell] = await db.query(
@@ -388,11 +521,36 @@ async function api(req: Request, ip?: string) {
         db.query,
         owner,
         actor,
-        path === "/sync" ? "sync.request" : "signing-key",
+        path === "/sync" ? "sync.request" : path.slice(1),
         b.id,
       );
       if (path === "/signing-key")
         return json({ signingKey: service.derive("signing:" + b.id) });
+      if (path !== "/sync") {
+        requireThat(
+          !dev &&
+            new URL(service.hosts[cell.host]).protocol === "https:" &&
+            typeof b.run === "string" &&
+            /^[\w-]{1,128}$/.test(b.run),
+          400,
+        );
+        const result = await fetch(
+          service.hosts[cell.host] + path + "/" + b.id,
+          {
+            method: "POST",
+            headers: {
+              authorization:
+                "Bearer " + service.derive("admin:" + cell.epoch + ":" + b.id),
+              "X-Vein-Cell-Epoch": String(cell.epoch),
+            },
+            body: JSON.stringify({ run: b.run }),
+            redirect: "error",
+            signal: AbortSignal.timeout(6000),
+          },
+        );
+        requireThat(result.ok, result.status);
+        return json(await result.json());
+      }
       requireThat(
         !dev &&
           typeof b.url === "string" &&
@@ -470,7 +628,7 @@ Bun.serve({
     for (const [k, v] of Object.entries({
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Headers": "Authorization, Content-Type",
-      "Access-Control-Allow-Methods": "POST",
+      "Access-Control-Allow-Methods": "GET, POST",
       "Access-Control-Expose-Headers": "X-Next-Cursor",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
