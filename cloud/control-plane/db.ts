@@ -12,6 +12,9 @@ export async function local(): Promise<DB> {
   const db = new PGlite();
   await db.exec(await Bun.file(import.meta.dir + "/001.sql").text());
   await db.exec(await Bun.file(import.meta.dir + "/002.sql").text());
+  await db.exec(
+    await Bun.file(import.meta.dir + "/004_envs_webhooks.sql").text(),
+  );
   return {
     query: async (s, p) => (await db.query<Record<string, any>>(s, p)).rows,
     transaction: (fn) =>
