@@ -80,23 +80,30 @@ export async function executeTurn(
       }
       // Close the turn before async cleanup can let abandoned sibling writes start.
       controller.dispose();
-      if (!interrupt && result.error !== undefined) {
-        const batch = controller.drainStarted(result.error);
-        if (batch) interrupt = await batch;
-      }
+      // Drain released callbacks before cleanup, but only encode the handler
+      // failure after middleware has applied redaction and retry policy.
+      const started = !interrupt ? controller.started : undefined;
+      if (started && result.error !== undefined) await started;
       hooks.reverse();
       for (const hook of hooks) await cleanup("afterExecution", () => hook.afterExecution?.());
       let json: string | undefined;
       if (!interrupt) {
         for (const hook of hooks) {
-          const output = await hook.transformOutput?.({ result });
-          if (output?.result) result = { ...result, ...output.result };
+          try {
+            const output = await hook.transformOutput?.({ result });
+            if (output?.result) result = { ...result, ...output.result };
+          } catch (error) {
+            result = { error: error ?? new Error("Output transformation failed") };
+          }
         }
         // A serializer can fail after transformation. Notify completion hooks
         // only once the wire outcome is known.
         if (result.error === undefined) {
           try { json = JSON.stringify(result.data) ?? "null"; }
           catch (error) { result = { error: error ?? new Error("Result serialization failed") }; }
+        }
+        if (started && result.error !== undefined) {
+          interrupt = controller.handlerFailure(await started, result.error);
         }
         for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result: { ...result } }));
       }

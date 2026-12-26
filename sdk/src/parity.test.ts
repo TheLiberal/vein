@@ -1563,3 +1563,44 @@ test("terminal handler errors take precedence over a started retryable step", as
   expect(out.turns).toBe(1);
   expect(out.steps.write).toEqual({ data: 42 });
 });
+
+test("started writes survive returned and thrown middleware errors without exposing the handler error", async () => {
+  for (const throws of [false, true]) {
+    const seen: string[] = [];
+    let writes = 0;
+    const client = new Inngest({ id: "app", isDev: true, middleware: [
+      new InngestMiddleware({ name: "redact", init: () => ({ onFunctionRun: () => ({
+        transformOutput({ result }) {
+          seen.push("transform:" + result.error.message);
+          if (throws) throw new RetryAfterError("redacted", "3s");
+          return { result: { error: new NonRetriableError("redacted") } };
+        },
+        finished({ result }) { seen.push("finished:" + result.error.message); },
+      }) }) }),
+    ] });
+    const fn = client.createFunction({ id: "task", retries: 1 }, { event: "go" }, ({ step }) => {
+      let started!: () => void;
+      const signal = new Promise<void>(resolve => { started = resolve; });
+      return Promise.all([
+        step.run("write", async () => { started(); await Bun.sleep(10); writes++; return 42; }),
+        signal.then(() => { throw new Error("secret-detail"); }),
+      ]);
+    });
+    const response = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+    expect(response.status).toBe(206);
+    expect(response.headers.get("x-inngest-no-retry")).toBe(throws ? null : "true");
+    expect(response.headers.get("retry-after")).toBe(throws ? "3" : null);
+    const ops = await response.json();
+    expect(JSON.stringify(ops)).not.toContain("secret-detail");
+    expect(ops.find((op: any) => op.op === "StepError").error.message).toBe("redacted");
+    expect(ops.find((op: any) => op.id === "write").data).toBe(42);
+    expect(seen).toEqual(["transform:secret-detail", "finished:redacted"]);
+    seen.length = 0;
+    const out = await new TestEngine({ function: fn, attempt: throws ? 1 : 0 }).execute();
+    expect(out.error?.message).toBe("redacted");
+    expect(out.steps.write).toEqual({ data: 42 });
+    expect(out.turns).toBe(1);
+    expect(seen).toEqual(["transform:secret-detail", "finished:redacted"]);
+    expect(writes).toBe(2);
+  }
+});

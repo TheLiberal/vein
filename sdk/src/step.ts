@@ -188,7 +188,8 @@ export interface StepTurnController {
    */
   turnInterrupt: Promise<StepInterrupt>;
   /** Preserve writes already released before the handler settled. */
-  drainStarted(error: unknown): Promise<StepInterrupt> | undefined;
+  readonly started: Promise<StepOpcode[]> | undefined;
+  handlerFailure(ops: StepOpcode[], error: unknown): StepInterrupt;
   /** Cancel the turn watcher when the handler finishes normally without new steps. */
   dispose(): void;
 }
@@ -621,10 +622,11 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     setCodec(value) { codec = value; },
     step: stepTools,
     turnInterrupt,
-    drainStarted(error) {
+    get started() { return started; },
+    handlerFailure(ops, error) {
       // The engine commits sibling successes before processing a StepError.
       // A reserved ID keeps handler failures distinct from user steps.
-      return started?.then(ops => batchResult([...ops, recordFailure(handlerFailureId, "Handler", error)]));
+      return batchResult([...ops, recordFailure(handlerFailureId, "Handler", error)]);
     },
     dispose() {
       disposed = true;
