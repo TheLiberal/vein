@@ -1162,52 +1162,34 @@ priv layer VeinApp(
                         4
                     } else {
                         let ack_ts = now_ms()
-                        match (try st.get_running_run_record(run_id.clone())) {
+                        match (try connect_lease(mut st, run_id, env_raw, fn_id_filter, generation, ack_ts)) {
                             .Err(_) => 2
-                            .Ok(.None) => {
-                                match (try st.connect_run_exists(run_id.clone(), env_raw.clone(), fn_id_filter.clone())) {
-                                    .Ok(true) => 1
-                                    .Ok(false) => 3
-                                    .Err(_) => 2
+                            .Ok(.Missing) => 3
+                            .Ok(.Stale) => 1
+                            .Ok(.Current(rec)) => {
+                                let synthetic_resp = http.ClientResponse {
+                                    status,
+                                    headers: headers.clone(),
+                                    body: std.bytes.of_str(resp_body),
                                 }
-                            }
-                            .Ok(.Some(rec)) => {
-                                let env_mismatch = !env_raw.is_empty() && rec.env != env_raw
-                                let fn_mismatch = !fn_id_filter.is_empty() && rec.fn_id != fn_id_filter
-                                if env_mismatch || fn_mismatch {
-                                    3
-                                } else if rec.finish_deadline_ms > 0 && ack_ts >= rec.finish_deadline_ms {
-                                    match (try st.tick_timers(ack_ts)) {
-                                        .Ok(()) => 1
-                                        .Err(_) => 2
-                                    }
-                                } else if generation <= 0 || generation != rec.claim_gen {
-                                    1
+                                if (try st.begin_tx()) is .Err(_) {
+                                    2
                                 } else {
-                                    let synthetic_resp = http.ClientResponse {
-                                        status,
-                                        headers: headers.clone(),
-                                        body: std.bytes.of_str(resp_body),
-                                    }
-                                    if (try st.begin_tx()) is .Err(_) {
-                                        2
-                                    } else {
-                                        let applied = apply_run_response(mut st, rec, synthetic_resp, ack_ts)
-                                        if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                                            st.rollback_if_in_tx()
-                                            4
-                                        } else if applied {
-                                            match (try st.commit_tx()) {
-                                                .Ok(()) => 0
-                                                .Err(_) => {
-                                                    st.rollback_if_in_tx()
-                                                    2
-                                                }
+                                    let applied = apply_run_response(mut st, rec, synthetic_resp, ack_ts)
+                                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                        st.rollback_if_in_tx()
+                                        4
+                                    } else if applied {
+                                        match (try st.commit_tx()) {
+                                            .Ok(()) => 0
+                                            .Err(_) => {
+                                                st.rollback_if_in_tx()
+                                                2
                                             }
-                                        } else {
-                                            st.rollback_if_in_tx()
-                                            2
                                         }
+                                    } else {
+                                        st.rollback_if_in_tx()
+                                        2
                                     }
                                 }
                             }

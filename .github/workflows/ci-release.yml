@@ -51,7 +51,7 @@ jobs:
           cd engine
           blood pkg update
           blood check
-          blood test
+          blood test --release --slowest 5
           mkdir -p ../bin
           blood build vein.main -o ../bin/vein --release
           ls -lh ../bin/vein
