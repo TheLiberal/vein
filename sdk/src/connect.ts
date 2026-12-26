@@ -16,7 +16,7 @@ export interface ConnectOptions {
   signingKey?: string;
   /** Admin token for authenticating connect registration/poll/ack (env: VEIN_ADMIN_TOKEN). */
   adminToken?: string;
-  /** Max concurrent executions pulled per poll (default 16). */
+  /** Max concurrent executions pulled per poll, 1–100 (default 16). */
   maxWorkerConcurrency?: number;
   /** Idle poll interval in ms (default 50). */
   pollIntervalMs?: number;
@@ -39,6 +39,9 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
   }
   const baseUrl = (opts.baseUrl ?? opts.apps[0].client.getBaseUrl()).replace(/\/$/, "");
   const limit = opts.maxWorkerConcurrency ?? 16;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new RangeError("maxWorkerConcurrency must be an integer from 1 to 100");
+  }
   const pollMs = opts.pollIntervalMs ?? 50;
   const procEnv: Record<string, string | undefined> | undefined = (globalThis as any).process?.env;
   const nonEmpty = (v: string | undefined) => (v && v.length > 0 ? v : undefined);
@@ -91,6 +94,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
   let closed = false;
   let closeDeadline: number | null = null;
 
+  const failedPolls = new Set<ConnectAppConfig>();
   const loop = (async () => {
     while (!closed) {
       let ranAny = false;
@@ -113,8 +117,16 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               claimTokens: true,
             }),
           });
-          if (!pollRes.ok) continue;
-          const { runs } = (await pollRes.json()) as {
+          if (!pollRes.ok) {
+            if (!failedPolls.has(app)) {
+              app.client.logger.warn(`Vein connect() poll failed for ${app.client.id} (${pollRes.status}), retrying`);
+              failedPolls.add(app);
+            }
+            continue;
+          }
+          failedPolls.delete(app);
+          const { runs, repoll } = (await pollRes.json()) as {
+            repoll?: boolean;
             runs: Array<{
               runId: string;
               fnId: string;
@@ -124,6 +136,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
               payload: any;
             }>;
           };
+          if (repoll === true) ranAny = true;
           if (!runs || runs.length === 0) continue;
           ranAny = true;
 

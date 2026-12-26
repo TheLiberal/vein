@@ -480,7 +480,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
       const ifExpr =
         opts.if ??
-        (opts.match ? `event.${opts.match} == async.${opts.match}` : undefined);
+        (opts.match != null ? `event.${opts.match} == async.${opts.match}` : undefined);
 
       control({
         op: "WaitForEvent",
@@ -489,7 +489,8 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         opts: {
           event: expectedEvent,
           timeout: durationToString(opts.timeout),
-          ...(ifExpr ? { if: ifExpr } : {}),
+          // Older engines only read "if". Tell newer engines which grammar to use.
+          ...(ifExpr != null ? { if: ifExpr, conditionKind: opts.if != null ? "if" : "match" } : {}),
         },
       });
       return neverResolve<TEvent | null>();

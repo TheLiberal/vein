@@ -9,10 +9,9 @@ import {
   serve,
 } from "./index.js";
 
-const VEIN_PORT = 18288;
-const APP_PORT = 18388;
+const reservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+const VEIN_PORT = reservation.port;
 const VEIN_URL = `http://127.0.0.1:${VEIN_PORT}`;
-const APP_URL = `http://127.0.0.1:${APP_PORT}/api/inngest`;
 
 let tempDir: string;
 let veinProc: ReturnType<typeof Bun.spawn>;
@@ -138,8 +137,9 @@ const waitForEventFn = vein.createFunction(
   async ({ event, step }) => {
     const approval = await step.waitForEvent("await-approval", {
       event: "test/approved",
-      timeout: new Date(Date.now() + 10000),
-      if: "event.data.ticketId == async.data.ticketId",
+      timeout: event.data.strictFilter || event.data.emptyMatch ? "1s" : new Date(Date.now() + 10000),
+      ...(event.data.strictFilter ? { if: "event.data.ticket-id == async.data.ticket-id" }
+        : event.data.useMatch ? { match: "data.ticket-id" } : { if: event.data.emptyFilter ? "" : "event.data.ticketId == async.data.ticketId" }),
     });
     return { approvedBy: approval?.data?.by ?? null };
   }
@@ -270,6 +270,7 @@ beforeAll(async () => {
   const binPath = join(import.meta.dir, "../../bin/vein");
 
   // Start the Blood Vein engine
+  reservation.stop();
   veinProc = Bun.spawn([
     binPath,
     "--port",
@@ -300,7 +301,8 @@ beforeAll(async () => {
   });
 
   appServer = Bun.serve({
-    port: APP_PORT,
+    hostname: "127.0.0.1",
+    port: 0,
     fetch: (req) => {
       const u = new URL(req.url);
       if (u.pathname === "/api/inngest") {
@@ -314,7 +316,7 @@ beforeAll(async () => {
   const syncRes = await fetch(`${VEIN_URL}/api/v1/apps/sync`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url: APP_URL }),
+    body: JSON.stringify({ url: `http://127.0.0.1:${appServer.port}/api/inngest` }),
   });
   const syncJson = (await syncRes.json()) as { synced: number };
   expect(syncJson.synced).toBe(registeredFunctions.length);
@@ -421,6 +423,46 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
       );
     });
     expect(doneRun.output).toEqual({ approvedBy: "alice" });
+  });
+
+  test("waitForEvent.match accepts hyphenated JSON fields", async () => {
+    await vein.send({ name: "test/request-approval", data: { useMatch: true, "ticket-id": "t-2" } });
+    const waiting = await waitFor(async () => {
+      const runs: any = await (await fetch(`${VEIN_URL}/v1/runs`)).json();
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-wait-for-approval" && r.status === "WAITING");
+    });
+    await vein.send({ name: "test/approved", data: { by: "unrelated" } });
+    await vein.send({ name: "test/approved", data: { "ticket-id": "t-2", by: "bob" } });
+    const done = await waitFor(async () => {
+      const runs: any = await (await fetch(`${VEIN_URL}/v1/runs`)).json();
+      return runs.data.find((r: any) => r.id === waiting.id && r.status === "COMPLETED");
+    });
+    expect(done.output).toEqual({ approvedBy: "bob" });
+  });
+
+  test.each([
+    { reason: "an invalid explicit filter", options: { strictFilter: true }, ticket: "t-3" },
+    { reason: "an empty shorthand identifier", options: { useMatch: true, emptyMatch: true }, ticket: "" },
+  ])("waitForEvent times out on $reason", async ({ options, ticket }) => {
+    await vein.send({ name: "test/request-approval", data: { ...options, "ticket-id": ticket } });
+    const waiting = await waitFor(async () => {
+      const runs: any = await (await fetch(`${VEIN_URL}/v1/runs`)).json();
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-wait-for-approval" && r.status === "WAITING");
+    });
+    await vein.send({ name: "test/approved", data: { "ticket-id": ticket, by: "bob" } });
+    const done = await waitFor(async () => {
+      const runs: any = await (await fetch(`${VEIN_URL}/v1/runs`)).json();
+      return runs.data.find((r: any) => r.id === waiting.id && r.status === "COMPLETED");
+    });
+    expect(done.output).toEqual({ approvedBy: null });
+  });
+
+  test("explicit empty wait filters cannot become unconditional waiters", async () => {
+    await vein.send({ name: "test/request-approval", data: { emptyFilter: true } });
+    await waitFor(async () => {
+      const runs: any = await (await fetch(`${VEIN_URL}/v1/runs`)).json();
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-wait-for-approval" && r.status === "FAILED");
+    });
   });
 
   test("a handler rejection commits started sibling writes before retry", async () => {

@@ -30,7 +30,7 @@ export const syncAccount = vein.createFunction(
 
 ### `throttle`
 
-Smooth out bursts by limiting the rate at which runs **start** (excess runs remain queued and execute when capacity opens):
+HTTP and Connect workers both enforce the throttle when claiming runs. Each claim consumes quota, including retries and step resumptions. If you use Connect, account for those additional claims when setting the limit. Each key gets its own quota within a function and environment. If older function IDs and keys shared a bucket because they contained colons, each possible owner inherits its current usage on upgrade. Subsequent charges are independent. Excess runs remain queued until the window resets.
 
 ```ts
 {
@@ -43,6 +43,8 @@ Smooth out bursts by limiting the rate at which runs **start** (excess runs rema
   },
 }
 ```
+
+Scheduling uses whole milliseconds. A bare integer component counts as milliseconds, so `1s500` means `1500ms`. The engine adds duration components before truncating fractional milliseconds. A positive duration below one millisecond uses a one-millisecond minimum.
 
 ### `debounce`
 
@@ -75,6 +77,10 @@ Hard-drop (skip) excess events beyond a quota within a rolling window (unlike `t
 ```
 
 ### `batchEvents`
+
+The timeout starts with the first event. Later arrivals join the batch until it fills or the original deadline passes.
+
+Only events that satisfy `batchEvents.if` enter a batch. If the condition is false or cannot be evaluated, the event proceeds individually. Omitting the condition makes every event eligible.
 
 Collect multiple incoming events into a single function invocation (`events: EventPayload[]`) to bulk-insert into Postgres/ClickHouse or batch LLM embeddings:
 
@@ -110,6 +116,8 @@ Ensure at most one active run exists per key, either **skipping** new triggers o
 }
 ```
 
+When you change singleton or concurrency rules, Vein recomputes active runs’ keys from their saved events. The change applies to subsequent admissions and claims. Re-registration alone never cancels existing work, even if several runs now share a key.
+
 ### `cancelOn`
 
 Abort an active or sleeping run automatically when a matching cancellation event arrives:
@@ -129,7 +137,13 @@ Abort an active or sleeping run automatically when a matching cancellation event
 
 ### `idempotency`
 
-Deduplicate function triggers using a CEL key expression so retried webhooks never spawn duplicate runs:
+Vein checks each idempotency key within the function and environment for 24 hours. Batches and debounced runs remember each accepted event’s key independently. On upgrade, Vein preserves the keys recorded on existing runs. Older engines did not record every merged key.
+
+Use a key expression to deduplicate retried webhooks. Key paths can include names such as `tenant-id` and `$tenant`. Unsupported key expressions cause registration to fail. If an older registration contains an unsupported expression, correct it and re-register the function. Vein rolls back affected ingestion attempts and skips claims with invalid throttle keys. To preserve existing groups, key selectors compare rendered strings for equality. Missing fields and `null` render as empty strings. A bare key condition treats an empty string, `"false"`, or `"0"` as false.
+
+When upgrading, check field names in boolean filters. Ordinary filter paths require letters, digits, or underscores and cannot start a segment with a digit. For example, `event.data.tenant-id` fails closed in a trigger filter because the hyphen could mean subtraction. Grouping keys and `match` paths still accept hyphenated names. Upgrade both the SDK and engine to distinguish explicit `waitForEvent.if` filters from `match`. Older SDKs sent both as an unmarked equality, so the engine still interprets an unmarked `event.X == async.X` waiter as shorthand. Shorthand matches require a non-null value and reject empty strings.
+
+Boolean filters and `cancelOn.match` distinguish JSON types, so a numeric ID such as `42` differs from the string `"42"`. In filters, `+` concatenates strings only and ordered comparisons require numbers. A missing field makes a comparison fail unless another operand decides the result. Use `has(event.data.field)` to guard optional values.
 
 ```ts
 {
@@ -166,6 +180,8 @@ Guard against stuck queues or runaway handlers:
 ```
 
 ### `cron` Schedules
+
+Each distinct cron expression has its own schedule. Scheduled runs use the same flow controls as event-triggered runs, including singleton and concurrency limits. Scheduled events expose the expression as `event.data.cron`. Re-registering a function preserves pending fires for unchanged expressions and removes schedules no longer listed. Schedules use UTC. Vein accepts the optional `TZ=UTC` prefix and rejects other time zones at registration.
 
 Trigger functions on a standard 5-field cron schedule (or combine `cron` and `event` triggers in an array):
 
@@ -212,6 +228,8 @@ Vein's dispatcher loop automatically runs `reclaim_stale_runs(ts, stale_lease_ms
 
 ### Dead-Letter Queue (DLQ) & One-Command Bulk Replay
 
+Replay uses the current concurrency and singleton rules. Single replay returns HTTP 409 for an unsupported legacy selector. Bulk replay leaves runs with unsupported legacy concurrency, singleton, or throttle keys in the DLQ and continues with eligible runs. Correct the affected registration before retrying. If another run owns the key in `skip` mode, single replay returns HTTP 409 and bulk replay leaves the conflicting run in the DLQ. In `cancel` mode, replay cancels the previous owner.
+
 Failed runs remain queryable in SQLite WAL with their full step trace, input event, and error stack until pruned (`VEIN_RETENTION_DAYS`, default `30` days).
 
 ```bash
@@ -224,7 +242,7 @@ vein inspect <runId>
 # Replay a single run from attempt 0
 vein replay <runId>
 
-# Bulk-replay EVERY failed run in the DLQ (or scoped to one function)
+# Bulk-replay eligible failed runs in the DLQ (or scoped to one function)
 vein replay --failed
 vein replay --failed --fn sync-tenant-billing
 ```

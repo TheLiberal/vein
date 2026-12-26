@@ -56,7 +56,7 @@ export class InngestFunction<
       }
       return {
         event: t.event,
-        ...(t.if ? { expression: t.if } : {}),
+        ...(t.if != null ? { expression: t.if } : {}),
       };
     });
 
@@ -81,7 +81,7 @@ export class InngestFunction<
       ...(this.opts.batchEvents ? { batchEvents: this.opts.batchEvents } : {}),
       ...(this.opts.singleton ? { singleton: this.opts.singleton } : {}),
       ...(this.opts.cancelOn ? { cancel: this.opts.cancelOn } : {}),
-      ...(this.opts.idempotency ? { idempotency: this.opts.idempotency } : {}),
+      ...(this.opts.idempotency != null ? { idempotency: this.opts.idempotency } : {}),
       ...(this.opts.priority ? { priority: this.opts.priority } : {}),
       ...(this.opts.timeouts ? { timeouts: this.opts.timeouts } : {}),
       hasOnFailure: Boolean(this.opts.onFailure),

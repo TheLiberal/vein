@@ -1,0 +1,722 @@
+namespace vein
+
+test "scheduling protocol rejects malformed input and preserves precision" {
+    assert parse_duration_ms("1s500")? == 1500
+    assert parse_duration_ms("500us")? == 1
+    assert parse_duration_ms("1ns")? == 1
+    assert parse_duration_ms("0.001ns")? == 1
+    assert parse_duration_ms("0.0ms0us")? == 0
+    assert parse_duration_ms("1.5h30.25s")? == 5430250
+    assert parse_duration_ms(".5ms250us250000ns")? == 1
+    assert parse_duration_ms("1.000000001w")? == 604800000
+    assert parse_duration_ms("9223372036854775807ms")? == 9223372036854775807
+    for bad in ["1.s", "10bogus", "1h.5", "1.5", "9223372036854775807ms1000us"] {
+        assert (try parse_duration_ms(bad)).is_err()
+    }
+    assert parse_iso8601_ms("1970-01-01T05:30:00.123456+05:30")? == 123
+    assert parse_iso8601_ms("1969-12-31T20:29:59.999-03:30")? == -1
+    for bad in ["1970-01-01T00:00:00+24:00", "1970-01-01T00:00:00-03:60", "1970-01-01T00:00:00.1+aa:00"] {
+        assert (try parse_iso8601_ms(bad)).is_err()
+    }
+    assert sign_request("signkey-prod-secret", "{}", 1700000000) == "t=1700000000&s=8fb127cc8c5b6431435f5b344626a2223f2a364e6e5a8af0c4fca32b31d2eb52"
+    assert realtime_cursor("x=y&after=123") == .Some(123)
+    assert realtime_cursor("after_id=41") == .Some(41)
+    assert realtime_cursor("after=-1").is_none()
+    assert realtime_cursor("after=2&after_id=3").is_none()
+    let ev = std.json.decode<std.json.Value>(r#"{"data":{"ok":true,"x":1}}"#)?
+    for invalid in ["bogus()", "event.data.x in [1]", "!bad()", "true || bad()", "!(false && bad())", "event..data != 'x'", "true &&", "'a' == 'b' == 'c'", "event.data.x != foo()", "!has(event.x())", "event.data.x <= nonsense", "event.data.ok ? 'a' : unsupported()"] {
+        assert !eval_expr_bool(invalid, ev, .None)
+    }
+    for invalid in ["event.data.absent != 'pro'", "!(event.data.absent == 'pro')", "event.data.absent == ''", "event.data.absent == null", "event.data.absent == async.data.absent", "true ? true : bogus()"] {
+        assert !eval_expr_bool(invalid, ev, .Some(ev.clone()))
+    }
+    let legacy = std.json.decode<std.json.Value>(r#"{"data":{"$tenant":"one"}}"#)?
+    assert valid_key_expr(r#"event.data.$tenant"#)
+    assert stored_key(r#"event.data.$tenant"#, legacy)? == "one"
+    assert (try stored_key("unsupported()", legacy)).is_err()
+    let numeric_text = std.json.decode<std.json.Value>(r#"{"data":{"x":"20"}}"#)?
+    for invalid in ["event.data.x >= 10", "event.data.x <= 20", "event.data.x > '2'", "'1' + '0' >= 5", "true || event.data.x >= '1'", "true || event.data.x <= null", "true || false > 0"] {
+        assert !eval_expr_bool(invalid, numeric_text, .None)
+    }
+    assert !eval_expr_bool("event.data.x <= '1'", ev, .None)
+    assert eval_expr_bool("event.data.x >= 1.0 && event.data.x <= 1 && event.data.x < 1.5", ev, .None)
+    assert eval_expr_bool("9007199254740993 > 9007199254740992", ev, .None)
+    assert eval_expr_bool("9223372036854775808 < 9223372036854775809", ev, .None)
+    assert !eval_expr_bool("9223372036854775808 == 9223372036854775809", ev, .None)
+    assert eval_expr_bool("-0.00120 == -12e-4 && 1e+1 > 9.99", ev, .None)
+    assert !eval_expr_bool("event.data.x + 1 != 2", ev, .None)
+    assert !eval_expr_bool("true || event.data.x + 1 != 2", ev, .None)
+    assert eval_expr_bool("event.data.x + '!' == '20!'", numeric_text, .None)
+    assert !eval_match_expr("data.x", ev, std.json.decode<std.json.Value>(r#"{"data":{"x":"1"}}"#)?)
+    assert eval_match_expr("data.x", ev, std.json.decode<std.json.Value>(r#"{"data":{"x":1.0}}"#)?)
+    assert !eval_expr_bool("null == ''", ev, .None)
+    assert !eval_expr_bool("event.data.x == '1'", ev, .None)
+    assert eval_expr_bool("(event.data.ok ? event.data.x : 0) == 1", ev, .None)
+    assert eval_expr_bool("event.data.absent == 'pro' || event.data.ok", ev, .None)
+    assert eval_expr_bool("event.data.ok ? event.data.x > 0 : event.data.absent", ev, .None)
+    assert eval_expr_bool("event.data.ok ? false ? false : true : false", ev, .None)
+    assert eval_expr_str("event.data.vip == true ? event.data.account : event.data.x", ev, .None) == "1"
+    assert !valid_key_expr("bad() ? event.data.account : event.data.x")
+    assert !eval_expr_bool("event.data.vip == true ? false : true", ev, .None)
+    assert eval_expr_bool("event.data.score >= 10 || event.data.ok", ev, .None)
+    assert eval_expr_bool("event.data.missing || event.data.ok", ev, .None)
+    assert eval_expr_bool("!(event.data.score >= 10 && false)", ev, .None)
+    assert !eval_expr_bool("bogus() || true", ev, .None)
+    assert !eval_expr_bool("event.data.score >= bogus() || true", ev, .None)
+    assert !eval_expr_bool("!(event.data.missing || false)", ev, .None)
+    assert eval_expr_bool("!has(event.data.score) || event.data.score >= 10", ev, .None)
+    assert eval_expr_bool("!(has(event.data.score) && event.data.score >= 10)", ev, .None)
+    assert !eval_expr_bool("true || event.data.score >= bogus()", ev, .None)
+    assert eval_expr_bool("event.data.ok && event.data.x == 1", ev, .None)
+    assert merge_step_results(r#"{"x":0,"a":false}"#, ["x","z","x"], ["1","2","3"]) == r#"{"a":false,"z":2,"x":3}"#
+}
+
+test "scheduling batch deadline cancellation debounce metadata and pruning" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(49)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"b","triggers":[{"event":"go"}],"batchEvents":{"timeout":"1.5s","maxSize":10},"cancel":[{"event":"stop"}]},{"id":"d","triggers":[{"event":"go"}],"debounce":{"period":"1h"},"idempotency":"event.id","concurrency":[{"key":"event.id","limit":1}],"priority":{"run":"event.data.p"},"rateLimit":{"limit":5,"period":"10s"}}]}"#
+        assert st.register_app(reg, 10)? == 2
+        let first = std.json.decode<std.json.Value>(r#"{"name":"go","id":"one","data":{"p":1}}"#)?
+        let second = std.json.decode<std.json.Value>(r#"{"name":"go","id":"two","data":{"p":7}}"#)?
+        let _ = st.ingest_single_event(first, 1000)?
+        let _ = st.ingest_single_event(second, 2000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='b' AND run_after_ms=2500 AND batch_count=2", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='d' AND priority=7 AND concurrency_key='two' AND idempotency_key='two'", [])?.rows.len() == 1
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","id":"three"}"#)?, 2500)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='b'", [])?.rows.len() == 2
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"stop"}"#)?, 3000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE status='CANCELLED'", [])?.rows.len() == 2
+        st.publish_realtime("prod", "c", "t", "1", 100)?
+        st.publish_realtime("prod", "c", "t", "2", 4800)?
+        let metrics = st.metrics_text()?
+        let _ = st.maintain_wal_and_prune(5000, 500)?
+        assert st.db.query_params("SELECT id FROM realtime_messages", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT count FROM throttle_buckets", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM events", [])?.rows.len() == 0
+        assert metrics.contains("vein_events_total 6\n") && st.metrics_text()?.contains("vein_events_total 6\n")
+        let _ = st.maintain_wal_and_prune(12000, 500)?
+        assert st.db.query_params("SELECT count FROM throttle_buckets", [])?.rows.len() == 0
+        let _ = st.delete_env("prod", 13000)?
+        assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 0
+    }
+}
+
+test "scheduling cron registration replaces removed triggers and rejects unsupported zones" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","functions":[{"id":"c","triggers":[{"cron":"TZ=UTC */5 * * * *"}]}]}"#
+        let _ = st.register_app(reg, 1000)?
+        assert st.db.query_params("SELECT fn_id FROM cron_state", [])?.rows.len() == 1
+        let bad: Option<u64> = try st.register_app(reg.replace("UTC","Europe/Warsaw"), 2000)
+        assert bad.is_none()
+        let invalid: Option<u64> = try st.register_app(reg.replace("TZ=UTC */5 * * * *","not-a-cron"), 2000)
+        assert invalid.is_none()
+        let multi = r#"{"appName":"a","functions":[{"id":"c","triggers":[{"cron":"TZ=UTC */7 * * * *"},{"cron":"TZ=UTC */5 * * * *"}]}]}"#
+        let _ = st.register_app(multi, 2000)?
+        let _ = st.register_app(multi, 301000)?
+        assert st.db.query_params("SELECT fn_id FROM cron_state", [])?.rows.len() == 2
+        assert st.db.query_params("SELECT fn_id FROM cron_state WHERE next_fire_ms=300000", [])?.rows.len() == 1
+        st.tick_timers(301000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='c'", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT fn_id FROM cron_state WHERE next_fire_ms=420000 AND last_fire_ms=0", [])?.rows.len() == 1
+        let _ = st.register_app(reg.replace("*/5","*/7"), 302000)?
+        assert st.db.query_params("SELECT fn_id FROM cron_state WHERE cron_expr='TZ=UTC */7 * * * *'", [])?.rows.len() == 1
+        let event_only = r#"{"appName":"a","functions":[{"id":"c","triggers":[{"event":"go","cron":null}]}]}"#
+        let numeric: Option<u64> = try st.register_app(event_only.replace("null", "42"), 4000)
+        assert numeric.is_none()
+        assert st.db.query_params("SELECT fn_id FROM cron_state", [])?.rows.len() == 1
+        let _ = st.register_app(event_only, 4000)?
+        assert st.db.query_params("SELECT fn_id FROM cron_state", [])?.rows.len() == 0
+    }
+}
+
+test "scheduling deferral closes due windows and longer quotas survive pruning" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(420)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"b","triggers":[{"event":"go"}],"batchEvents":{"timeout":"5s","maxSize":10},"throttle":{"limit":1,"period":"1m"}},{"id":"d","triggers":[{"event":"go"}],"debounce":{"period":"5s"}},{"id":"r","triggers":[{"event":"go"}],"rateLimit":{"limit":1,"period":"1m"}}]}"#
+        let _ = st.register_app(reg, 10)?
+        let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+        let _ = st.ingest_single_event(ev, 1000)?
+        assert st.claim_due_runs(6000, 10)?.len() == 3
+        let _ = st.ingest_single_event(ev, 7000)?
+        let _ = st.ingest_single_event(ev, 13000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='d' AND status='DEBOUNCING'", [])?.rows.len() == 2
+        let _ = st.claim_due_runs(13500, 10)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='b' AND status='QUEUED' AND run_after_ms=66000", [])?.rows.len() == 1
+        let _ = st.ingest_single_event(ev, 14000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='b' AND status='BATCHING' AND run_after_ms=18000 AND batch_count=2", [])?.rows.len() == 1
+        let _ = st.register_app(reg.replace("1m","1h"), 15000)?
+        let _ = st.maintain_wal_and_prune(120000, 1000)?
+        assert st.db.query_params("SELECT count FROM throttle_buckets WHERE expires_at_ms >= 3600000", [])?.rows.len() == 2
+        let _ = st.ingest_single_event(ev, 120001)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='r'", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling debounced business keys expire independently of run retention" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(9)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"d","triggers":[{"event":"go"}],"debounce":{"period":"5s"},"idempotency":"event.data.key"}]}"#
+        let _ = st.register_app(reg, 10)?
+        let a = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"key":"a"}}"#)?
+        let b = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"key":"b"}}"#)?
+        let _ = st.ingest_single_event(a, 1000)?
+        let _ = st.ingest_single_event(b, 2000)?
+        let _ = st.ingest_single_event(a, 3000)?
+        let runs = st.claim_due_runs(7000, 1)?
+        assert runs.len() == 1
+        assert st.complete_run_fast(runs[0].id, runs[0].claim_gen, "", "", "null", 7100)?
+        let _ = st.maintain_wal_and_prune(9000, 1000)?
+        let _ = st.ingest_single_event(a, 9100)?
+        assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 0
+        let _ = st.maintain_wal_and_prune(86401000, 1000)?
+        let _ = st.ingest_single_event(a, 86401000)?
+        let _ = st.ingest_single_event(b, 86401001)?
+        assert st.db.query_params("SELECT id FROM runs WHERE idempotency_key='a'", [])?.rows.len() == 1
+        let _ = st.delete_env("prod", 86401002)?
+        assert st.db.query_params("SELECT idem_key FROM grouped_event_keys", [])?.rows.len() == 0
+    }
+}
+
+test "scheduling grouped keys preserve hyphenated fields and every batch idempotency key" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(45)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"b","triggers":[{"event":"go"}],"batchEvents":{"timeout":"1h","maxSize":2,"key":"event.data.tenant-id"},"idempotency":"event.data.key"},{"id":"d","triggers":[{"event":"go"}],"debounce":{"period":"1h","key":"event.data.tenant-id"}}]}"#
+        let invalid: Option<u64> = try st.register_app(reg.replace("event.data.tenant-id","unsupported()"), 1)
+        assert invalid.is_none()
+        assert st.register_app(reg, 10)? == 2
+        let a = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"tenant-id":"x","key":"A"}}"#)?
+        let b = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"tenant-id":"x","key":"B"}}"#)?
+        let c = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"tenant-id":"y","key":"C"}}"#)?
+        let selector = "has(event.data.tenant-id) ? event.data.tenant-id : 'default'"
+        assert valid_key_expr(selector)
+        for key in ["event.data.org == null ? event.data.key : event.data.org", "!event.data.anonymous ? event.data.key : 'anon'", "event.data.key ? event.data.key : 'default'", "event.data.missing <= 0 ? event.data.key : 'default'"] {
+            assert valid_key_expr(key)
+            assert eval_expr_str(key, a, .None) == "A"
+            assert eval_expr_str(key, c, .None) == "C"
+        }
+        assert eval_expr_str(selector, a, .None) == "x"
+        assert eval_expr_str(selector, c, .None) == "y"
+        assert eval_expr_str(selector, .Null, .None) == "default"
+        assert eval_expr_str("event.data.tenant-id == 'x' ? 'first' : 'other'", a, .None) == "first"
+        assert !eval_expr_bool("true || event.data.x-1 != async.data.x-1", a, .Some(b.clone()))
+        assert !eval_expr_bool("true || event.data.x-1 == async.data.x-1", a, .Some(b.clone()))
+        assert !eval_expr_bool("event.name + (event.data.missing == '' ? '1' : '2') == async.name + (event.data.missing == '' ? '1' : '2')", a, .Some(b.clone()))
+        assert !eval_expr_bool("!has(event.data.x-1)", a, .None)
+        assert !eval_expr_bool("event.data.tenant-id == async.data.tenant-id", a, .Some(b.clone()))
+        assert eval_wait_filter("event.data.tenant-id == async.data.tenant-id", a, b)
+        assert !eval_wait_filter("event.data.tenant-id == async.data.tenant-id", a, c)
+        let _ = st.ingest_events_batch([a, b.clone(), b, c], "prod", 100)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='b'", [])?.rows.len() == 2
+        assert st.db.query_params("SELECT id FROM runs WHERE batch_key='x' AND batch_count=2 AND status='QUEUED'", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE batch_key='y' AND batch_count=1 AND status='BATCHING'", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='d'", [])?.rows.len() == 2
+        assert !eval_expr_bool("event.data.amount-1 != 0", .Null, .None)
+    }
+}
+
+test "scheduling invalid legacy throttle does not abort unrelated claims" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(55)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"bad","triggers":[{"event":"go"}]},{"id":"ok","triggers":[{"event":"go"}]}]}"#
+        let _ = st.register_app(reg, 10)?
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?, 1000)?
+        let _ = st.db.exec(r#"UPDATE functions SET throttle_json='{"period":"1h","limit":1,"key":"unsupported()"}' WHERE id='bad'"#)?
+        assert st.claim_due_runs(1001, 10)?.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='ok' AND status='RUNNING'", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='bad' AND status='QUEUED'", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling invalid child selector resolves the invoke step without suspending the parent" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(56)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"child","triggers":[{"event":"inngest/function.failed"}]},{"id":"parent","triggers":[{"event":"go"}],"idempotency":null,"timeouts":{"start":null,"finish":"10s"},"concurrency":[{"limit":1,"key":null}]}]}"#
+        assert st.register_app(reg, 10)? == 2
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?, 1000)?
+        let _ = st.db.exec(r#"UPDATE functions SET concurrency_json='[{"limit":1,"key":"unsupported()"}]' WHERE id='child'"#)?
+        let runs = st.claim_due_runs(1001, 10)?
+        assert runs.len() == 1
+        assert st.invoke_child_with_steps(runs[0].id, runs[0].claim_gen, "{}", "invoke", "child", std.json.Value.Null, 0, 1002)?
+        assert st.db.query_params("SELECT id FROM runs WHERE status='QUEUED' AND steps_json LIKE '%InvalidConcurrencyKey%'", [])?.rows.len() == 1
+        let _ = st.db.exec(r#"UPDATE functions SET concurrency_json='[]', throttle_json='{"limit":1,"period":"1h","key":"unsupported()"}' WHERE id='child'"#)?
+        let again = st.claim_due_runs(1003, 10)?
+        assert again.len() == 1
+        assert st.invoke_child_with_steps(again[0].id, again[0].claim_gen, "{}", "throttle", "child", std.json.Value.Null, 0, 1004)?
+        assert st.db.query_params("SELECT id FROM runs WHERE status='QUEUED' AND steps_json LIKE '%InvalidThrottleKey%'", [])?.rows.len() == 1
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"inngest/function.failed"}"#)?, 1003)?
+        assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling Connect honors quotas and isolates invalid stored rules" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(57)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"bad","triggers":[{"event":"go"}]},{"id":"ok","triggers":[{"event":"go"}],"throttle":{"period":"1m","limit":1}}]}"#
+        assert st.register_app(reg, 10)? == 2
+        let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+        let _ = st.db.exec(r#"UPDATE functions SET debounce_json='{"period":"1h","key":42}' WHERE id='bad'"#)?
+        assert (try st.ingest_single_event(ev, 1000)).is_err()
+        assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 0
+        let _ = st.db.exec("UPDATE functions SET debounce_json='' WHERE id='bad'")?
+        let _ = st.ingest_single_event(ev, 1000)?
+        let _ = st.ingest_single_event(ev, 1001)?
+        let _ = st.db.exec(r#"UPDATE functions SET debounce_json='', throttle_json='{"limit":1,"period":"1m","key":"unsupported()"}' WHERE id='bad'"#)?
+        assert (try st.ingest_single_event(ev, 1002)).is_err()
+        assert st.claim_connect_runs("a", "prod", 1002, 10)?.len() == 1
+        assert st.claim_connect_runs("a", "prod", 61001, 10)?.len() == 0
+        assert st.claim_connect_runs("a", "prod", 61002, 10)?.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='bad' AND status='QUEUED'", [])?.rows.len() == 2
+    }
+}
+
+test "scheduling optional filters distinguish null from malformed values" {
+    let wait = std.json.decode<std.json.Value>(r#"{"op":"WaitForEvent","id":"w","opts":{"event":"go","if":""}}"#)?
+    assert parse_opcode(wait, 0) is .Malformed(_)
+    let rule = std.json.decode<std.json.Value>(r#"{"expression":null,"if":null,"match":"data.id"}"#)?
+    assert optional_rule_string(rule, "expression").is_none()
+    assert optional_rule_string(rule, "if").is_none()
+    assert optional_rule_string(rule, "match") == .Some("data.id")
+    let invalid = std.json.decode<std.json.Value>(r#"{"expression":false,"if":"","match":42}"#)?
+    for field in ["expression", "if", "match"] {
+        assert optional_rule_string(invalid, field) == .Some("")
+    }
+}
+
+test "scheduling quota namespaces separate colon-delimited function IDs from event keys" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(58)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"sync","triggers":[{"event":"one"}],"rateLimit":{"limit":1,"period":"1s500","key":"event.data.key"},"throttle":{"limit":1,"period":"1s500","key":"event.data.key"}},{"id":"sync:eu","triggers":[{"event":"two"}],"rateLimit":{"limit":1,"period":"1s500","key":"event.data.key"},"throttle":{"limit":1,"period":"1s500","key":"event.data.key"}}]}"#
+        assert st.register_app(reg, 10)? == 2
+        let a = std.json.decode<std.json.Value>(r#"{"name":"one","data":{"key":"eu:42"}}"#)?
+        let b = std.json.decode<std.json.Value>(r#"{"name":"two","data":{"key":"42"}}"#)?
+        let _ = st.ingest_single_event(a, 1000)?
+        let _ = st.ingest_single_event(b, 1000)?
+        let _ = st.ingest_single_event(a, 2499)?
+        assert st.claim_connect_runs("a", "prod", 2500, 10)?.len() == 2
+        assert st.db.query_params("SELECT bucket_key FROM throttle_buckets", [])?.rows.len() == 4
+        let _ = st.ingest_single_event(a, 2500)?
+        assert st.claim_connect_runs("a", "prod", 3999, 10)?.len() == 0
+        assert st.claim_connect_runs("a", "prod", 4000, 10)?.len() == 1
+    }
+}
+
+test "scheduling only eligible events join a batch" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(59)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"f","triggers":[{"event":"go"}],"batchEvents":{"timeout":"1m","maxSize":10,"if":"event.data.priority != 'urgent'"}}]}"#
+        assert st.register_app(reg, 1)? == 1
+        let normal = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"priority":"normal"}}"#)?
+        let urgent = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"priority":"urgent"}}"#)?
+        let _ = st.ingest_single_event(normal, 1000)?
+        let _ = st.ingest_single_event(urgent, 2000)?
+        let _ = st.ingest_single_event(normal, 3000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE status='BATCHING' AND run_after_ms=61000 AND batch_count=2", [])?.rows.len() == 1
+        assert st.claim_connect_runs("a", "prod", 3000, 10)?.len() == 1
+        let _ = st.register_app(reg.replace("event.data.priority != 'urgent'", "true || unsupported()"), 4000)?
+        let _ = st.ingest_single_event(normal, 5000)?
+        assert st.claim_connect_runs("a", "prod", 5000, 10)?.len() == 1
+    }
+}
+
+test "scheduling overlapping cron triggers share keyed concurrency" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(60)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"timer","triggers":[{"cron":"* * * * *"},{"cron":"*/2 * * * *"}],"concurrency":[{"limit":10},{"key":"event.name","limit":1}],"priority":{"run":"event.name == 'inngest/scheduled.timer' ? 7 : 0"},"timeouts":{"finish":"5s"}}]}"#
+        assert st.register_app(reg, 61000)? == 1
+        st.tick_timers(120000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE priority=7 AND finish_timeout_ms=5000", [])?.rows.len() == 2
+        let runs = st.claim_due_runs(120001, 10)?
+        assert runs.len() == 1
+        assert st.claim_due_runs(120002, 10)?.is_empty()
+        assert st.complete_run_fast(runs[0].id, runs[0].claim_gen, "", "", "null", 120003)?
+        assert st.claim_due_runs(120004, 10)?.len() == 1
+    }
+}
+
+test "scheduling simultaneous cron triggers honor singleton skip and cancel" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(61)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"skip","triggers":[{"cron":"* * * * *"},{"cron":"*/2 * * * *"}],"singleton":{"mode":"skip"}},{"id":"replace","triggers":[{"cron":"* * * * *"},{"cron":"*/2 * * * *"}],"singleton":{"mode":"cancel","key":"event.name"}}]}"#
+        assert st.register_app(reg, 61000)? == 2
+        st.tick_timers(120000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='skip' AND singleton_key='default'", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='replace' AND status='CANCELLED' AND singleton_key='inngest/scheduled.timer'", [])?.rows.len() == 1
+        assert st.claim_connect_runs("a", "prod", 120001, 10)?.len() == 2
+        st.tick_timers(180000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='skip'", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='replace' AND status='CANCELLED'", [])?.rows.len() == 2
+    }
+}
+
+test "scheduling debounce transfers singleton ownership from timer to event" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(62)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"mixed","triggers":[{"cron":"* * * * *"},{"event":"go"}],"debounce":{"period":"5s"},"singleton":{"mode":"skip","key":"event.name"}}]}"#
+        assert st.register_app(reg, 1000)? == 1
+        st.tick_timers(60000)?
+        let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+        let _ = st.ingest_single_event(ev, 61000)?
+        assert st.claim_connect_runs("a", "prod", 66000, 10)?.len() == 1
+        let _ = st.ingest_single_event(ev, 67000)?
+        assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE singleton_key='go'", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling replay refreshes legacy keys across pages" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(63)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"timer","triggers":[{"cron":"* * * * *"}],"concurrency":[{"limit":1,"key":"event.name"}]}]}"#
+        assert st.register_app(reg, 1000)? == 1
+        for i in 1u64..67u64 { st.tick_timers(i.to_i64() * 60000)? }
+        let _ = st.db.exec("UPDATE runs SET concurrency_key=''")?
+        repair_legacy_owners(mut st.db, 10000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE concurrency_key='inngest/scheduled.timer'", [])?.rows.len() == 66
+        let _ = st.db.exec("UPDATE runs SET status='FAILED', concurrency_key=''")?
+        let first = cell_str(st.db.query_params("SELECT id FROM runs LIMIT 1", [])?, 0, 0)
+        assert st.replay_run(first, 4000000)?
+        assert st.claim_connect_runs("a", "prod", 4000000, 10)?.len() == 1
+        assert st.replay_failed_runs("prod", "timer", 4000001)? == 65
+        assert st.claim_connect_runs("a", "prod", 4000002, 10)?.is_empty()
+        assert st.db.query_params("SELECT id FROM runs WHERE concurrency_key='inngest/scheduled.timer'", [])?.rows.len() == 66
+    }
+}
+
+test "scheduling replay applies singleton policy and excludes its own run" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(64)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"f","triggers":[{"event":"go"}],"singleton":{"mode":"skip","key":"event.data.key"}}]}"#
+        assert st.register_app(reg, 1)? == 1
+        let a = r#"{"name":"go","data":{"key":"a"}}"#
+        let b = r#"{"name":"go","data":{"key":"b"}}"#
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(a)?, 10)?
+        let first = cell_str(st.db.query_params("SELECT id FROM runs", [])?, 0, 0)
+        let _ = st.db.exec("UPDATE runs SET status='FAILED', singleton_key=''")?
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(a)?, 20)?
+        assert !st.replay_run(first, 30)?
+        assert st.replay_failed_runs("prod", "f", 40)? == 0
+        assert st.replay_run_with_event(first, b, 50)?
+        assert st.replay_run(first, 60)?
+        assert st.db.query_params("SELECT id FROM runs WHERE singleton_key='b' AND status='QUEUED'", [])?.rows.len() == 1
+        let _ = st.register_app(reg.replace("skip","cancel"), 70)?
+        assert st.replay_run_with_event(first, a, 80)?
+        assert st.db.query_params("SELECT id FROM runs WHERE status='CANCELLED'", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling replay uses the current selector for both owners" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(65)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"f","triggers":[{"event":"go"}],"singleton":{"mode":"cancel","key":"event.data.old"},"concurrency":[{"limit":1,"key":"event.data.old"}]}]}"#
+        assert st.register_app(reg, 1)? == 1
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","data":{"old":"C","new":"A"}}"#)?, 10)?
+        let _ = st.db.exec("UPDATE runs SET status='FAILED'")?
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","data":{"old":"A","new":"B"}}"#)?, 20)?
+        let _ = st.db.exec("UPDATE runs SET singleton_key='C' WHERE status='QUEUED'")?
+        repair_legacy_owners(mut st.db, 10000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE singleton_key='A' AND status='QUEUED'", [])?.rows.len() == 1
+        assert st.register_app(reg.replace("data.old", "data.new"), 30)? == 1
+        assert st.replay_failed_runs("prod", "f", 40)? == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE singleton_key=concurrency_key AND singleton_key IN ('A','B') AND status='QUEUED'", [])?.rows.len() == 2
+    }
+}
+
+test "scheduling invoked children remain exempt from singleton admission" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(66)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"child","triggers":[{"event":"go"}],"singleton":{"mode":"cancel"},"concurrency":[{"limit":5}]},{"id":"parent","triggers":[{"event":"start"}]}]}"#
+        assert st.register_app(reg, 10)? == 2
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"start"}"#)?, 20)?
+        let runs = st.claim_due_runs(21, 10)?
+        assert st.invoke_child_with_steps(runs[0].id, runs[0].claim_gen, "{}", "invoke", "child", std.json.Value.Null, 0, 22)?
+        repair_legacy_owners(mut st.db, 10000)?
+        assert st.register_app(reg.replace("5", "6"), 30)? == 2
+        let child = cell_str(st.db.query_params("SELECT id FROM runs WHERE parent_run_id<>''", [])?, 0, 0)
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?, 40)?
+        assert st.replay_run(child, 50)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='child' AND status='QUEUED'", [])?.rows.len() == 2
+        assert st.db.query_params("SELECT id FROM runs WHERE status='WAITING'", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling registration cannot revive expired quotas before pruning" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(67)
+        for prune in [false, true] {
+            let st = Store.open_memory()?
+            defer Store.close(move st)
+            let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"f","triggers":[{"event":"go"}],"rateLimit":{"limit":1,"period":"1s"},"throttle":{"limit":1,"period":"1s"}}]}"#
+            let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+            let _ = st.register_app(reg, 1)?
+            let _ = st.ingest_single_event(ev, 1000)?
+            assert st.claim_connect_runs("a", "prod", 1000, 10)?.len() == 1
+            if prune { let _ = st.maintain_wal_and_prune(2000, 1000)? }
+            let _ = st.register_app(reg.replace("1s", "1h"), 2000)?
+            let _ = st.ingest_single_event(ev, 2100)?
+            assert st.claim_connect_runs("a", "prod", 2100, 10)?.len() == 1
+            let _ = st.ingest_single_event(ev, 3200)?
+            assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 2
+        }
+    }
+}
+
+test "scheduling shorter throttle wakes only previously due runs" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(68)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"f","triggers":[{"event":"go"}],"timeouts":{"start":"1m"},"throttle":{"limit":1,"period":"1h"}}]}"#
+        let _ = st.register_app(reg, 1)?
+        let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+        for i in 0..3 { let _ = st.ingest_single_event(ev, 1000)? }
+        let _ = st.db.exec("UPDATE runs SET run_after_ms=55000 WHERE id=(SELECT id FROM runs LIMIT 1)")?
+        assert st.claim_connect_runs("a", "prod", 1000, 10)?.len() == 1
+        let _ = st.register_app(reg.replace("1h", "1s"), 1100)?
+        assert st.claim_connect_runs("a", "prod", 1200, 10)?.is_empty()
+        assert st.claim_connect_runs("a", "prod", 2000, 10)?.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE run_after_ms=55000 AND status='QUEUED'", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling bulk replay deletes only displaced singleton waiters" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(69)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"f","triggers":[{"event":"go"}],"singleton":{"mode":"cancel","key":"event.data.key"}}]}"#
+        let _ = st.register_app(reg, 1)?
+        let a = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"key":"A"}}"#)?
+        let b = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"key":"B"}}"#)?
+        let _ = st.ingest_single_event(a, 10)?
+        let _ = st.db.exec("UPDATE runs SET status='FAILED'")?
+        let _ = st.ingest_single_event(a, 20)?
+        let _ = st.ingest_single_event(b, 21)?
+        let runs = st.claim_due_runs(30, 10)?
+        assert runs.len() == 2
+        for i in 0..runs.len() {
+            assert st.wait_for_event_with_steps(runs[i].id, runs[i].claim_gen, "{}", "w", "resume", "", 5000, 40)?
+        }
+        assert st.replay_failed_runs("prod", "f", 50)? == 1
+        assert st.db.query_params("SELECT id FROM event_waiters", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT w.id FROM event_waiters w JOIN runs r ON r.id=w.run_id WHERE r.singleton_key='B'", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling only period changes require quota synchronization" {
+    let rule = r#"{"limit":1,"period":"1m"}"#
+    assert !quota_period_changed(rule, rule)
+    assert !quota_period_changed(rule, r#"{"limit":2,"period":"60s"}"#)
+    assert quota_period_changed(rule, r#"{"limit":1,"period":"1h"}"#)
+}
+
+test "scheduling quota migration preserves NUL and multibyte suffixes" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        for key in ["a\u{0}b", "a\u{0}c"] {
+            let _ = st.db.exec_params("INSERT INTO throttle_buckets (bucket_key,count,window_start_ms) VALUES (?,1,1)", [txt("rl:4:prod:é:$key")])?
+        }
+        migrate_bucket(mut st.db, "prod", "é", "rl", r#"{"limit":1,"period":"1h"}"#)?
+        for key in ["a\u{0}b", "a\u{0}c"] {
+            assert st.db.query_params("SELECT count FROM throttle_buckets WHERE bucket_key=?", [txt("rl2:4:prod:2:é:$key")])?.rows.len() == 1
+        }
+    }
+}
+
+test "scheduling keyed throttle defers a whole due partition across candidate pages" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(71)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"f","triggers":[{"event":"go"}],"throttle":{"limit":1,"period":"1h","key":"event.data.key"}}]}"#
+        let _ = st.register_app(reg, 1)?
+        let a = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"key":"A"}}"#)?
+        let b = std.json.decode<std.json.Value>(r#"{"name":"go","data":{"key":"B"}}"#)?
+        for i in 0..97 { let _ = st.ingest_single_event(a, 100)? }
+        let _ = st.ingest_single_event(b, 101)?
+        assert st.claim_connect_runs("a", "prod", 102, 16)?.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE throttle_deferred=1", [])?.rows.len() == 96
+        assert st.claim_connect_runs("a", "prod", 103, 16)?.len() == 1
+    }
+}
+
+test "scheduling bulk replay isolates unsupported legacy keys" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(72)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"c","triggers":[{"event":"go"}]},{"id":"s","triggers":[{"event":"go"}]},{"id":"t","triggers":[{"event":"go"}]},{"id":"ok","triggers":[{"event":"go"}]}]}"#
+        let _ = st.register_app(reg, 1)?
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?, 10)?
+        let _ = st.db.exec("UPDATE runs SET status='FAILED'")?
+        let _ = st.db.exec(r#"UPDATE functions SET concurrency_json='[{"limit":1,"key":"unsupported()"}]' WHERE id='c'"#)?
+        let _ = st.db.exec(r#"UPDATE functions SET singleton_json='{"key":"unsupported()"}' WHERE id='s'"#)?
+        let _ = st.db.exec(r#"UPDATE functions SET throttle_json='{"key":"unsupported()","limit":1,"period":"1h"}' WHERE id='t'"#)?
+        assert st.replay_failed_runs("prod", "", 20)? == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE status='QUEUED' AND fn_id='ok'", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE status='FAILED'", [])?.rows.len() == 3
+    }
+}
+
+test "scheduling debounce switches failure handler policy on timer and event replacement" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(91)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"mixed","retries":0,"triggers":[{"cron":"* * * * *"},{"event":"inngest/function.failed"}],"debounce":{"period":"1h"}}]}"#
+        assert st.register_app(reg, 1000)? == 1
+        let failure = std.json.decode<std.json.Value>(r#"{"name":"inngest/function.failed"}"#)?
+        let _ = st.ingest_single_event(failure, 2000)?
+        st.tick_timers(60000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE is_failure_run=0 AND max_attempts=1", [])?.rows.len() == 1
+        let _ = st.ingest_single_event(failure, 61000)?
+        assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE is_failure_run=1 AND max_attempts=2", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling upgrade restores the hard debounce deadline before later arrivals" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(92)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"quiet","triggers":[{"event":"go"}],"debounce":{"period":"1h","timeout":"5m"}}]}"#
+        assert st.register_app(reg, 1000)? == 1
+        let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+        let _ = st.ingest_single_event(ev, 1000)?
+        let _ = st.db.exec("UPDATE runs SET run_after_ms=3601000")?
+        repair_legacy_owners(mut st.db, 10000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE run_after_ms=301000 AND start_timeout_at_ms=0", [])?.rows.len() == 1
+        let _ = st.ingest_single_event(ev, 361000)?
+        assert st.claim_connect_runs("a", "prod", 361000, 10)?.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE status='DEBOUNCING' AND run_after_ms=661000", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling upgrade closes a legacy sliding batch at its original deadline" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(93)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"batch","triggers":[{"event":"go"}],"batchEvents":{"maxSize":10,"timeout":"10s"},"timeouts":{"start":"1m"}}]}"#
+        assert st.register_app(reg, 1000)? == 1
+        let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+        let _ = st.ingest_single_event(ev, 1000)?
+        let _ = st.ingest_single_event(ev, 10000)?
+        let _ = st.db.exec("UPDATE runs SET run_after_ms=20000, start_timeout_at_ms=80000")?
+        repair_legacy_owners(mut st.db, 10000)?
+        let _ = st.ingest_single_event(ev, 12000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE batch_count=2 AND run_after_ms=11000 AND start_timeout_at_ms=71000", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE batch_count=1 AND run_after_ms=22000", [])?.rows.len() == 1
+    }
+}
+
+test "scheduling upgrade separates throttle deferral from group windows and start grace" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(94)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"batch","triggers":[{"event":"go"}],"batchEvents":{"maxSize":10,"timeout":"11s"},"timeouts":{"start":"1m"},"throttle":{"limit":1,"period":"1m"}},{"id":"quiet","triggers":[{"event":"go"}],"debounce":{"period":"5s","timeout":"126s"},"throttle":{"limit":1,"period":"1m"}}]}"#
+        assert st.register_app(reg, 1000)? == 2
+        let ev = std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?
+        let _ = st.ingest_single_event(ev, 1000)?
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","id":"latest"}"#)?, 5000)?
+        let _ = st.db.exec("UPDATE runs SET run_after_ms=66000")?
+        repair_legacy_owners(mut st.db, 10000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='batch' AND run_after_ms=12000 AND start_timeout_at_ms=72000", [])?.rows.len() == 1
+        let _ = st.ingest_single_event(ev, 14000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='quiet' AND event_id='latest' AND run_after_ms=10000", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE fn_id='quiet'", [])?.rows.len() == 2
+    }
+}
+
+test "scheduling boot tick does not retroactively time out repaired pending groups" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(95)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"connect://","functions":[{"id":"batch","triggers":[{"event":"go"}],"batchEvents":{"maxSize":10,"timeout":"10s"},"timeouts":{"start":"5s"}},{"id":"quiet","triggers":[{"event":"go"}],"debounce":{"period":"34s","timeout":"10s"},"timeouts":{"start":"5s"}}]}"#
+        assert st.register_app(reg, 1000)? == 2
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go"}"#)?, 1000)?
+        let _ = st.db.exec("UPDATE runs SET run_after_ms=35000, start_timeout_at_ms=40000")?
+        repair_legacy_owners(mut st.db, 25000)?
+        st.tick_timers(25000)?
+        assert st.claim_connect_runs("a", "prod", 25000, 10)?.len() == 2
+    }
+}
+
+test "scheduling upgrade releases unstarted legacy throttle deferrals but keeps retries and sleeps" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        std.sim.TapeCtrl.seed(96)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"work","triggers":[{"event":"go"}],"throttle":{"limit":1,"period":"1h"}}]}"#
+        assert st.register_app(reg, 1000)? == 1
+        for id in ["first", "retry", "sleep"] {
+            let _ = st.ingest_single_event(std.json.decode<std.json.Value>("{\"name\":\"go\",\"id\":\"$id\"}")?, 1000)?
+        }
+        let _ = st.db.exec("UPDATE runs SET run_after_ms=3601000, started_at_ms=CASE WHEN event_id='first' THEN 0 ELSE 1000 END, attempt=CASE WHEN event_id='retry' THEN 1 ELSE 0 END, status=CASE WHEN event_id='sleep' THEN 'SLEEPING' ELSE 'QUEUED' END")?
+        assert st.register_app(r#"{"appName":"a","url":"http://demo.test/run","functions":[{"id":"work","triggers":[{"event":"go"}]}]}"#, 1500)? == 1
+        repair_legacy_owners(mut st.db, 2000)?
+        assert st.db.query_params("SELECT id FROM runs WHERE event_id='first' AND run_after_ms=2000", [])?.rows.len() == 1
+        assert st.db.query_params("SELECT id FROM runs WHERE run_after_ms=3601000", [])?.rows.len() == 2
+    }
+}
+
+test "scheduling explicit waiter filters cannot use legacy match syntax" {
+    let ev = std.json.decode<std.json.Value>(r#"{"data":{"x-1":"same"}}"#)?
+    for source in ["if", "match"] {
+        let op = std.json.decode<std.json.Value>("{\"op\":\"WaitForEvent\",\"id\":\"w\",\"opts\":{\"event\":\"go\",\"conditionKind\":\"$source\",\"if\":\"event.data.x-1 == async.data.x-1\"}}")?
+        let parsed = parse_opcode(op, 0)
+        if parsed is .Wait { id, event, condition, expires } {
+            assert eval_wait_filter(condition, ev, ev) == (source == "match")
+        } else { assert false }
+    }
+}
+
+test "scheduling only explicit waiter equality matches null or empty identifiers" {
+    let ev = std.json.decode<std.json.Value>(r#"{"data":{"empty":"","nil":null}}"#)?
+    for field in ["empty", "nil"] {
+        for source in ["if", "match"] {
+            let op = std.json.decode<std.json.Value>("{\"op\":\"WaitForEvent\",\"id\":\"w\",\"opts\":{\"event\":\"go\",\"conditionKind\":\"$source\",\"if\":\"event.data.$field == async.data.$field\"}}")?
+            let parsed = parse_opcode(op, 0)
+            if parsed is .Wait { id, event, condition, expires } {
+                assert eval_wait_filter(condition, ev, ev) == (source == "if")
+            } else { assert false }
+        }
+    }
+}
