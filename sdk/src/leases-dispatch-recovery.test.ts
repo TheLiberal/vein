@@ -579,6 +579,27 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
     expect(done.output).toEqual({ a: "saved-a", attemptSeen: 2 });
   });
 
+  test("a message-only StepError preserves JSON text as the error message", async () => {
+    const message = JSON.stringify({ name: "inner", message: "literal", detail: 42 });
+    const app = Bun.serve({
+      port: 0,
+      fetch: () => opResponse({ op: "StepError", id: "literal", error: { message } }),
+    });
+    cleanupServers.push(app);
+    const port = 19371;
+    await spawnVein(port, makeTempDb("vein-literal-"), []);
+    await registerApp(port, "literal", `http://127.0.0.1:${app.port}/x`, [
+      { id: "literal", retries: 0, triggers: [{ event: "literal/go" }] },
+    ]);
+    await sendEvents(port, { name: "literal/go", data: {} });
+    const failed = await waitFor(async () => {
+      const runs: any = await (await fetch(`http://127.0.0.1:${port}/v1/runs`)).json();
+      return runs.data.find((run: any) => run.functionId === "literal" && run.status === "FAILED");
+    });
+    expect(failed.error.message).toBe(message);
+    expect(failed.error.name).toBe("Error");
+  });
+
   test("10. oversized (>16 MiB) response body fails instead of truncating as COMPLETED", async () => {
     const VEIN_PORT = 19287;
     const APP_PORT = 19288;

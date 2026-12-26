@@ -70,20 +70,35 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         ? this.opts.events
         : [this.opts.events]
       : [{ name: "test/event", data: {} }];
-    const invalidBatch = !validEventBatch(rawEvents) || !rawEvents.length;
-    if (invalidBatch || (this.opts.steps !== undefined && !validStepMap(this.opts.steps))) {
-      return { result: undefined, error: new NonRetriableError(invalidBatch ? "Invalid event batch" : "Invalid step map"),
-        steps: {}, opcodes: [], sentEvents: [], sleeps: [], turns: 0 };
+    const invalid = (message: string): TestEngineResult => ({
+      result: undefined, error: new NonRetriableError(message),
+      steps: {}, opcodes: [], sentEvents: [], sleeps: [], turns: 0,
+    });
+    if (!validEventBatch(rawEvents) || !rawEvents.length) return invalid("Invalid event batch");
+    const fixtures = this.opts.steps === undefined ? {} : this.opts.steps;
+    if (!validStepMap(fixtures)) return invalid("Invalid step map");
+
+    // Validate the wire representation too. JSON can omit fields or replace
+    // values through toJSON before the first middleware hook sees them.
+    let inputs: string;
+    let snapshot: { event: EventPayload; events: EventPayload[]; steps: Record<string, any> };
+    try {
+      inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });
+      snapshot = { ...JSON.parse(inputs), steps: JSON.parse(JSON.stringify(fixtures)) };
+    } catch {
+      return invalid("Fixtures must be JSON serializable");
     }
-    const inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });
+    if (typeof snapshot.event?.name !== "string" || !validEventBatch(snapshot.events) ||
+        !snapshot.events.length) return invalid("Invalid event batch");
+    if (!validStepMap(snapshot.steps)) return invalid("Invalid step map");
     const runId = this.opts.runId ?? `test-run-${Math.random().toString(36).slice(2, 10)}`;
     const maxTurns = this.opts.maxTurns ?? 100;
 
     let attempt = this.opts.attempt ?? 0;
     // The engine gives failure notifications their own two-attempt budget.
-    const maxAttempts = rawEvents[0].name === internalEvents.FunctionFailed
+    const maxAttempts = snapshot.event.name === internalEvents.FunctionFailed
       ? 2 : (this.opts.function.opts.retries ?? 3) + 1;
-    const memoized = Object.assign(Object.create(null), this.opts.steps);
+    const memoized = Object.assign(Object.create(null), snapshot.steps);
     const client = this.opts.function.client;
     const opcodes: StepOpcode[] = [];
     const sentEvents: EventPayload[] = [];

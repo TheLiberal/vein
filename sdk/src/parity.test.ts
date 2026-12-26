@@ -861,7 +861,7 @@ test("TestEngine rejects empty or malformed fixtures before initialization", asy
     const result = await new TestEngine({ function: fn, events: events as any }).execute();
     expect(result.error).toBeInstanceOf(NonRetriableError);
   }
-  for (const steps of [[], "bad", null, new Map(), new Date(), { bad: 42 }]) {
+  for (const steps of [[], "bad", null, new Map(), new Date(), { bad: 42 }, { a: { data: undefined } }, { a: { data: 1n } }]) {
     const result = await new TestEngine({ function: fn, steps: steps as any }).execute();
     expect(result.error).toBeInstanceOf(NonRetriableError);
     expect(result.turns).toBe(0);
