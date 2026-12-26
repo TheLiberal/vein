@@ -16,7 +16,7 @@ Encrypted workflows require encrypted input, including wait events and TestEngin
 
 The engine can block on one sleep, wait or child invocation per turn. The SDK commits runnable callbacks first and replays until it can submit a blocking operation. Parallel sleeps therefore do not start independent timers. Use absolute deadlines with `sleepUntil` when elapsed time matters.
 
-Use `TestEngine` to simulate an entire workflow. Standalone `createStepTools` reads supplied envelopes and executes fresh callbacks and sends directly without persisting results. A fresh sleep, wait or invocation rejects with a `StepInterrupt` containing the requested operation.
+Use `TestEngine` to simulate an entire workflow. In test environments without `MessageChannel`, import the SDK before installing fake timers so replay can use the original timer. Standalone `createStepTools` reads supplied envelopes and executes fresh callbacks and sends directly without persisting results. A fresh sleep, wait or invocation rejects with a `StepInterrupt` containing the requested operation.
 
 ## Durable I/O
 

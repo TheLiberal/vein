@@ -20,10 +20,12 @@ import type {
 } from "./types.js";
 
 // Replay scheduling must keep advancing when tests freeze the workflow clock.
+const fallbackTimer = globalThis.setTimeout.bind(globalThis);
+
 function yieldToEventLoop(): Promise<void> {
   return new Promise(resolve => {
     if (typeof MessageChannel === "undefined") {
-      setTimeout(resolve, 0);
+      fallbackTimer(resolve, 0);
       return;
     }
     const { port1, port2 } = new MessageChannel();
