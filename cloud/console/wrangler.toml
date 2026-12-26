@@ -5,3 +5,4 @@ preview_urls = false
 routes = [{ pattern = "app.vein.run", custom_domain = true }]
 [assets]
 directory = "./public"
+not_found_handling = "single-page-application"

@@ -1,3 +1,6 @@
+import { Auth } from "../control-plane/auth";
+import { Teams } from "../control-plane/teams";
+import { digest } from "../route";
 import { beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
@@ -7,12 +10,19 @@ import { Service, uuid } from "../control-plane/service";
 import { tenantProxy } from "../control-plane/proxy";
 import { localCommand, consoleRequest, blockers } from "../host-agent/console";
 
-let service: Service, tenant: string;
+let service: Service, tenant: string, teams: Teams;
 const session = uuid();
 let leased = true;
 beforeAll(async () => {
   const db = await local();
   await db.query("insert into accounts values('one',2900),('two',0)");
+  teams = new Teams(
+    new Auth(db, uuid(), { origin: "https://app.vein.run" }),
+    new Map([
+      [await digest("one"), "one"],
+      [await digest("two"), "two"],
+    ]),
+  );
   service = new Service(
     db,
     uuid(),
@@ -40,9 +50,11 @@ beforeAll(async () => {
 function proxy(path: string, b: object, send: typeof fetch, owner = "one") {
   return tenantProxy(
     service,
+    teams,
     owner,
     "/tenant/" + tenant + "/v1/" + path,
     b,
+    undefined,
     send,
   );
 }
@@ -443,4 +455,78 @@ test("internal credentials and upstream headers cannot be reflected through the 
   );
   expect(response.headers.has("set-cookie")).toBe(false);
   expect(response.headers.has("x-vein-cell-epoch")).toBe(false);
+});
+
+test("tenant console enforces live workspace roles, IP policy and actor-bound previews", async () => {
+  const db = service.db;
+  let code = "";
+  const email = "console@example.test";
+  const auth = new Auth(db, uuid(), {
+    origin: "https://app.vein.run",
+    async send(_, __, value) {
+      code = value;
+    },
+  });
+  const members = new Teams(auth, teams.bootstrap);
+  await auth.handle("/auth/magic", { email }, "");
+  const { token, user } = (await (
+    await auth.handle("/auth/magic/verify", { email, token: code }, "")
+  ).json()) as any;
+  await db.query("insert into memberships values('one',$1,'readonly')", [user]);
+  const send = (async (_: unknown, init: RequestInit) => {
+    const { route } = JSON.parse(String(init.body));
+    return Response.json(
+      route.startsWith("preview/")
+        ? { dryRun: true, affectedRuns: 1, snapshot: "snapshot" }
+        : {},
+    );
+  }) as typeof fetch;
+  const call = (path: string, b: object = {}) =>
+    tenantProxy(
+      service,
+      members,
+      token,
+      "/tenant/" + tenant + "/v1/" + path,
+      { org: "one", ...b },
+      "127.0.0.1",
+      send,
+    );
+  const denied = (p: Promise<Response>) =>
+    expect(p).rejects.toMatchObject({ status: 403 });
+  await call("runs");
+  await denied(call("runs", { org: "two" }));
+  await denied(call("runs/run/replay", { endedAtMs: 5 }));
+  await db.query(
+    "update memberships set role='developer' where member=$1 and org='one'",
+    [user],
+  );
+  await call("runs/run/replay", { endedAtMs: 5 });
+  expect(
+    await db.query(
+      "select actor from audit_logs where owner='one' and action='console.runs/run/replay.request' and subject=$1",
+      [tenant],
+    ),
+  ).toEqual([{ actor: user }]);
+  await denied(call("functions/pause", scope));
+  const path = "bulk/cancel-fn";
+  await denied(call(path, { ...scope, dryRun: true }));
+  await db.query(
+    "update memberships set role='admin' where member=$1 and org='one'",
+    [user],
+  );
+  const preview = (await (
+    await call(path, { ...scope, dryRun: true })
+  ).json()) as any;
+  const body = { ...scope, ...preview, dryRun: false };
+  await expect(proxy(path, body, send)).rejects.toMatchObject({ status: 409 });
+  await call(path, body);
+  await db.query("insert into ip_allowlists values('one','192.0.2.0/24')");
+  try {
+    await denied(call("runs"));
+    await denied(proxy("runs", {}, send));
+  } finally {
+    await db.query("delete from ip_allowlists where org='one'");
+  }
+  await auth.handle("/auth/logout", {}, token);
+  await expect(call("runs")).rejects.toMatchObject({ status: 401 });
 });
