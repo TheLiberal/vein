@@ -11,7 +11,7 @@ const call = (name: string, args: object = {}) => ({
   params: { name: "vein_" + name, arguments: args },
 });
 async function cli(args: string[], env: Record<string, string>, requests: object[] = []) {
-  const proc = Bun.spawn(["node", join(import.meta.dir, "../dist/cli.js"), ...args], {
+  const proc = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), ...args], {
     env: { PATH: process.env.PATH, ...env },
     stdin: Buffer.from(
       requests.map((req, id) => JSON.stringify({ jsonrpc: "2.0", id, ...req })).join("\n") + "\n",
