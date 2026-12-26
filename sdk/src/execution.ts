@@ -80,10 +80,10 @@ export async function executeTurn(
       }
       // Close the turn before async cleanup can let abandoned sibling writes start.
       controller.dispose();
-      // Drain released callbacks before cleanup, but only encode the handler
-      // failure after middleware has applied redaction and retry policy.
-      const started = !interrupt ? controller.started : undefined;
-      if (started && result.error !== undefined) await started;
+      // An early return (including a caught parallel rejection) cannot
+      // complete the run until started steps have been committed and replayed.
+      const started = !interrupt && controller.started ? await controller.started : undefined;
+      if (started && result.error === undefined) interrupt = controller.batchResult(started);
       hooks.reverse();
       for (const hook of hooks) await cleanup("afterExecution", () => hook.afterExecution?.());
       let json: string | undefined;
@@ -102,10 +102,11 @@ export async function executeTurn(
           try { json = JSON.stringify(result.data) ?? "null"; }
           catch (error) { result = { error: error ?? new Error("Result serialization failed") }; }
         }
-        if (started && result.error !== undefined) {
-          interrupt = controller.handlerFailure(await started, result.error);
+        // Encode handler failures only after redaction and retry transforms.
+        if (started) interrupt = controller.batchResult(started, result.error);
+        if (!interrupt || result.error !== undefined) {
+          for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result: { ...result } }));
         }
-        for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result: { ...result } }));
       }
       for (const hook of hooks) await cleanup("beforeResponse", () => hook.beforeResponse?.());
       return { interrupt, result: { json, error: result.error } };

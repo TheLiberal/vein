@@ -14,7 +14,7 @@ Encrypted workflows require encrypted input, including wait events and TestEngin
 
 ## Parallel steps and standalone tools
 
-Await each durable step or return its promise, including parallel work through `Promise.all`. When the handler exits, the SDK cancels queued steps that have not started. If the handler rejects, the SDK waits for callbacks already in progress so it can commit successful writes before retrying. Set timeouts inside callbacks for operations that might hang.
+Await each durable step or return its promise, including parallel work through `Promise.all`. When the handler exits, the SDK cancels queued steps that have not started. The SDK waits for callbacks already in progress and commits successful writes before replay or retry. Returning a fallback from a parallel branch cannot suppress a started step failure. Set timeouts inside callbacks for operations that might hang.
 
 The engine can block on one sleep, wait or child invocation per turn. The SDK commits runnable callbacks first and replays until it can submit a blocking operation. Parallel sleeps therefore do not start independent timers. Use absolute deadlines with `sleepUntil` when elapsed time matters.
 

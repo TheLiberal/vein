@@ -189,7 +189,7 @@ export interface StepTurnController {
   turnInterrupt: Promise<StepInterrupt>;
   /** Preserve writes already released before the handler settled. */
   readonly started: Promise<StepOpcode[]> | undefined;
-  handlerFailure(ops: StepOpcode[], error: unknown): StepInterrupt;
+  batchResult(ops: StepOpcode[], handlerError?: unknown): StepInterrupt;
   /** Cancel the turn watcher when the handler finishes normally without new steps. */
   dispose(): void;
 }
@@ -270,7 +270,12 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     resolveTurn(batchResult(opcodes));
   }
 
-  function batchResult(opcodes: StepOpcode[]) {
+  function batchResult(opcodes: StepOpcode[], handlerError?: unknown) {
+    // The engine commits successes before processing errors. User IDs cannot
+    // collide with the reserved ID for a rejected handler.
+    if (handlerError !== undefined) {
+      opcodes = [...opcodes, recordFailure(handlerFailureId, "Handler", handlerError)];
+    }
     // Both consumers use the first failure. Prioritize the error that stops
     // retries, preserving registration order within each group.
     const noRetry = terminalFailures.size > 0;
@@ -623,11 +628,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     step: stepTools,
     turnInterrupt,
     get started() { return started; },
-    handlerFailure(ops, error) {
-      // The engine commits sibling successes before processing a StepError.
-      // A reserved ID keeps handler failures distinct from user steps.
-      return batchResult([...ops, recordFailure(handlerFailureId, "Handler", error)]);
-    },
+    batchResult,
     dispose() {
       disposed = true;
     },

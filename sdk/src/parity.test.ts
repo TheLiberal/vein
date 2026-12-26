@@ -1604,3 +1604,56 @@ test("started writes survive returned and thrown middleware errors without expos
     expect(writes).toBe(2);
   }
 });
+
+test("a caught parallel rejection cannot hide a started terminal step", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+    let written!: () => void;
+    const signal = new Promise<void>(resolve => { written = resolve; });
+    try {
+      await Promise.all([
+        step.run("write", () => { written(); return 42; }),
+        step.run("terminal", async () => { await Bun.sleep(10); throw new NonRetriableError("stop"); }),
+        signal.then(() => { throw new Error("caught"); }),
+      ]);
+    } catch { return "fallback"; }
+  });
+  const response = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  expect(response.status).toBe(206);
+  expect(response.headers.get("x-inngest-no-retry")).toBe("true");
+  const ops = await response.json();
+  expect(ops[0].error.message).toBe("stop");
+  expect(ops.find((op: any) => op.id === "write").data).toBe(42);
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.error?.message).toBe("stop");
+  expect(out.steps.write).toEqual({ data: 42 });
+  expect(out.turns).toBe(1);
+});
+
+test("successful fallback waits for started writes to commit before final replay", async () => {
+  let writes = 0;
+  let finished = 0;
+  const client = new Inngest({ id: "app", middleware: [
+    new InngestMiddleware({ name: "observe", init: () => ({ onFunctionRun: () => ({
+      finished() { finished++; },
+    }) }) }),
+  ] });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ step }) => {
+    let started!: () => void;
+    const signal = new Promise<void>(resolve => { started = resolve; });
+    const write = step.run("write", async () => {
+      started();
+      await Bun.sleep(10);
+      return ++writes;
+    });
+    try {
+      await Promise.all([write, Promise.race([signal, write]).then(() => { throw new Error("caught"); })]);
+    } catch { return "fallback"; }
+  });
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.result).toBe("fallback");
+  expect(out.steps.write).toEqual({ data: 1 });
+  expect(out.turns).toBe(2);
+  expect(writes).toBe(1);
+  expect(finished).toBe(1);
+});
