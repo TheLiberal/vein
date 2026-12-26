@@ -52,7 +52,13 @@ test("strict encryption authenticates event identity, step ID and run ID", async
   const steps = Object.fromEntries((await first.json()).map((op: any) => [op.id, { data: op.data }]));
   expect(steps.a.data.__vein_enc_v1).toBe(true);
   expect(await (await POST(post(event, steps))).json()).toEqual([{ data: 123 }, { error: "none" }]);
+  const { iv, ct } = event.data;
+  const corrupted = Buffer.from(ct, "base64");
+  corrupted[0] ^= 1;
   for (const req of [
+    post({ ...event, data: { iv, ct } }),
+    post({ ...event, data: { ...event.data, iv: iv.slice(4) } }),
+    post({ ...event, data: { ...event.data, ct: corrupted.toString("base64") } }),
     post({ ...event, data: {} }), post({ ...event, id: "different" }),
     post({ ...event, name: "other" }), post({ ...event, data: { ...event.data, ct: "bad" } }),
     post(event, { ...steps, a: steps.b }), post(event, steps, "another"),

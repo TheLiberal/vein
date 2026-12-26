@@ -1,0 +1,119 @@
+namespace vein
+
+priv fn fuzz_trials() -> u64 needs { std.sys.Env } {
+    let raw = std.os.env("VEIN_FUZZ_TRIALS") ?? "1000"
+    let count = std.num.parse_u64(raw) ?? 0
+    assert count > 0
+    count
+}
+
+test "fuzz duration precision and overflow" {
+    let trials = provide { std.sys.Host } { fuzz_trials() }
+    verify.property(seed: 301, trials: trials) { mut t =>
+        let fraction = t.uint_span(100, 999)
+        let us = t.pick(5000)
+        let ns = t.pick(5000000)
+        (parse_duration_ms("0.${fraction}s${us}us${ns}ns") ?? -1) ==
+            (fraction + (us * 1000 + ns) / 1000000).to_i64() &&
+        (parse_duration_ms("9223372036854775807ms") ?? -1) == 9223372036854775807 &&
+        (try parse_duration_ms("9223372036854775807ms${fraction}ms")).is_err() &&
+        (try parse_duration_ms("922337203685477580${fraction}w")).is_err()
+    }
+}
+
+test "fuzz calendar offsets and cron bounds" {
+    let trials = provide { std.sys.Host } { fuzz_trials() }
+    verify.property(seed: 302, trials: trials) { mut t =>
+        let ms = t.uint_span(100, 999)
+        let minute = t.uint_span(10, 59)
+        let sign = if t.pick(2) == 0 { "+" } else { "-" }
+        let offset = (60 + minute.to_i64()) * 60000
+        let date = "1970-01-01T00:00:00.${ms}${minute}${sign}01:$minute"
+        let expected = ms.to_i64() + (if sign == "+" { -offset } else { offset })
+        let after = t.pick(1000000000).to_i64()
+        (parse_iso8601_ms(date) ?? 0) == expected &&
+        (try parse_iso8601_ms("2023-02-29T00:$minute:00Z")).is_err() &&
+        (try parse_iso8601_ms("1970-01-01T00:00:00+24:$minute")).is_err() &&
+        next_cron_ms("* * * * *", after) == .Some((after / 60000 + 1) * 60000) &&
+        next_cron_ms("* * * * *", 9223372036854 + minute.to_i64()).is_none() &&
+        next_cron_ms("* * * * *", -9223372036854 - minute.to_i64()).is_none()
+    }
+}
+
+test "fuzz expression trees and unsupported syntax" {
+    let trials = provide { std.sys.Host } { fuzz_trials() }
+    verify.property(seed: 303, trials: trials) { mut t =>
+        let n = t.pick(100)
+        let expr = "$n == 42"
+        let expected = n == 42
+        for i in 0..t.pick(6) {
+            let k = t.pick(100)
+            if t.pick(2) == 0 {
+                expr = "($expr) || ($k < 50)"
+                expected = expected || k < 50
+            } else {
+                expr = "!($expr) && ($k >= 50)"
+                expected = !expected && k >= 50
+            }
+        }
+        let deep = "true"
+        for i in 0..t.uint_span(65, 100) { deep = "($deep)" }
+        let unsupported = "event.data.items.map(x, x + $n)"
+        eval_expr_bool(expr, .Null, .None) == expected &&
+        eval_expr_str("($expr) ? 'yes' : 'no'", .Null, .None) == (if expected { "yes" } else { "no" }) &&
+        !eval_expr_bool(unsupported, .Null, .None) &&
+        !eval_expr_bool("true || ($unsupported)", .Null, .None) &&
+        eval_expr_str(unsupported, .Null, .None) == "" &&
+        !eval_expr_bool("$n == true", .Null, .None) &&
+        !eval_expr_bool(deep, .Null, .None)
+    }
+}
+
+test "fuzz UTF-8 parser inputs and JSON step round trips" {
+    let trials = provide { std.sys.Host } { fuzz_trials() }
+    verify.property(seed: 304, trials: trials) { mut t =>
+        let key = ""
+        for i in 0..t.pick(24) {
+            let c = if t.pick(2) == 0 { t.pick(128) } else { t.pick(0x110000) }
+            let scalar = if c >= 0xd800 && c <= 0xdfff { 0 } else { c }
+            key.push_char(std.text.Char(scalar.to_u32()))
+        }
+        let _ = try parse_duration_ms(key)
+        let _ = try parse_iso8601_ms(key)
+        let _ = next_cron_ms(key, 0)
+        let quoted = json_quote(key)
+        let values = ["null", "true", "-12.5", quoted.clone(), "[0,$quoted]", "{\"${t.pick(100)}\":$quoted}"]
+        let value = values[t.pick(values.len())].clone()
+        for i in 0..t.pick(5) {
+            let sibling = values[t.pick(values.len())].clone()
+            value = if t.pick(2) == 0 { "[$sibling,$value]" } else { "{$quoted:$value}" }
+        }
+        let merged = merge_step_json(r#"{"previous":42}"#, key.clone(), value.clone())
+        // Force a second merge so the generated value also traverses the existing-key path.
+        let again = merge_step_json(merged, "next-$key", "true")
+        let obj = std.json.decode<std.json.Value>(again) ?? std.json.Value.Null
+        if (try obj.get(key)) is .Ok(actual) {
+            let added = obj.get("next-$key") ?? std.json.Value.Null
+            "$added" == "true" && "$actual" == value && (key == "previous" || (obj.get("previous") ?? std.json.Value.Null).as_i64() == .Some(42))
+        } else { false }
+    }
+}
+
+test "production URL policy distinguishes syntax from address validation" {
+    provide { http.LiteralLookup } {
+        for url in ["", "not a URL", "https://0177.0.0.1/", "https://0x7f.0.0.1/", "https://2130706433/", "https://user@127.0.0.1/"] {
+            assert check_outbound_url_syntax(url, true).is_some()
+            assert check_outbound_url(url, true) is .PolicyBlocked { .. }
+            assert validate_outbound_url(url, true).is_some()
+        }
+        for url in ["https://[::ffff:7f00:1]/", "https://[64:ff9b::7f00:1]/", "https://[fdaa::1]/", "https://169.254.169.254/"] {
+            assert check_outbound_url_syntax(url, true).is_none()
+            assert check_outbound_url(url, true) is .PolicyBlocked { .. }
+            assert validate_outbound_url(url, true).is_some()
+        }
+        for url in ["https://93.184.216.34/", "https://[2606:4700:4700::1111]/"] {
+            assert check_outbound_url_syntax(url, true).is_none()
+            assert validate_outbound_url(url, true).is_none()
+        }
+    }
+}
