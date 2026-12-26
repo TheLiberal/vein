@@ -1,0 +1,47 @@
+name: Nightly Linux soak and restore
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    services:
+      s3:
+        # Adobe S3Mock 3.12.0, verified by digest on pull.
+        image: adobe/s3mock@sha256:9da9c179bc0d1cb6986a40fd7ffbbc6deee11522b3892217ca350d65596126fa
+        env:
+          initialBuckets: vein-soak
+        ports:
+          - 19090:9090
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: "1.4.5"
+      - name: Install Blood 0.0.21 and verified Litestream 0.3.13
+        run: |
+          bash .github/release/install-blood.sh
+          sudo sh deploy/install-litestream.sh amd64
+          sudo apt-get update
+          sudo apt-get install -y sqlite3
+      - name: Build native engine and install SDK dependencies
+        run: |
+          mkdir -p bin
+          (cd engine && blood pkg update && blood check && blood test --release && blood build vein.main -o ../bin/vein --release)
+          (cd sdk && bun install --frozen-lockfile)
+      - name: Run mixed traffic with live S3 replication and SIGKILL recovery
+        env:
+          WAVE_SIZE: "8"
+        run: |
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:19090/vein-soak >/dev/null
+          bun bench/linux-soak.ts --duration-sec 1800 --drill-dir "$RUNNER_TEMP/soak"
+      - name: Restore into a fenced instance and reconcile every acknowledgement
+        run: deploy/restore-drill.sh --soak "$RUNNER_TEMP/soak"
