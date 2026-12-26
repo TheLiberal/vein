@@ -1747,7 +1747,8 @@ test("malformed retry metadata cannot discard writes, terminal failures or compl
       expect(out.error?.message).toBe("stop");
       expect(out.turns).toBe(source === "step" ? 2 : 1);
       expect(writes).toBe(2);
-      expect(finished).toBe(source === "middleware" ? 2 : 1);
+      // One completion per failed delivery, plus the exhausted replay for step errors.
+      expect(finished).toBe(source === "middleware" ? 2 : 3);
     }
   }
 });

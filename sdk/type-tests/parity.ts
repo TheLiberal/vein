@@ -61,10 +61,11 @@ client.createFunction({ id: "branded" }, { event: "created" }, async ({ step }) 
 
 client.createFunction({
   id: "compensate",
-  onFailure: ({ events }) => {
-    const id: string = events[0].data.event.data.id;
-    // @ts-expect-error failure notifications nest the original payload
-    events[0].data.id;
+  onFailure: ({ event, events }) => {
+    const id: string = events[0].data.id;
+    const nested: string = event.data.event.data.id;
+    // @ts-expect-error events retains the original trigger batch
+    events[0].data.event;
     return id;
   },
 }, { event: "created" }, () => 1);
@@ -100,3 +101,11 @@ lifecycle.createFunction({ id: "opened" }, { event: "opened" }, ({ event }) => {
   event.data.count;
   return { name, id };
 });
+
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Assert<T extends true> = T;
+const outputFn = client.createFunction({ id: "output" }, { event: "created" }, async ({ event }) =>
+  event.data.id ? { dispatched: true, nested: { count: 1 } } : { cancelled: "empty" });
+type Output = import("../src/index.js").GetFunctionOutput<typeof outputFn>;
+type Cancelled = Assert<Equal<Extract<Output, { cancelled: string }>, { cancelled: string }>>;
+type Nested = Assert<Equal<Extract<Output, { dispatched: boolean }>["nested"], { count: number }>>;

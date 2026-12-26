@@ -2,6 +2,7 @@ import { SDK_HEADER, SDK_VERSION } from "./version.js";
 import type { Inngest } from "./client.js";
 import {
   describeError,
+  internalEvents,
   StepError,
   safeInstanceOf,
   readRetryAfter,
@@ -21,6 +22,7 @@ export interface ServeHandlerOptions {
   servePath?: string;
   serveHost?: string;
   signingKey?: string;
+  signingKeyFallback?: string;
   /** Compatibility option. HTTP status and headers require buffering the turn. */
   streaming?: "allow" | "force" | false;
   logLevel?: "fatal" | "error" | "warn" | "info" | "debug" | "silent";
@@ -28,8 +30,12 @@ export interface ServeHandlerOptions {
   [_INTERNAL_CONNECT_DISPATCH]?: boolean;
 }
 
-async function computeHmacHex(signingKey: string, message: string): Promise<string> {
-  const cleanKey = signingKey.replace(/^signkey-(prod|test)-/, "");
+// Vein currently retains the branch prefix for registration and delivery.
+function engineKey(key: string) {
+  return key.replace(/^signkey-(prod|test)-/, "");
+}
+
+async function computeHmacHex(cleanKey: string, message: string): Promise<string> {
   const cryptoKey = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(cleanKey),
@@ -59,20 +65,30 @@ function constTimeEqual(a: string, b: string): boolean {
 async function verifySignature(
   signingKey: string,
   bodyText: string,
-  sigHeader: string | null
-): Promise<boolean> {
-  if (!sigHeader) return false;
+  sigHeader: string | null,
+  fallback?: string
+): Promise<string | undefined> {
+  if (!sigHeader) return undefined;
   const parts = Object.fromEntries(sigHeader.split("&").map((kv) => kv.split("=")));
   const ts = parts.t;
   const sig = parts.s;
-  if (!ts || !sig || !/^\d+$/.test(ts)) return false;
+  if (!ts || !sig || !/^\d+$/.test(ts)) return undefined;
   const tsNum = Number(ts);
   const nowSecs = Math.floor(Date.now() / 1000);
   if (!Number.isSafeInteger(tsNum) || Math.abs(nowSecs - tsNum) > 300) {
-    return false;
+    return undefined;
   }
-  const expected = await computeHmacHex(signingKey, `${bodyText}${ts}`);
-  return constTimeEqual(expected, sig.toLowerCase());
+  for (const key of [signingKey, fallback]) {
+    if (!key) continue;
+    const candidates = key.startsWith("signkey-branch-")
+      ? [key.slice("signkey-branch-".length), key] : [engineKey(key)];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const expected = await computeHmacHex(candidate, `${bodyText}${ts}`);
+      if (constTimeEqual(expected, sig.toLowerCase())) return candidate;
+    }
+  }
+  return undefined;
 }
 
 function nonEmpty(v: string | undefined): string | undefined {
@@ -83,9 +99,18 @@ export function createServeHandler(opts: ServeHandlerOptions) {
   const { client, functions } = opts;
   const isInternalConnect = opts[_INTERNAL_CONNECT_DISPATCH] === true;
 
+  function usableKey(key?: string) {
+    return key?.replace(/^signkey-(prod|test|branch)-/, "").trim() ? key : undefined;
+  }
+
+  function resolveFallback() {
+    const env = (globalThis as any).process?.env;
+    return usableKey(opts.signingKeyFallback || env?.VEIN_SIGNING_KEY_FALLBACK || env?.INNGEST_SIGNING_KEY_FALLBACK);
+  }
+
   function resolveSigningKey(): string | undefined {
     const procEnv: Record<string, string | undefined> | undefined = (globalThis as any).process?.env;
-    return nonEmpty(opts.signingKey) ?? nonEmpty(procEnv?.VEIN_SIGNING_KEY) ?? nonEmpty(procEnv?.INNGEST_SIGNING_KEY);
+    return usableKey(nonEmpty(opts.signingKey) ?? nonEmpty(procEnv?.VEIN_SIGNING_KEY) ?? nonEmpty(procEnv?.INNGEST_SIGNING_KEY));
   }
 
   function resolveConfiguredHost(): string | undefined {
@@ -167,7 +192,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
 
     // In non-dev mode, never allow an unauthenticated caller to mint ownership proofs or
     // trigger credentialed /fn/register pushes using an untrusted Host header.
-    let verifiedPullSyncSig = false;
+    let verifiedPullKey: string | undefined;
     if (!client.isDev) {
       if (challenge && !isPullSync) {
         return Response.json(
@@ -185,7 +210,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         const valid = await verifySignature(
           signingKey,
           "",
-          req.headers.get("x-inngest-signature")
+          req.headers.get("x-inngest-signature"), resolveFallback()
         );
         if (!valid) {
           return Response.json(
@@ -193,15 +218,16 @@ export function createServeHandler(opts: ServeHandlerOptions) {
             { status: 401 }
           );
         }
-        verifiedPullSyncSig = true;
+        verifiedPullKey = valid;
       } else {
         // Non-pull-sync push registration in production requires caller auth (admin token,
         // signing key bearer, or valid signature) AND a pinned serveHost.
         const authHdr = req.headers.get("authorization") ?? "";
         const okAdmin = Boolean(adminToken && constTimeEqual(authHdr.trim(), `Bearer ${adminToken}`));
-        const okKey = Boolean(signingKey && constTimeEqual(authHdr.trim(), `Bearer ${signingKey}`));
+        const okKey = Boolean(signingKey && [signingKey, resolveFallback()].some(key =>
+          key && constTimeEqual(authHdr.trim(), `Bearer ${key}`)));
         const okSig = Boolean(
-          signingKey && (await verifySignature(signingKey, "", req.headers.get("x-inngest-signature")))
+          signingKey && (await verifySignature(signingKey, "", req.headers.get("x-inngest-signature"), resolveFallback()))
         );
         if (!okAdmin && !okKey && !okSig) {
           return Response.json(
@@ -232,7 +258,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         regHeaders["Authorization"] = `Bearer ${adminToken}`;
       } else if (signingKey) {
         const tsSecs = Math.floor(Date.now() / 1000);
-        const sigHex = await computeHmacHex(signingKey, `${bodyStr}${tsSecs}`);
+        const sigHex = await computeHmacHex(engineKey(signingKey), `${bodyStr}${tsSecs}`);
         regHeaders["X-Inngest-Signature"] = `t=${tsSecs}&s=${sigHex}`;
         regHeaders["Authorization"] = `Bearer ${signingKey}`;
       }
@@ -262,9 +288,9 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     };
     // Only emit X-Vein-Ownership-Proof on verified pull-sync requests (and in non-dev mode,
     // only when serveHost is explicitly configured so untrusted Host headers can never be signed).
-    if (isPullSync && challenge && signingKey && (client.isDev || (verifiedPullSyncSig && Boolean(configuredHost)))) {
+    if (isPullSync && challenge && signingKey && (client.isDev || (verifiedPullKey && Boolean(configuredHost)))) {
       respHeaders["X-Vein-Ownership-Proof"] = await computeHmacHex(
-        signingKey,
+        verifiedPullKey ?? engineKey(signingKey),
         `${challenge}:${appUrl}`
       );
     }
@@ -279,7 +305,9 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     const url = new URL(req.url);
     const fnIds = url.searchParams.getAll("fnId");
     const fnId = fnIds.length > 0 ? fnIds[fnIds.length - 1] : "";
-    const fn = fnMap.get(fnId);
+    const direct = fnMap.get(fnId);
+    const alias = !direct && fnId.endsWith("-failure") ? fnMap.get(fnId.slice(0, -8)) : undefined;
+    const fn = direct ?? (alias?.opts.onFailure ? alias : undefined);
 
     if (!fn) {
       return Response.json(
@@ -300,7 +328,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       const valid = await verifySignature(
         signingKey,
         rawText,
-        req.headers.get("x-inngest-signature")
+        req.headers.get("x-inngest-signature"), resolveFallback()
       );
       if (!valid) {
         return Response.json(
@@ -345,6 +373,14 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       );
     }
     const event = body.event;
+    const invalidTrigger = event.name === internalEvents.FunctionFailed &&
+      ((event.data?.event !== undefined && typeof event.data.event?.name !== "string") ||
+       (event.data?.events !== undefined && !validEventBatch(event.data.events)));
+    if (invalidTrigger || (alias && (event.name !== internalEvents.FunctionFailed ||
+        (!event.data?.event && !event.data?.events?.length) ||
+        (event.data?.function_id != null && ![fn.id(), fn.id(client.id)].includes(event.data.function_id))))) {
+      return Response.json({ error: "Invalid failure notification" }, { status: 400, headers: { "X-Inngest-No-Retry": "true" } });
+    }
     const events = body.events?.length ? body.events : [event];
     if (body.steps !== undefined && !validStepMap(body.steps)) {
       return Response.json(
@@ -386,7 +422,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     };
 
     const { interrupt, result: resultBox } = await executeTurn(
-      fn, runCtx, memoizedSteps, stepTurn, [req], client.id
+      fn, runCtx, memoizedSteps, stepTurn, [req], client.id, Boolean(alias)
     );
     if (interrupt) {
       const headers: Record<string, string> = {

@@ -173,7 +173,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
           result: undefined,
           error: failure.id === handlerFailureId
             ? (safeInstanceOf(result.error, Error) ? result.error : Object.assign(new Error(), failure.error))
-            : new StepError(failure.error?.message ?? "Step failed", failure.id, failure.error),
+            : new StepError(failure.id, failure.error ?? { message: "Step failed" }),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
       }
