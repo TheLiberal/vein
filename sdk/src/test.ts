@@ -1,8 +1,8 @@
 // In-memory TestEngine for zero-server unit testing of multi-step Vein/Inngest functions.
 // Designed for fast human & AI-agent TDD loops (<1ms per multi-step workflow).
 
-import { executeTurn } from "./execution.js";
-import { isTerminalError, StepError, type StepOpcode } from "./errors.js";
+import { executeTurn, validEventBatch } from "./execution.js";
+import { describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { createStepTurn } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
@@ -65,11 +65,15 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
   }
 
   public async execute(): Promise<TestEngineResult> {
-    const rawEvents = this.opts.events
+    const rawEvents = this.opts.events !== undefined
       ? Array.isArray(this.opts.events)
         ? this.opts.events
         : [this.opts.events]
       : [{ name: "test/event", data: {} }];
+    if (!validEventBatch(rawEvents) || !rawEvents.length) {
+      return { result: undefined, error: new NonRetriableError("Invalid event batch"),
+        steps: {}, opcodes: [], sentEvents: [], sleeps: [], turns: 0 };
+    }
     const inputs = JSON.stringify({ event: rawEvents[0], events: rawEvents });
     const runId = this.opts.runId ?? `test-run-${Math.random().toString(36).slice(2, 10)}`;
     const maxTurns = this.opts.maxTurns ?? 100;
@@ -114,7 +118,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;
         return {
           result: result.data,
-          error: error === undefined || error instanceof Error ? error : new Error(String(error)),
+          error: error === undefined || error instanceof Error ? error : new Error(describeError(error).message),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
       }

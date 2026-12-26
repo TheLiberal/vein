@@ -82,6 +82,17 @@ export const internalEvents = {
   ScheduledTimer: "inngest/scheduled.timer",
 } as const;
 
+export function describeError(value: unknown): { name: string; message: string; stack?: string } {
+  try {
+    const err = value as { message?: unknown; name?: unknown; stack?: unknown } | null;
+    const name = typeof err?.name === "string" && err.name ? err.name : "Error";
+    const message = typeof err?.message === "string" ? err.message : String(value);
+    return { name, message: message || name, stack: typeof err?.stack === "string" ? err.stack : undefined };
+  } catch {
+    return { name: "Error", message: "Unknown error" };
+  }
+}
+
 export function isTerminalError(error: unknown): boolean {
   return error instanceof NonRetriableError || (error instanceof Error && "noRetry" in error && error.noRetry === true);
 }

@@ -12,6 +12,12 @@ Install `encryptionMiddleware({ key })` on both producers and consumers with the
 
 Encrypted workflows require encrypted input, including wait events and TestEngine fixtures. Engine-generated events such as cron and failure notifications lack encrypted data and are rejected. Encrypted child invocation is unsupported. Engine expressions cannot inspect encrypted fields.
 
+## Parallel steps and standalone tools
+
+The engine can block on one sleep, wait or child invocation per turn. The SDK commits runnable callbacks first and replays until it can submit a blocking operation. Parallel sleeps therefore do not start independent timers. Use absolute deadlines with `sleepUntil` when elapsed time matters.
+
+Use `TestEngine` to simulate an entire workflow. Standalone `createStepTools` reads supplied envelopes and executes fresh callbacks and sends directly without persisting results. A fresh sleep, wait or invocation rejects with a `StepInterrupt` containing the requested operation.
+
 ## Durable I/O
 
 `step.fetch(input, init)` buffers and replays status, headers and body. Inside a step callback, fetch runs directly and the enclosing step memoizes its result. Keep responses small and fetch calls in deterministic order. Use `step.ai.infer("summary", { run: () => provider.generate(prompt) })` or `step.ai.wrap` for client-side inference. Your worker calls the provider and memoizes the JSON result. Vein does not offload inference. Use idempotency keys for external writes because a crash before persistence can repeat a request.

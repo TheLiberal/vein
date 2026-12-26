@@ -3,7 +3,11 @@ import { _setCurrentAsyncCtx } from "./experimental.js";
 import { initializeMiddleware } from "./middleware.js";
 import type { InngestFunction } from "./function.js";
 import type { StepTurnController } from "./step.js";
-import type { FunctionRunHookArgs, MiddlewareRunHooks } from "./types.js";
+import type { EventPayload, FunctionRunHookArgs, MiddlewareRunHooks } from "./types.js";
+
+export function validEventBatch(events: unknown): events is EventPayload[] {
+  return Array.isArray(events) && events.every(item => typeof item?.name === "string");
+}
 
 type Result = { data?: any; error?: any };
 

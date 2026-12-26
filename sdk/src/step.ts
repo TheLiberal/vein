@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
+  describeError,
   formatRetryAfterSeconds,
   isTerminalError,
   RetryAfterError,
@@ -82,8 +83,6 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   const pendingOpcodes: StepOpcode[] = [];
   const pendingTasks: Array<() => Promise<void>> = [];
   let batchClosed = false;
-  let deferredWork = false;
-  let behindControl = false;
   let noRetry = false;
   let retryAfter: string | undefined;
   let flushScheduled = false;
@@ -106,43 +105,50 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   function scheduleFlush() {
     if (flushScheduled || disposed) return;
     flushScheduled = true;
-    queueMicrotask(async () => {
-      while (!disposed) {
-        const observed = replayQueue;
-        await observed;
-        // Let sibling microtasks register replay reads before starting writes.
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
-        if (disposed) return;
-        if (observed !== replayQueue) continue;
-        // Earlier completed controls can produce ready work alongside a later
-        // sleep. Only continuations behind the unresolved control must wait.
-        if (controlContinuations.length) {
-          // Drain the resumed branch before releasing the next control. Otherwise
-          // a newly completed child can steal a prior branch's duplicate ID.
-          controlContinuations.shift()!();
-        } else if (laterContinuations.length) {
-          batchClosed = true;
-          behindControl = true;
-          laterContinuations.shift()!();
-        } else break;
-      }
-      if (disposed) return;
-      // Commit the current wave and replay immediately if ready work was
-      // excluded. Sleeping here could postpone it for the entire timeout.
-      if (pendingControl && !deferredWork) pendingOpcodes.push(pendingControl);
-      if (!pendingTasks.length && !pendingOpcodes.length) {
-        flushScheduled = false;
-        return;
-      }
-      await Promise.all(pendingTasks.map(task => task()));
-      if (!disposed && pendingOpcodes.length > 0) {
+    queueMicrotask(() => {
+      void flush().catch(error => {
         disposed = true;
-        resolveTurn(new StepInterrupt(pendingOpcodes, noRetry, retryAfter));
-      }
+        rejectTurn(error);
+      });
     });
   }
 
+  async function flush() {
+    while (!disposed) {
+      const observed = replayQueue;
+      await observed;
+      // Let sibling microtasks register replay reads before starting writes.
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (disposed) return;
+      if (observed !== replayQueue) continue;
+      // Earlier completed controls can produce ready work alongside a later
+      // sleep. Only continuations behind the unresolved control must wait.
+      if (controlContinuations.length) {
+        // Drain the resumed branch before releasing the next control. Otherwise
+        // a newly completed child can steal a prior branch's duplicate ID.
+        controlContinuations.shift()!();
+      } else if (laterContinuations.length) {
+        batchClosed = true;
+        laterContinuations.shift()!();
+      } else break;
+    }
+    if (disposed) return;
+    // Fresh callbacks can unlock more ready work on replay. Only block
+    // on a sleep, wait or child once all runnable branches have drained.
+    if (pendingControl && !pendingTasks.length) pendingOpcodes.push(pendingControl);
+    if (!pendingTasks.length && !pendingOpcodes.length) {
+      flushScheduled = false;
+      return;
+    }
+    await Promise.all(pendingTasks.map(task => task()));
+    if (!disposed && pendingOpcodes.length > 0) {
+      disposed = true;
+      resolveTurn(new StepInterrupt(pendingOpcodes, noRetry, retryAfter));
+    }
+  }
+
   function control(op: StepOpcode) {
+    if (!managed) throw new StepInterrupt([op]);
     // The engine commits only the first control from a turn.
     if (batchClosed || pendingControl) return;
     pendingControl = op;
@@ -168,10 +174,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     // Only execute the first wave of fresh callbacks. A branch whose prerequisite
     // succeeded on a previous attempt must not claim the next occurrence before
     // a sibling has retried its failed prerequisite.
-    if (batchClosed) {
-      if (!behindControl && pendingTasks.length) deferredWork = true;
-      return;
-    }
+    if (batchClosed) return;
     if (!pendingTasks.length) queueMicrotask(() => { batchClosed = true; });
     pendingTasks.push(task);
     scheduleFlush();
@@ -185,10 +188,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const delay = formatRetryAfterSeconds((err as RetryAfterError).retryAfter ?? "60s");
       if (!retryAfter || Number(delay) > Number(retryAfter)) retryAfter = delay;
     }
-    const error = err instanceof Error
-      ? { name: err.name, message: err.message, stack: err.stack }
-      : { name: "Error", message: String(err) };
-    if (!error.message) error.message = error.name || "Step failed";
+    const error = describeError(err);
     pendingOpcodes.push({ op: "StepError", id, name, error });
   }
 
@@ -286,10 +286,14 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         return replayData(id);
       }
 
+      const execute = async () => {
+        const result = await activeStep.run(ctx, () => fn(...input));
+        return result === undefined ? null : JSON.parse(JSON.stringify(result));
+      };
+      if (!managed) return execute();
       enqueue(async () => {
         try {
-          const result = await activeStep.run(ctx, () => fn(...input));
-          const serialized = result === undefined ? null : JSON.parse(JSON.stringify(result));
+          const serialized = await execute();
           pendingOpcodes.push({ op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized });
         } catch (err) {
           recordFailure(id, name, err);
@@ -380,22 +384,26 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         return replayData(id);
       }
 
+      const send = () => {
+        const rawPayloads = Array.isArray(payload) ? payload : [payload];
+        const payloads = rawPayloads.map((p, idx) => {
+          if (typeof p.id === "string" && p.id.trim().length > 0) {
+            return p;
+          }
+          if (ctx.runId && typeof ctx.replayCount === "number") {
+            return {
+              ...p,
+              id: `${ctx.runId}:g${ctx.replayCount}:${encodeURIComponent(rawId)}#${occ}:${idx}`,
+            };
+          }
+          return p;
+        });
+        return ctx.sendEvents(payloads);
+      };
+      if (!managed) return send();
       enqueue(async () => {
         try {
-          const rawPayloads = Array.isArray(payload) ? payload : [payload];
-          const payloads = rawPayloads.map((p, idx) => {
-            if (typeof p.id === "string" && p.id.trim().length > 0) {
-              return p;
-            }
-            if (ctx.runId && typeof ctx.replayCount === "number") {
-              return {
-                ...p,
-                id: `${ctx.runId}:g${ctx.replayCount}:${encodeURIComponent(rawId)}#${occ}:${idx}`,
-              };
-            }
-            return p;
-          });
-          const res = await ctx.sendEvents(payloads);
+          const res = await send();
           pendingOpcodes.push({ op: "StepRun", id, name, data: codec ? await codec.encode(id, res) : res });
         } catch (err) {
           recordFailure(id, name, err);

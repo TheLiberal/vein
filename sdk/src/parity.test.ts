@@ -372,7 +372,10 @@ test("encrypted replay authenticates before parallel control, side effects and e
   }
   expect(effects).toBe(0);
   const next = await run(post(event, { a: { data } }));
-  expect((await next.json()).map((op: any) => op.id).sort()).toEqual(["b", "follow"]);
+  const follow = await next.json();
+  expect(follow.map((op: any) => op.id)).toEqual(["follow"]);
+  const sleep = await run(post(event, { a: { data }, follow: { data: follow[0].data } }));
+  expect((await sleep.json()).map((op: any) => op.id)).toEqual(["b"]);
   expect(effects).toBe(1);
 });
 
@@ -636,15 +639,18 @@ test("a completed short sleep can deliver a reminder before a parallel long slee
       Promise.all([
         (async () => {
           await step.sleep("short", "1m");
+          await step.run("getData", () => 1);
           await step.sendEvent("reminder", { name: "reminder", id: "reminder", data: {} });
         })(),
         step.sleep("long", "7d"),
       ]));
     const { POST } = serve({ client, functions: [fn] });
-    const initial = await POST(post(sent[0]));
-    expect((await initial.json()).map((op: any) => op.id)).toEqual(["short"]);
-    const next = await POST(post(sent[0], { short: { data: null } }));
-    expect((await next.json()).map((op: any) => op.id).sort()).toEqual(["long", "reminder"]);
+    const steps: Record<string, any> = {};
+    for (const id of ["short", "getData", "reminder", "long"]) {
+      const ops = await (await POST(post(sent[0], steps))).json();
+      expect(ops.map((op: any) => op.id)).toEqual([id]);
+      steps[id] = { data: ops[0].data ?? null };
+    }
     expect(sent.map(e => e.name)).toEqual(["start", "reminder"]);
   }
 });
@@ -734,7 +740,7 @@ test("ready reminders excluded from the current wave run before a blocking sleep
       ]));
     const { POST } = serve({ client, functions: [fn] });
     const steps: Record<string, any> = {};
-    for (const expected of [["prep", "short"], ["other"], ["long", "reminder"]]) {
+    for (const expected of [["prep"], ["other"], ["short"], ["reminder"], ["long"]]) {
       const ops = await (await POST(post(event, steps))).json();
       expect(ops.map((op: any) => op.id).sort()).toEqual(expected);
       for (const op of ops) steps[op.id] = { data: op.data ?? null };
@@ -816,6 +822,44 @@ test("invalid event batches fail without retry before middleware or handler exec
     }));
     expect(res.status).toBe(400);
     expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+  }
+  expect(calls).toBe(0);
+});
+
+test("non-stringifiable thrown values settle HTTP steps and handler failures", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fail = () => { throw { message: "provider error", toString: "no" }; };
+  const fn = client.createFunction({ id: "task" }, { event: "start" },
+    async ({ step, event }) => event.data ? step.run("call", fail) : fail());
+  const { POST } = serve({ client, functions: [fn] });
+  for (const data of [true, false]) {
+    const res = await POST(post({ name: "start", data }));
+    expect(res.status).toBe(data ? 206 : 500);
+    const body = await res.json();
+    expect((data ? body[0].error : body).message).toBe("provider error");
+  }
+});
+
+test("standalone tools remain usable after fresh callbacks and sends", async () => {
+  const step = createStepTools({
+    appId: "app", memoizedSteps: { a: { data: 2 }, b: 42 }, sendEvents: async () => ({ ids: ["id"] }),
+  });
+  expect(await step.run("fresh", () => 1)).toBe(1);
+  expect(await step.run("a", () => 0)).toBe(2);
+  await expect(step.run("b", () => 0)).rejects.toBeInstanceOf(NonRetriableError);
+  expect(await step.sendEvent("send", { name: "done", data: {} })).toEqual({ ids: ["id"] });
+  expect(await step.run("again", () => 3)).toBe(3);
+});
+
+test("TestEngine rejects empty or malformed fixtures before initialization", async () => {
+  let calls = 0;
+  const client = new Inngest({ id: "app", middleware: [
+    new InngestMiddleware({ name: "observe", init: () => { calls++; return {}; } }),
+  ] });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async () => ++calls);
+  for (const events of [[], [null], [{ name: "start" }, {}], null]) {
+    const result = await new TestEngine({ function: fn, events: events as any }).execute();
+    expect(result.error).toBeInstanceOf(NonRetriableError);
   }
   expect(calls).toBe(0);
 });

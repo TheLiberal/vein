@@ -1,12 +1,13 @@
 import type { Inngest } from "./client.js";
 import {
+  describeError,
   formatRetryAfterSeconds,
   isTerminalError,
   RetryAfterError,
 } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { createStepTurn } from "./step.js";
-import { executeTurn } from "./execution.js";
+import { executeTurn, validEventBatch } from "./execution.js";
 import type { EventPayload, FunctionRunHookArgs } from "./types.js";
 
 export const _INTERNAL_CONNECT_DISPATCH = Symbol("vein.internal.connectDispatch");
@@ -333,8 +334,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
       );
     }
-    if (body.events !== undefined &&
-        (!Array.isArray(body.events) || body.events.some(item => typeof item?.name !== "string"))) {
+    if (body.events !== undefined && !validEventBatch(body.events)) {
       return Response.json(
         { error: "Invalid event batch" },
         { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
@@ -412,11 +412,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? "60s");
       }
 
-      const payload =
-        err instanceof Error
-          ? { name: err.name, message: err.message, stack: err.stack }
-          : { name: "Error", message: String(err) };
-
+      const payload = describeError(err);
       return Response.json(payload, { status, headers });
     }
 
