@@ -102,6 +102,16 @@ test("schema and confirmation failures are invalid params before any HTTP reques
     ["cancel_run", { functionId: "x", runId: "y", confirm: true }],
     ["inspect_run", { runId: "\t " }],
     ["inspect_run", {}],
+    ["list_functions", { limit: 0 }],
+    ["list_functions", { limit: 101 }],
+    ["list_functions", { limit: 1.5 }],
+    ["list_functions", { cursor: "0" }],
+    ["list_functions", { cursor: 1 }],
+    ["list_functions", { cursor: "1x" }],
+    ["list_functions", { compact: "true" }],
+    ["list_functions", { typo: true }],
+    ["send_event", { name: "x", env: "dev\n" }],
+    ["send_event", { name: "x", env: "café" }],
     ["list_runs", { status: "done" }],
     ["list_runs", { limit: 1.5 }],
     ["list_runs", { cursor: "0" }],
@@ -375,7 +385,7 @@ test("reused event IDs never return historical primary or secondary batch runs",
       expect(duplicate.runs[0].id).toBe(first.runs[0].id);
       db.run("UPDATE events SET received_at_ms = ? WHERE env='prod' AND id=?", [Date.now() - 86401000, id]);
       const reused = await result("vein_trigger_and_wait", { name: "reuse/no-listeners", id, timeoutMs: 180 });
-      expect(reused.timedOut).toBe(true);
+      expect(reused).toMatchObject({ timedOut: false, matchedFunctions: 0, acknowledged: true });
       expect(reused.runs).toEqual([]);
     }
   } finally { db.close(); app.stop(true); }
@@ -655,4 +665,107 @@ test("vein_diagnose_run summarizes step IDs without exposing memoized values", a
   } finally {
     server.stop(true);
   }
+});
+
+test("function resource and tool page a large registry and filter before slicing", async () => {
+  const scheduling = {
+    throttle: { limit: 1 }, rateLimit: { period: "1m" }, batchEvents: { maxSize: 5 }, singleton: { mode: "skip" },
+    idempotency: "event.id", cancelOn: [{ event: "stop" }], priority: { run: "1" }, timeouts: { finish: "2m" },
+    hasOnFailure: true, env: "preview",
+  };
+  const data = Array.from({ length: 641 }, (_, i) => ({
+    ...scheduling, id: String(i), name: i > 638 ? "Special" : "Job", triggers: [{ event: "go", if: "x".repeat(500) }],
+  }));
+  const server = Bun.serve({ port: 0, fetch: () => Response.json({ data }) });
+  try {
+    const url = server.url.href;
+    const resource = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "resources/read",
+      params: { uri: "vein://functions" } }, url);
+    const first = JSON.parse(resource?.result.contents[0].text);
+    expect(first.total).toBe(641);
+    expect(first.data).toHaveLength(25);
+    expect(first.data[0]).toEqual({ id: "0", name: "Job", env: "preview", triggers: [{ event: "go" }] });
+    const second = await result(first.next.name, first.next.arguments, url);
+    expect(second.data[0].id).toBe("25");
+    expect(second.data[0]).not.toHaveProperty("throttle");
+    const page = await result("vein_list_functions", { search: "SPECIAL", limit: 1 }, url);
+    expect(page.data[0]).toMatchObject({ ...scheduling, id: "639" });
+    const last = await result("vein_list_functions", { search: "special", cursor: page.nextCursor }, url);
+    expect(last.data.map((f: any) => f.id)).toEqual(["640"]);
+    expect(last.nextCursor).toBeNull();
+  } finally { server.stop(true); }
+});
+
+test("send forwards env only as a header and apps expose either SDK spelling", async () => {
+  const server = Bun.serve({ port: 0, async fetch(req) {
+    if (req.method === "POST") return Response.json({ header: req.headers.get("x-inngest-env"), body: await req.json() });
+    return Response.json({ data: [{ sdkVersion: "a" }, { sdk: "b" }] });
+  } });
+  try {
+    const url = server.url.href;
+    expect(await result("vein_send_event", { name: "go", env: "pr-1" }, url))
+      .toEqual({ header: "pr-1", body: { name: "go", data: {} } });
+    expect((await result("vein_send_event", { name: "go" }, url)).header).toBeNull();
+    expect((await result("vein_list_apps", {}, url)).data)
+      .toEqual([{ sdk: "a", sdkVersion: "a" }, { sdk: "b", sdkVersion: "b" }]);
+  } finally { server.stop(true); }
+});
+
+test("trigger checks the full registry in the target environment and waits for delayed matches", async () => {
+  let polls = 0;
+  const server = Bun.serve({ port: 0, fetch(req) {
+    if (req.method === "POST") return Response.json({ ids: ["ev"] });
+    if (req.url.endsWith("/functions")) return Response.json({ data: [
+      ...Array(100).fill({ env: "prod", triggers: [{ event: "other" }] }),
+      { env: "preview", triggers: [{ event: "go" }] },
+    ] });
+    if (req.url.endsWith("/runs/r")) return Response.json({ id: "r", status: "COMPLETED" });
+    const ready = req.url.includes("eventId=") && ++polls === 3;
+    return Response.json({ data: ready ? [{ id: "r", status: "COMPLETED" }] : [], nextCursor: null });
+  } });
+  try {
+    const trigger = (name: string) => result("vein_trigger_and_wait", { name, env: "preview", id: "ev", timeoutMs: 1500 }, server.url.href);
+    const miss = await trigger("other");
+    expect(miss).toMatchObject({ acknowledged: true, matchedFunctions: 0, timedOut: false, runs: [] });
+    expect(miss.guidance).toContain("other");
+    expect(polls).toBe(1);
+    expect((await trigger("go")).runs[0].id).toBe("r");
+  } finally { server.stop(true); }
+});
+
+test("run lists, CLI and inspection expose optional telemetry and failure lineage", async () => {
+  const telemetry = { env: "test", runKind: "onFailure", isFailureHandler: true,
+    stepTelemetry: { task: { durationMs: 4 } }, parentRunId: "parent", childRunIds: ["child"] };
+  const run = { id: "r", status: "FAILED", functionId: "fn", attempt: 1, maxAttempts: 2, ...telemetry };
+  const server = Bun.serve({ port: 0, fetch: req => Response.json(req.url.endsWith("/runs/r")
+    ? run : { data: [run], nextCursor: null }) });
+  try {
+    const url = server.url.href;
+    expect((await result("vein_list_runs", {}, url)).data[0]).toEqual(run);
+    expect(await result("vein_inspect_run", { runId: "r" }, url)).toEqual(run);
+    const command = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), "runs", "--url", url], { stdout: "pipe" });
+    const output = await new Response(command.stdout).text();
+    expect(await command.exited).toBe(0);
+    for (const [field, value] of Object.entries(telemetry)) expect(output).toContain(`${field}=${JSON.stringify(value)}`);
+  } finally { server.stop(true); }
+});
+
+test("641 live registrations are reachable exactly once across compact pages", async () => {
+  const functions = Array.from({ length: 641 }, (_, i) => ({
+    id: `catalog-job-${i}`, name: `Catalog job ${i}`, triggers: [{ event: `catalog/${i}` }],
+  }));
+  const registration = await fetch(URL + "/fn/register", {
+    method: "POST", body: JSON.stringify({ appName: "catalog", url: "connect://", functions }),
+  });
+  expect(registration.status).toBe(200);
+  const ids = [];
+  let cursor: string | undefined;
+  do {
+    const page = await result("vein_list_functions", { search: "catalog-job-", compact: true, limit: 100, ...(cursor && { cursor }) });
+    expect(page.data.length).toBeLessThanOrEqual(100);
+    ids.push(...page.data.map((f: any) => f.id));
+    cursor = page.nextCursor;
+    expect(ids.length).toBeLessThanOrEqual(641);
+  } while (cursor);
+  expect(ids.sort()).toEqual(functions.map(f => f.id).sort());
 });

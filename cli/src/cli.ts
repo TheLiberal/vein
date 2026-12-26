@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseAsset, installBinary } from "./binary.js";
 import { apiJson, listPage, queryString } from "./http.js";
+import { functionPage } from "./functions.js";
 import { runMcpStdioServer } from "./mcp.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -21,6 +22,13 @@ function readCliVersion(): string {
 const CLI_VERSION = readCliVersion();
 const REPO = "TheLiberal/vein";
 const DEFAULT_URL = process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
+
+function metadata(row: object): string {
+  const fields = ["env", "throttle", "rateLimit", "batchEvents", "singleton", "idempotency", "cancelOn",
+    "priority", "timeouts", "hasOnFailure", "stepTelemetry", "parentRunId", "childRunIds", "isFailureHandler", "runKind"];
+  return Object.entries(row).filter(([key, value]) => fields.includes(key) && value != null)
+    .map(([key, value]) => `  ${key}=${JSON.stringify(value)}`).join("");
+}
 
 function getFlag(args: string[], name: string, fallback?: string): string | undefined {
   const idx = args.indexOf(name);
@@ -100,7 +108,7 @@ function printHelp() {
     vein status [--url URL]                         Show engine health & run metrics
     vein sync <appUrl> [--url URL]                  Pull-sync an app endpoint
     vein send <eventName> [jsonData] [--id ID]      Emit an event
-    vein functions [--url URL]                      List registered functions
+    vein functions [--limit N] [--cursor ID]        Page through registered functions
     vein runs [--status STATUS] [--fn ID]           List recent runs
     vein inspect <runId>                            Show full step trace for a run
     vein replay <runId | --failed [--fn ID]>        Replay a run or bulk-replay DLQ
@@ -199,10 +207,13 @@ async function main() {
     return;
   }
   if (cmd === "functions") {
-    const res = await apiJson(baseUrl + "/v1/functions");
+    const res = await functionPage(baseUrl, {
+      limit: Number(getFlag(args, "--limit", "25")), cursor: getFlag(args, "--cursor"),
+    });
     for (const f of res.data ?? []) {
-      console.log(`${f.id.padEnd(42)} retries=${f.retries} triggers=${JSON.stringify(f.triggers)}`);
+      console.log(`${f.id.padEnd(42)} retries=${f.retries} triggers=${JSON.stringify(f.triggers)}${metadata(f)}`);
     }
+    if (res.nextCursor) console.error(`Next page: --cursor ${res.nextCursor}`);
     return;
   }
   if (cmd === "runs" || cmd === "events") {
@@ -216,7 +227,7 @@ async function main() {
     const res = await listPage(`${baseUrl}/v1/${cmd}?${query}`);
     for (const r of res.data ?? []) {
       console.log(cmd === "runs"
-        ? `${r.id}  ${r.status.padEnd(10)}  attempt=${r.attempt}/${r.maxAttempts}  ${r.functionId}`
+        ? `${r.id}  ${r.status.padEnd(10)}  attempt=${r.attempt}/${r.maxAttempts}  ${r.functionId}${metadata(r)}`
         : `${r.id}  ${r.name.padEnd(32)}  ${JSON.stringify(r.data)}`);
     }
     if (res.nextCursor) console.error(`Next page: --cursor ${res.nextCursor}`);

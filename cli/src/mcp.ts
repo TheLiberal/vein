@@ -8,6 +8,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ajv } from "ajv";
 import { setTimeout as delay } from "node:timers/promises";
+import { functionPage, noMatchingTrigger } from "./functions.js";
 import { HttpError, adminHeaders, apiJson as requestJson, listPage, queryString } from "./http.js";
 
 function readMcpVersion(): string {
@@ -26,6 +27,7 @@ interface JsonRpcRequest {
   params?: Record<string, any>;
 }
 
+const eventEnv = { type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$", description: "Printable ASCII branch environment header (X-Inngest-Env)" };
 const page = {
   limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
   cursor: { type: "string", pattern: "^[1-9][0-9]{0,18}$", description: "nextCursor from the previous page" },
@@ -55,10 +57,13 @@ const TOOLS = [
   },
   {
     name: "vein_list_functions",
-    description: "List all registered durable functions, triggers, retries, concurrency limits, and debounce settings.",
+    description: "Page through registrations with scheduling metadata. Use compact for identity and trigger summaries.",
     inputSchema: {
       type: "object",
       properties: {
+        limit: page.limit,
+        cursor: { ...page.cursor, maxLength: 15 },
+        compact: { type: "boolean", default: false },
         search: { type: "string", description: "Optional substring filter on function ID or name" },
       },
     },
@@ -84,6 +89,7 @@ const TOOLS = [
         name: { type: "string", description: "Event name (e.g. order/created)" },
         data: { type: "object", description: "JSON event payload data" },
         id: { type: "string", description: "Optional deduplication event ID" },
+        env: eventEnv,
         user: { type: "object", description: "Optional actor/user metadata" },
       },
     },
@@ -101,7 +107,7 @@ const TOOLS = [
   },
   {
     name: "vein_list_runs",
-    description: "List durable function runs with optional status or functionId filter.",
+    description: "List runs with available step telemetry, parent/child IDs and failure-handler markers.",
     inputSchema: {
       type: "object",
       properties: {
@@ -116,7 +122,7 @@ const TOOLS = [
   },
   {
     name: "vein_inspect_run",
-    description: "Inspect a specific run's full step-by-step memoized trace, input event, output, and error.",
+    description: "Inspect a run's memoized trace, input, output, error and available step telemetry, lineage and failure-handler markers.",
     inputSchema: {
       type: "object",
       required: ["runId"],
@@ -215,7 +221,7 @@ const TOOLS = [
   },
   {
     name: "vein_trigger_and_wait",
-    description: "Emit an event and wait for all matching triggered runs to finish, returning their full step traces and outputs in a single tool call.",
+    description: "Emit an event and wait for matching runs with full traces and outputs. Report unmatched event names early after delivery.",
     inputSchema: {
       type: "object",
       required: ["name"],
@@ -223,7 +229,7 @@ const TOOLS = [
         name: { type: "string", description: "Event name (e.g. order/created)" },
         data: { type: "object", description: "JSON event payload data" },
         id: { type: "string", description: "Optional deduplication event ID" },
-        env: { type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$", description: "Printable ASCII branch environment header (X-Inngest-Env)" },
+        env: eventEnv,
         timeoutMs: timeout,
       },
     },
@@ -301,7 +307,7 @@ const RESOURCES = [
     uri: "vein://functions",
     name: "Registered Functions",
     mimeType: "application/json",
-    description: "All durable functions synced with the Vein engine.",
+    description: "First 25 compact registrations. Continue with vein_list_functions.",
   },
   {
     uri: "vein://runs/failed",
@@ -349,6 +355,7 @@ async function waitForRuns(api: string, args: Record<string, any>, parent?: Abor
     });
     if (sent?.ids?.length !== 1 || sent.ids[0] !== eventId) throw new Error("Engine did not acknowledge this event ID");
     acknowledged = true;
+    let checkedTriggers = false;
     while (true) {
       const matched: { id: string; status: string }[] = [];
       let cursor: string | undefined;
@@ -362,6 +369,17 @@ async function waitForRuns(api: string, args: Record<string, any>, parent?: Abor
         }
         cursor = page.nextCursor;
       } while (cursor);
+      if (!observed.size && !checkedTriggers) {
+        checkedTriggers = true;
+        // A missing or slow registry must not prevent polling an accepted event.
+        const probe = AbortSignal.any([signal, AbortSignal.timeout(Math.min(500, Math.ceil(timeoutMs / 4)))]);
+        const unmatched = await noMatchingTrigger(api, args.name, env, probe).catch(() => false);
+        signal.throwIfAborted();
+        if (unmatched) return {
+          eventId, acknowledged, runs: [], timedOut: false, matchedFunctions: 0,
+          guidance: `No registered functions match event "${args.name}" in environment "${env}". Check the event name and sync the app.`,
+        };
+      }
       if (matched.length && matched.every(run => TERMINAL_STATUSES.has(run.status))) {
         const runs = [];
         // Bound fan-out while preserving list order and the shared deadline.
@@ -450,7 +468,11 @@ export async function handleMcpRequest(
       if (uri === "vein://status") {
         data = await apiJson(`${api}/health`);
       } else if (uri === "vein://functions") {
-        data = await apiJson(`${api}/v1/functions`);
+        const first = await functionPage(api, { compact: true }, signal);
+        data = {
+          ...first,
+          ...(first.nextCursor && { next: { name: "vein_list_functions", arguments: { compact: true, cursor: first.nextCursor } } }),
+        };
       } else if (uri === "vein://runs/failed") {
         data = await listPage(`${api}/v1/runs?status=FAILED&compact=true`, signal);
       } else {
@@ -500,21 +522,16 @@ export async function handleMcpRequest(
           result = { metrics: parsed, raw };
           break;
         }
-        case "vein_list_apps":
-          result = await apiJson(`${api}/v1/apps`);
-          break;
-        case "vein_list_functions": {
-          const all = (await apiJson(`${api}/v1/functions`)) as { data: any[] };
-          const q = (args.search ?? "").toLowerCase();
-          result = {
-            data: q
-              ? (all.data ?? []).filter(
-                  (f) => f.id.toLowerCase().includes(q) || f.name.toLowerCase().includes(q)
-                )
-              : all.data ?? [],
-          };
+        case "vein_list_apps": {
+          const apps = await apiJson(`${api}/v1/apps`);
+          result = { ...apps, data: apps.data.map((app: Record<string, unknown>) => ({
+            ...app, sdk: app.sdk ?? app.sdkVersion, sdkVersion: app.sdkVersion ?? app.sdk,
+          })) };
           break;
         }
+        case "vein_list_functions":
+          result = await functionPage(api, args, signal);
+          break;
         case "vein_sync_app":
           result = await apiJson(`${api}/api/v1/apps/sync`, {
             method: "POST",
@@ -525,7 +542,7 @@ export async function handleMcpRequest(
         case "vein_send_event":
           result = await apiJson(`${api}/e/${encodeURIComponent(mcpEventKey())}`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...(args.env && { "X-Inngest-Env": args.env }) },
             body: JSON.stringify({
               name: args.name,
               data: args.data ?? {},
