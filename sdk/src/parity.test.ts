@@ -1303,17 +1303,37 @@ test("durable fetch captures separate proxy headers per request", async () => {
 
 test("inference prepares options only on fresh execution", async () => {
   const client = new Inngest({ id: "app" });
-  let copies = 0;
+  let reads = 0;
   const fn = client.createFunction({ id: "task", retries: 0 }, { event: "start" }, ({ step }) =>
     step.ai.infer("infer", new Proxy({ value: 42, run() { return this.value; } }, {
-      ownKeys(target) {
-        if (++copies > 1) throw new Error("copied on replay");
-        return Reflect.ownKeys(target);
+      get(target, key, receiver) {
+        if (key === "run" && ++reads > 1) throw new Error("prepared on replay");
+        return Reflect.get(target, key, receiver);
       },
     })));
   const out = await new TestEngine({ function: fn }).execute();
   expect(out.result).toBe(42);
-  expect(copies).toBe(1);
+  expect(reads).toBe(1);
+});
+
+test("callbacks retain array subclasses and lazy proxy models", async () => {
+  class Amounts extends Array<number> {
+    total() { return this.reduce((a, b) => a + b, 0); }
+  }
+  const amounts = Amounts.from([1, 2]);
+  const model = new Proxy({} as { gen(): string }, {
+    get: (_, key) => key === "gen" ? () => "ok" : undefined,
+  });
+  const client = new Inngest({ id: "app" });
+  const fn = client.createFunction({ id: "task", retries: 0 }, { event: "start" }, ({ step }) =>
+    Promise.all([
+      step.run("sum", list => list.total(), amounts),
+      step.run("proxy", p => p.gen(), model),
+      step.ai.wrap("wrapped", opts => opts.model.gen(), { model }),
+      step.ai.infer("infer", { model, run() { return this.model.gen(); } }),
+    ]));
+  const result = await new TestEngine({ function: fn }).execute();
+  expect(result.result).toEqual([3, "ok", "ok", "ok"]);
 });
 
 test("child payload serialization uses original proxy receivers", async () => {

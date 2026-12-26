@@ -1,4 +1,5 @@
-import { copyInput, isRecord, wireEvents } from "./inputs.js";
+import { copyInput } from "./callback-input.js";
+import { isRecord, wireEvents } from "./inputs.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
