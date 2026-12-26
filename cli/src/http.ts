@@ -1,4 +1,7 @@
-export function adminHeaders(extra: Record<string, string> = {}): Record<string, string> {
+import { cloudHeaders, isCloud } from "./cloud.js";
+
+export function adminHeaders(url: string, extra: Record<string, string> = {}): Record<string, string> {
+  if (isCloud(url)) return { ...extra, ...cloudHeaders() };
   const token = process.env.VEIN_ADMIN_TOKEN;
   return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
 }
@@ -10,7 +13,7 @@ export class HttpError extends Error {
 }
 
 export async function apiJson(url: string, init: RequestInit = {}): Promise<any> {
-  const headers = adminHeaders(init.headers as Record<string, string>);
+  const headers = adminHeaders(url, init.headers as Record<string, string>);
   const response = await fetch(url, { ...init, headers, redirect: "error" });
   if (!response.ok) throw new HttpError(response.status, await response.text().catch(() => response.statusText));
   const body = await response.text();

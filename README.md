@@ -59,7 +59,7 @@ The VPS command above requires a source-built engine. The CLI can download a rel
 
 ## MCP reference
 
-Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 19 tools below are in the repository CLI (0.4.2). The npm 0.4.0 CLI has fewer tools and requires an existing engine for local development. The [tool and resource reference](docs-site/content/docs/cli-and-mcp.mdx) lists parameters and authentication settings.
+Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 19 tools below are in the repository CLI (0.5.0). The npm 0.4.0 CLI has fewer tools and requires an existing engine for local development. The [tool and resource reference](docs-site/content/docs/cli-and-mcp.mdx) lists parameters and authentication settings.
 
 | Task | Tools |
 |---|---|
@@ -72,6 +72,12 @@ Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 19 tools 
 Read `vein://status`, `vein://functions` and `vein://runs/failed` for health, registered functions and recent failures.
 
 `vein://functions` shows 25 compact registrations. Continue with `vein_list_functions` using `compact: true` and the returned `nextCursor` as `cursor` (default limit 25, maximum 100). Omit `compact` for full registrations. Extended scheduling, step telemetry, lineage and failure-handler markers require engine support and are absent from v0.4.2 at `e1f831c`. Both event tools accept `env`. After delivery, `vein_trigger_and_wait` reports unmatched event names early. See the [CLI and MCP reference](docs-site/content/docs/cli-and-mcp.mdx).
+
+### Cloud targets and offline inspection
+
+On deployments with the Cloud management route enabled, set `VEIN_CLOUD_TOKEN` and `VEIN_TENANT_ID` in your secret manager. Run `vein login` to save them locally if needed. Use `vein mcp --url https://api.vein.run` for the same 19 tools. Cloud writes require confirmation. Public routing is pending integration.
+
+Owners can run `vein pull --out ./vein-prod.db` and inspect the copy with `vein runs --snapshot ./vein-prod.db` or `vein mcp --snapshot ./vein-prod.db` on Node 22.13+. Offline inspection never starts workers. Protect this file like production data.
 
 ## Monorepo Layout
 
