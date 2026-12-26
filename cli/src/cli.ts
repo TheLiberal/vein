@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpathSync, existsSync, writeFileSync } from "node:fs";
-import { homedir, platform, arch, constants } from "node:os";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { homedir, platform, arch, constants as osConstants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseAsset, installBinary } from "./binary.js";
@@ -10,7 +10,15 @@ import { apiJson, listPage, queryString } from "./http.js";
 import { runMcpStdioServer } from "./mcp.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CLI_VERSION = "0.4.3";
+function readCliVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf8"));
+    if (typeof pkg.version === "string" && pkg.version) return pkg.version;
+  } catch {}
+  return "0.4.2";
+}
+
+const CLI_VERSION = readCliVersion();
 const REPO = "TheLiberal/vein";
 const DEFAULT_URL = process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
 
@@ -28,11 +36,24 @@ function hasFlag(args: string[], name: string): boolean {
   return args.includes(name);
 }
 
+function validateConfiguredBinary(): string | undefined {
+  if (process.env.VEIN_BIN === undefined) return undefined;
+  const configured = resolve(process.env.VEIN_BIN);
+  try {
+    if (!statSync(configured).isFile()) throw new Error("Not a file");
+    accessSync(configured, fsConstants.X_OK);
+  } catch {
+    throw new Error(`VEIN_BIN must point to an executable file: ${configured}`);
+  }
+  return configured;
+}
+
 async function ensureEngineBinary(): Promise<string> {
+  const configured = validateConfiguredBinary();
+  if (configured !== undefined) return configured;
   const cacheDir = join(homedir(), ".cache", "vein", `v${CLI_VERSION}`);
   const cachedBin = join(cacheDir, "vein");
   const candidates = [
-    process.env.VEIN_BIN,
     resolve(__dirname, "../../bin/vein"),
     resolve(__dirname, "../bin/vein"),
     cachedBin,
@@ -110,6 +131,7 @@ async function main() {
     const port = getFlag(args, "--port", process.env.VEIN_PORT ?? "8288")!;
     const db = getFlag(args, "--db", process.env.VEIN_DB ?? (cmd === "dev" ? ".vein-dev.db" : "vein.db"))!;
     const pollMs = getFlag(args, "--poll-ms", process.env.VEIN_POLL_MS ?? "20")!;
+    validateConfiguredBinary();
     const signingKey = getFlag(args, "--signing-key", process.env.VEIN_SIGNING_KEY || process.env.INNGEST_SIGNING_KEY);
     // Match the engine's prefix removal before checking for default key material.
     const material = signingKey?.trim().replace(/^signkey-(prod|test)-/, "").trim();
@@ -127,7 +149,7 @@ async function main() {
     console.error(`  MCP Server   : vein mcp --url http://127.0.0.1:${port}`);
     const child = spawn(bin, spawnArgs, {
       stdio: "inherit",
-      env: { ...process.env, VEIN_SIGNING_KEY: signingKey },
+      env: signingKey === undefined ? process.env : { ...process.env, VEIN_SIGNING_KEY: signingKey },
     });
     let forwarded: NodeJS.Signals | undefined;
     function forward(signal: NodeJS.Signals) {
@@ -144,7 +166,7 @@ async function main() {
       process.off("SIGINT", forward);
       process.off("SIGTERM", forward);
       const reason = signal ?? forwarded;
-      process.exitCode = reason ? 128 + constants.signals[reason] : (code ?? 1);
+      process.exitCode = reason ? 128 + osConstants.signals[reason] : (code ?? 1);
     });
     return;
   }

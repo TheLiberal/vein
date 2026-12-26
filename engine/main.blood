@@ -27,6 +27,8 @@ priv const R_CANCEL_RUN: u32 = 11
 priv const R_REPLAY_RUN: u32 = 12
 priv const R_REPLAY_FAILED: u32 = 20
 priv const R_BULK_CANCEL: u32 = 21
+priv const R_SCOPED_REPLAY_FAILED: u32 = 34
+priv const R_SCOPED_BULK_CANCEL: u32 = 35
 priv const R_DELETE_ENV: u32 = 22
 priv const R_SEARCH_RUNS: u32 = 23
 priv const R_CONNECT_POLL: u32 = 24
@@ -102,7 +104,7 @@ priv fn json_response(status: u16, body: str) -> http.Response {
     http.Response.bytes(status, std.bytes.of_str(body))
         .with_header("Content-Type", "application/json; charset=utf-8")
         .with_header("Access-Control-Allow-Origin", "*")
-        .with_header("X-Vein-Engine", "blood-0.1.0")
+        .with_header("X-Vein-Engine", "blood-0.4.2")
 }
 
 priv fn html_response(status: u16, body: str) -> http.Response {
@@ -395,6 +397,9 @@ priv layer VeinApp(
         b.add(.Post, "/v1/preview/cancel-fn", R_PREVIEW_CANCEL)?
         b.add(.Post, "/v1/preview/replay-failed", R_PREVIEW_REPLAY)?
         b.add(.Post, "/v1/preview/delete-env", R_PREVIEW_DELETE)?
+        // Distinct paths let clients fail closed on releases that ignore the environment.
+        b.add(.Post, "/v1/scoped/runs/replay-failed", R_SCOPED_REPLAY_FAILED)?
+        b.add(.Post, "/v1/scoped/runs/cancel-fn", R_SCOPED_BULK_CANCEL)?
         b.add(.Delete, "/v1/envs/{env}", R_DELETE_ENV)?
         b.add(.Get, "/v1/runs/search/{query}", R_SEARCH_RUNS)?
         b.add(.Post, "/v1/connect/poll", R_CONNECT_POLL)?
@@ -408,8 +413,8 @@ priv layer VeinApp(
 
     fn handle(mut req: http.Request) -> http.Response {
         let route_id = match req.route_id {
-            R_SCOPED_CANCEL => R_BULK_CANCEL
-            R_SCOPED_REPLAY => R_REPLAY_FAILED
+            R_SCOPED_CANCEL | R_SCOPED_BULK_CANCEL => R_BULK_CANCEL
+            R_SCOPED_REPLAY | R_SCOPED_REPLAY_FAILED => R_REPLAY_FAILED
             _ => req.route_id
         }
         // Enforce monotonic lease TTL deadline immediately on ingress too
@@ -1210,6 +1215,9 @@ priv layer VeinApp(
                 }
                 let env = if action == "delete" { "" } else { req.header("x-inngest-env") ?? "prod" }
                 let fn_id = ""
+                let strict_scoped = req.route_id == R_SCOPED_REPLAY_FAILED || req.route_id == R_SCOPED_BULK_CANCEL
+                let has_env = false
+                let has_fn = false
                 if route_id == R_DELETE_ENV {
                     env = ""
                     try { std.url.decode_segment(req.param(0) ?? "", mut env)? } catch {
@@ -1218,8 +1226,8 @@ priv layer VeinApp(
                 } else {
                     // Released clients encode unscoped replay as an empty functionId.
                     // Check the original route before aliases are normalized.
-                    let legacy_replay = req.route_id == R_REPLAY_FAILED
-                    let raw = if legacy_replay && req.body_bytes().len() == 0 {
+                    let legacy_replay = req.route_id == R_REPLAY_FAILED || req.route_id == R_SCOPED_REPLAY_FAILED
+                    let raw = if req.route_id == R_REPLAY_FAILED && req.body_bytes().len() == 0 {
                         "{}"
                     } else {
                         std.text.from_utf8_slice(req.body_bytes()) ?? ""
@@ -1232,17 +1240,26 @@ priv layer VeinApp(
                                 let .Some(value) = values[i].as_str() else {
                                     return with_epoch_header(move json_response(400u16, "{\"error\":\"Expected string scope\"}"), cell_epoch)
                                 }
-                                if legacy_replay && key == "functionId" && value.is_empty() { continue }
+                                if legacy_replay && key == "functionId" && value.is_empty() {
+                                    has_fn = true
+                                    continue
+                                }
                                 if is_blank_unicode(value.clone()) || (key != "functionId" && key != "env") || (action == "delete" && key != "env") {
                                     return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid bulk scope\"}"), cell_epoch)
                                 }
-                                if key == "env" { env = value } else { fn_id = value }
+                                if key == "env" {
+                                    env = value
+                                    has_env = true
+                                } else {
+                                    fn_id = value
+                                    has_fn = true
+                                }
                             }
                         }
                         _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Expected JSON object\"}"), cell_epoch)
                     }
                 }
-                if env.trim().is_empty() || (action == "cancel" && fn_id.is_empty()) || (action == "delete" && env == "prod") {
+                if (strict_scoped && (!has_env || !has_fn)) || env.trim().is_empty() || (action == "cancel" && fn_id.is_empty()) || (action == "delete" && env == "prod") {
                     return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid target or protected production environment\"}"), cell_epoch)
                 }
                 let (fenced, res): (bool, Result<i64, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
@@ -1941,7 +1958,7 @@ pub fn main() -> u8 {
                 ""
             }
             let proxy_label = if use_proxy { " · proxy=ON" } else { "" }
-            std.sys.Stdio.eprintln("vein 0.4.3 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$state_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+            std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$state_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
             let reactor_cfg = http.ClientReactorConfig {
                 allow_http: transport_allow_http,

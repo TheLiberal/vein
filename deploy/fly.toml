@@ -1,3 +1,4 @@
+# Replace the unreleased GHCR image with your own published build. See docs/HOSTING.md.
 # Fly.io one-command deploy for Vein (Blood Durable Execution Engine)
 # Usage:
 #   fly launch --config deploy/fly.toml --no-deploy

@@ -12,7 +12,7 @@ Replace `inngest` in your `package.json` with an npm package alias pointing to `
 ```diff
   "dependencies": {
 -   "inngest": "^3.54.0"
-+   "inngest": "npm:@vein-dev/sdk@^0.4.1"
++   "inngest": "npm:@vein-dev/sdk@^0.4.0"
   }
 ```
 
@@ -26,6 +26,17 @@ npm install inngest@npm:@vein-dev/sdk
 
 Because `@vein-dev/sdk` exports `.`, `./next`, `./express`, `./hono`, `./edge`, `./experimental`, `./types`, `./components/Inngest`, `./components/InngestMiddleware`, and `./components/InngestFunction`, every existing `import ... from "inngest"` and `import { serve } from "inngest/next"` resolves automatically with zero code diffs.
 
+## Production SDK
+
+The npm 0.4.0 SDK is for local evaluation with this guide. It cannot prove endpoint ownership to the hardened production engine. Build the SDK and engine from the same Vein checkout. From the repository root, package the SDK and copy the archive into your app:
+
+```bash
+(cd sdk && bun install --frozen-lockfile && bun run build && npm pack)
+cp sdk/vein-dev-sdk-0.4.2.tgz /path/to/app/
+```
+
+Set `"inngest": "file:./vein-dev-sdk-0.4.2.tgz"` in the app's dependencies, reinstall, and include the archive and lockfile in your deployment. For direct imports use `"@vein-dev/sdk"` as the dependency name instead. Set `VEIN_SERVE_HOST=https://app.example.com` to the app's public HTTPS origin, set `INNGEST_BASE_URL` to the engine URL, and provide matching signing and event keys. Unset `INNGEST_DEV` and `VEIN_DEV`. Keep the admin token on the operator's machine for CLI sync.
+
 ## Step 2: Point `INNGEST_*` Env Vars at Vein
 
 `@vein-dev/sdk` and the Blood engine both read standard `INNGEST_*` environment variables as automatic fallbacks to `VEIN_*`:
@@ -35,7 +46,8 @@ Because `@vein-dev/sdk` exports `.`, `./next`, `./express`, `./hono`, `./edge`, 
 INNGEST_DEV=1
 INNGEST_BASE_URL=http://127.0.0.1:8288
 
-# Production (Vercel / Fly.io / ECS / Railway)
+# Production app (omit INNGEST_DEV)
+VEIN_SERVE_HOST=https://app.example.com
 INNGEST_BASE_URL=https://vein.yourdomain.com
 INNGEST_SIGNING_KEY=signkey-prod-...
 INNGEST_EVENT_KEY=evkey-prod-...
@@ -43,12 +55,20 @@ INNGEST_EVENT_KEY=evkey-prod-...
 
 ## Step 3: Start Vein & Sync Your App
 
+For production, [build the engine](/docs/self-hosting/deploy#build-a-compatible-engine) before starting it.
+
 ```bash
 # Local dev (replaces `npx inngest-cli@latest dev`)
-npx @vein-dev/cli dev --port 8288 --app http://localhost:3000/api/inngest
+# From the Vein checkout, after building the CLI as in the quickstart
+node cli/dist/cli.js dev --port 8288
+# In another terminal, after starting your app
+node cli/dist/cli.js sync http://localhost:3000/api/inngest
 
-# Production (single binary, zero external DB)
-vein --prod --port 8288 --db /var/lib/vein/vein.db
+# Production engine, with VEIN_SIGNING_KEY, VEIN_EVENT_KEY and VEIN_ADMIN_TOKEN set
+./bin/vein --prod --port 8288 --db /var/lib/vein/vein.db
+
+# In an operator shell with VEIN_ADMIN_TOKEN set, after deploying the app
+node cli/dist/cli.js sync https://app.example.com/api/inngest --url https://vein.yourdomain.com
 ```
 
 ---
@@ -81,7 +101,7 @@ vein --prod --port 8288 --db /var/lib/vein/vein.db
 Vein was battle-tested against **Acquisity**, a 4,000+ file TypeScript monorepo serving **620 durable Inngest functions** behind a 4-middleware stack (auth/tenant context, structured logger override, telemetry, and error tracking) with strict tRPC declaration portability (`TS2742` / `TS2883` / `TS4023`).
 
 ### What Changed in the Acquisity Repo
-1. Swapped `"inngest": "3.54.0"` to `"inngest": "npm:@vein-dev/sdk@^0.4.1"` in `package.json`.
+1. Swapped `"inngest": "3.54.0"` to `"inngest": "npm:@vein-dev/sdk@^0.4.0"` in `package.json`.
 2. Updated `INNGEST_BASE_URL` to point at the Vein Blood engine.
 3. Zero changes to any of the 620 function definitions or middleware files.
 

@@ -46,18 +46,20 @@ test("packaged start bypasses legacy cache and unversioned global engines", asyn
     const src = join(dir, "package", "src");
     cpSync(import.meta.dir, src, { recursive: true });
     symlinkSync(join(import.meta.dir, "../node_modules"), join(dir, "node_modules"), "dir");
-    for (const path of [".cache/vein/v0.4.2", ".local/bin"]) {
+    for (const path of [".cache/vein/v0.4.1", ".local/bin"]) {
       mkdirSync(join(dir, path), { recursive: true });
       writeFileSync(join(dir, path, "vein"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
     const preload = join(dir, "preload.ts");
     writeFileSync(preload, 'globalThis.fetch = async url => { console.error(String(url)); return new Response("", {status:404}); };');
+    const childEnv = { ...process.env, HOME: dir, VEIN_SIGNING_KEY: "private" };
+    delete childEnv.VEIN_BIN;
     const child = Bun.spawn([process.execPath, "--preload", preload, join(src, "cli.ts"), "start"], {
-      env: { ...process.env, HOME: dir, VEIN_BIN: "", VEIN_SIGNING_KEY: "private" }, stderr: "pipe",
+      env: childEnv, stderr: "pipe",
     });
     const log = await new Response(child.stderr).text();
     expect(await child.exited).toBe(1);
-    expect(log).toContain("/releases/download/v0.4.3/");
-    expect(log).not.toContain("/v0.4.2/");
+    expect(log).toContain("/releases/download/v0.4.2/");
+    expect(log).not.toContain("/v0.4.1/");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

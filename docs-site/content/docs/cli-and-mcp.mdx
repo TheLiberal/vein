@@ -7,25 +7,27 @@ description: Complete reference for @vein-dev/cli commands, SHA-256 auto-binary 
 
 ## Installing & Auto-Binary Verification
 
-Run directly via `npx` / `bunx` or install globally:
+This reference describes the repository CLI (0.4.2). The npm 0.4.0 CLI needs an existing engine via `VEIN_BIN` and has a smaller tool set. For all 19 tools and automatic binary verification, build from the repository root with Bun:
 
 ```bash
-# Zero-install execution
-npx @vein-dev/cli dev
-
-# Or install globally
-bun add -g @vein-dev/cli
+(cd cli && bun install --frozen-lockfile && bun run build)
+node cli/dist/cli.js dev
 ```
 
+In the commands below, `vein` stands for `node /absolute/path/to/vein/cli/dist/cli.js`. The standalone native engine is a different executable.
+
 When you run `vein dev` or `vein start`, `ensureEngineBinary()` searches in order:
-1. `VEIN_BIN` environment variable
+1. `VEIN_BIN` environment variable. If set, it must point to an executable file. An invalid path stops startup without falling back to another binary.
 2. Local repo/package `bin/vein`
-3. `~/.cache/vein/v0.4.3/vein`
+3. `~/.cache/vein/v0.4.2/vein`
 
-
-Prebuilt binaries support Linux x64 and arm64 and Apple Silicon macOS. If no binary is found, the CLI downloads `vein-{linux|darwin}-{x86_64|arm64}.tar.gz` and `checksums.txt` from `https://github.com/TheLiberal/vein/releases/download/v0.4.3`, verifies the **SHA-256 digest** via Node `crypto.createHash("sha256")`, extracts it, and caches it with `0o755` permissions.
+Prebuilt binaries support Linux x64 and arm64 and Apple Silicon macOS. If no binary is found, the CLI downloads the platform archive (`vein-linux-x86_64.tar.gz`, `vein-linux-arm64.tar.gz` or `vein-darwin-arm64.tar.gz`) and `checksums.txt` from `https://github.com/TheLiberal/vein/releases/download/v0.4.2`, verifies the **SHA-256 digest** via Node `crypto.createHash("sha256")`, extracts it atomically, and caches it with `0o755` permissions.
 
 ---
+
+## Engine compatibility
+
+Bulk replay and function cancellation require the [engine built from this checkout](/docs/self-hosting/deploy#build-a-compatible-engine). The downloaded v0.4.2 engine ignores environment filters on its original bulk routes. The repository CLI and MCP server use separate scoped routes, so these operations return an error on older engines. Do not use legacy clients for bulk changes on shared engines.
 
 ## CLI Command Reference
 
@@ -50,6 +52,8 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 
 ---
 
+Before running `vein start` in production, point `VEIN_BIN` at the source-built engine. GitHub v0.4.2 can leave routes open if credentials are missing. Set `VEIN_PROD=true` and supply distinct random values for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY` and `VEIN_ADMIN_TOKEN` through your secret manager. Full synchronization alone leaves the default admin and event routes unauthenticated. Use the environment for the signing key. An explicit `--signing-key` is visible in the CLI process arguments.
+
 ## Connecting AI Agents (`vein mcp`)
 
 `vein mcp` speaks standard MCP (`protocolVersion: "2024-11-05"`) over `stdin`/`stdout` with **~1.10 ms** measured tool round-trip latency.
@@ -60,8 +64,8 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 {
   "mcpServers": {
     "vein": {
-      "command": "npx",
-      "args": ["-y", "@vein-dev/cli", "mcp", "--url", "http://127.0.0.1:8288"]
+      "command": "node",
+      "args": ["/absolute/path/to/vein/cli/dist/cli.js", "mcp", "--url", "http://127.0.0.1:8288"]
     }
   }
 }
@@ -73,8 +77,8 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 {
   "mcpServers": {
     "vein": {
-      "command": "vein",
-      "args": ["mcp", "--url", "http://127.0.0.1:8288"]
+      "command": "node",
+      "args": ["/absolute/path/to/vein/cli/dist/cli.js", "mcp", "--url", "http://127.0.0.1:8288"]
     }
   }
 }
@@ -95,18 +99,18 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | 7 | `vein_list_runs` | `status?: enum`, `functionId?: string`, `limit?: number` | List runs filtered by status (`QUEUED`, `RUNNING`, `SLEEPING`, `WAITING`, `DEBOUNCING`, `BATCHING`, `COMPLETED`, `FAILED`, `CANCELLED`) or `functionId`. |
 | 8 | `vein_inspect_run` | `runId: string` *(required)* | Inspect a run's full step-by-step memoized trace, input event, final output, and error stack. |
 | 9 | `vein_replay_run` | `runId: string` *(required)* | Replay a single run from attempt 0 with fresh step state (`POST /v1/runs/{id}/replay`). |
-| 10 | `vein_replay_failed` | `functionId?: string` | Bulk-replay all `FAILED` runs in the Dead-Letter Queue, optionally scoped to one `functionId`. |
-| 11 | `vein_cancel_run` | `runId?: string`, `functionId?: string` | Cancel a single run by `runId`, OR bulk-cancel all active runs for a `functionId`. |
+| 10 | `vein_replay_failed` | `functionId?: string`, `env?: string` | Bulk-replay all `FAILED` runs in the Dead-Letter Queue, optionally scoped to one `functionId`. |
+| 11 | `vein_cancel_run` | `runId?: string`, `functionId?: string`, `env?: string` | Cancel a single run by `runId`, OR bulk-cancel all active runs for a `functionId`. |
 | 12 | `vein_realtime_publish` | `channel: string`, `topic: string`, `data: any` *(all required)* | Publish a JSON message to a Vein realtime channel and topic (`POST /v1/realtime/publish`). |
 | 13 | `vein_search_runs` | `query: string` *(required)* | Full-text search across runs by function ID, event payload, output, or error text. |
 | 14 | `vein_delete_env` | `env: string` *(required)* | Tear down a PR preview / branch environment and cancel its active runs (`POST /v1/bulk/delete-env`). |
-| 15 | `vein_metrics` | *(none)* | Return Prometheus counters and gauges. |
-| 16 | `vein_wait_for_run` | `runId`, `timeoutMs?` | Wait for a terminal state and read the trace. |
-| 17 | `vein_trigger_and_wait` | `name`, `data?`, `id?`, `env?`, `timeoutMs?` | Send an event and wait for matching runs. |
-| 18 | `vein_cancel_function` | `functionId`, `env?` | Cancel active runs for one function. |
-| 19 | `vein_diagnose_run` | `runId` | Summarize failure and completed steps. |
+| 15 | `vein_metrics` | *(none)* | Return Prometheus counters and gauges from `/metrics`. |
+| 16 | `vein_wait_for_run` | `runId: string`, `timeoutMs?: number` | Wait for a terminal state and read the trace (default timeout 15 seconds). |
+| 17 | `vein_trigger_and_wait` | `name: string`, `data?: object`, `id?: string`, `env?: string`, `timeoutMs?: number` | Send an event and wait for matching runs. |
+| 18 | `vein_cancel_function` | `functionId: string`, `env?: string` | Cancel active runs for one function in the selected environment (default `prod`). |
+| 19 | `vein_diagnose_run` | `runId: string` | Summarize failure, attempts, output, step metadata, and replay guidance. |
 
-Bulk execution uses `/v1/bulk/*` and previews use `/v1/preview/*`. These routes and filtered pagination require a matching engine build. When testing from source, set `VEIN_BIN` to the freshly built engine. Older releases such as v0.4.2 lack these routes and will return an error.
+Set `VEIN_ADMIN_TOKEN` for protected endpoints and `VEIN_EVENT_KEY` for event delivery. Bulk execution uses `/v1/bulk/*` and previews use `/v1/preview/*`. These routes and filtered pagination require a matching engine build. When testing from source, set `VEIN_BIN` to the freshly built engine. Older releases such as v0.4.2 lack these routes and will return an error.
 
 For `vein_delete_env`, `vein_replay_failed`, and either form of bulk cancellation, use `dryRun: true` to preview affected runs. Send a separate call with `confirm: true` to execute. The scope defaults to prod for replay and cancellation. Omitting `functionId` replays every failed run in that environment. Deleting prod is blocked.
 
@@ -116,7 +120,7 @@ Run lists, run searches and event lists accept `env`, `limit` (1–100, default 
 
 ## All 3 Live MCP Resources
 
-AI agents can also subscribe to or read these live JSON resources directly via `resources/read`:
+AI agents can also read these live JSON resources directly via `resources/read`:
 
 | Resource URI | MIME Type | Description |
 |---|---|---|

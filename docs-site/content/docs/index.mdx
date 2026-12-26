@@ -8,7 +8,7 @@ description: Zero-GC durable execution written in Blood — a 100% drop-in repla
 <Cards>
   <Card title="Quickstart (Zero Blood Install)" href="/docs/quickstart" description="Run your first multi-step durable workflow locally in under 60 seconds using @vein-dev/sdk and @vein-dev/cli." />
   <Card title="60-Second Migration from Inngest" href="/docs/migration-from-inngest" description="Swap one line in package.json and keep every createFunction, step.*, middleware, and serve() handler untouched." />
-  <Card title="Self-Hosting & One-Click Deploys" href="/docs/self-hosting/deploy" description="Deploy on Render, Fly.io, Coolify, Docker Compose, Kubernetes, or a $4/mo Hetzner VPS with auto-HTTPS and R2 WAL backups." />
+  <Card title="Self-Hosting & Deployment" href="/docs/self-hosting/deploy" description="Deploy on Render, Fly.io, Coolify, Docker Compose, Kubernetes, or a $4/mo Hetzner VPS with auto-HTTPS and R2 WAL backups." />
   <Card title="CLI & 19-Tool MCP Server" href="/docs/cli-and-mcp" description="Give Claude Code, Cursor, Codex, and Antigravity live control over step traces, event emission, and DLQ replays." />
 </Cards>
 
@@ -16,7 +16,7 @@ description: Zero-GC durable execution written in Blood — a 100% drop-in repla
 
 Traditional durable execution platforms force an uncomfortable trade-off: either pay steep per-step cloud billing cliffs, or operate a sprawling cluster of Go/Java services, PostgreSQL, Redis, and ClickHouse. Vein eliminates both.
 
-| Dimension | Inngest Cloud / Self-Hosted | Vein (`v0.4.1`) |
+| Dimension | Inngest Cloud / Self-Hosted | Vein (`v0.4.2`) |
 |---|---|---|
 | **Runtime Architecture** | Go server + Postgres + Redis (self-hosted) | Single **7.1–7.7 MB** zero-GC Blood binary + embedded SQLite WAL (`bsqlite`) |
 | **Baseline Memory** | 4–8 GB RAM (self-hosted cluster) | **11.4 MB idle RSS**, **24–39 MB under sustained load** |
@@ -56,7 +56,7 @@ Your App (Next.js / Express / Hono / Bun / Connect Worker)
 │  Embedded SQLite 3 WAL (bsqlite · PRAGMA synchronous = FULL)         │
 │  • Group-committed events, runs, memoized steps, leases, crons       │
 │  • Auto PASSIVE WAL checkpoint + retention pruning                   │
-│  • Optional 1-env-var Litestream S3/R2 continuous WAL replication    │
+│  • Optional Litestream S3/R2 continuous WAL replication    │
 │                                                                      │
 │  Built-in Inspector UI (/)  ·  Prometheus (/metrics)  ·  /healthz    │
 └──────────────────────────────────────────────────────────────────────┘

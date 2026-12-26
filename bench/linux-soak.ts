@@ -28,7 +28,14 @@ function getMetrics(pid: number, dbPath: string) {
     if (m) rssMb = Number(m[1]) / 1024;
     openFds = readdirSync(`/proc/${pid}/fd`).length;
   } catch {
-    // macOS fallback
+    if (process.platform !== "darwin") throw new Error(`Cannot sample process ${pid}`);
+    const ps = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)]);
+    const rssKb = Number(ps.stdout.toString().trim());
+    if (ps.exitCode !== 0 || !(rssKb > 0)) throw new Error(`Cannot sample RSS for ${pid}`);
+    rssMb = rssKb / 1024;
+    const lsof = Bun.spawnSync(["/usr/sbin/lsof", "-nP", "-p", String(pid), "-Ff"]);
+    if (lsof.exitCode !== 0) throw new Error(`Cannot sample descriptors for ${pid}`);
+    openFds = (lsof.stdout.toString().match(/^f\d+$/gm) ?? []).length;
   }
   const safeSize = (p: string) => {
     try {
@@ -173,7 +180,7 @@ async function main() {
     const health = await fetch(`${VEIN_URL}/health`).then((r) => r.json());
     latencies.sort((a, b) => a - b);
 
-    console.log("\n=== LINUX ARM64 SOAK SUMMARY ===");
+    console.log(`\n=== ${process.platform} ${process.arch} SOAK SUMMARY ===`);
     console.log(`Duration:         ${totalSec.toFixed(1)}s`);
     console.log(`Runs completed:   ${completed}/${sent} (${(completed / totalSec).toFixed(1)} runs/sec, ${((completed * 2) / totalSec).toFixed(1)} steps/sec)`);
     console.log(`E2E Latency:      p50=${percentile(latencies, 50)}ms p95=${percentile(latencies, 95)}ms p99=${percentile(latencies, 99)}ms max=${latencies[latencies.length - 1] ?? 0}ms`);

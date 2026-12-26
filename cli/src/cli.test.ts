@@ -1,7 +1,7 @@
 import { createConnection } from "node:net";
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleMcpRequest } from "./mcp.js";
@@ -76,7 +76,6 @@ describe("Vein MCP Server", () => {
     expect(res?.result.contents[0].mimeType).toBe("application/json");
   });
 });
-
 
 function call(name: string, args: unknown, url = URL) {
   return handleMcpRequest({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name, arguments: args } }, url);
@@ -578,3 +577,82 @@ test("retention prunes multiple pages of expired runs and links while keeping fa
       .toEqual([["r2", 2], ["r3", 2]]);
   } finally { check.close(); }
 }, 15000);
+
+test("scoped bulk endpoints reject missing or malformed filters", async () => {
+  for (const action of ["cancel-fn", "replay-failed"]) {
+    for (const body of ["{", "{}", '{"env":"preview"}', '{"env":false,"functionId":"test"}', '{"env":"preview","functionId":false}']) {
+      const response = await fetch(`${URL}/v1/scoped/runs/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      expect(response.status).toBe(400);
+    }
+  }
+});
+
+test("start and dev keep signing keys out of child arguments", () => {
+  const stub = join(tempDir, "check-engine.sh");
+  writeFileSync(stub, `#!/bin/sh
+case "$*" in *--signing-key*|*fixture-key*) exit 1 ;; esac
+test "$VEIN_SIGNING_KEY" = "$EXPECTED_KEY"
+`, { mode: 0o700 });
+  for (const cmd of ["start", "dev"]) {
+    for (const override of [false, true]) {
+      const result = Bun.spawnSync([
+        process.execPath, join(import.meta.dir, "cli.ts"), cmd,
+        ...(override ? ["--signing-key", "fixture-key-override"] : []),
+      ], {
+        env: {
+          ...process.env,
+          VEIN_BIN: stub,
+          VEIN_SIGNING_KEY: "fixture-key",
+          EXPECTED_KEY: override ? "fixture-key-override" : "fixture-key",
+        },
+      });
+      expect(result.exitCode).toBe(0);
+    }
+  }
+});
+
+test("an invalid VEIN_BIN never falls back to another engine", () => {
+  const file = join(tempDir, "not-executable");
+  writeFileSync(file, "fixture", { mode: 0o600 });
+  for (const path of ["", tempDir, file, join(tempDir, "missing")]) {
+    const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "cli.ts"), "start"], {
+      env: { ...process.env, VEIN_BIN: path },
+      timeout: 3000,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain("VEIN_BIN must point to an executable file");
+  }
+});
+
+test("vein_diagnose_run summarizes step IDs without exposing memoized values", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      return Response.json({
+        status: "FAILED",
+        steps: req.url.endsWith("/empty") ? {} : { charge: { id: "private" }, retry: false, sleep: null },
+      });
+    },
+  });
+  try {
+    for (const runId of ["empty", "populated"]) {
+      const result = await handleMcpRequest({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "vein_diagnose_run", arguments: { runId } },
+      }, server.url.origin);
+      expect(result?.result.isError).toBeUndefined();
+      expect(JSON.parse(result?.result.content[0].text).completedSteps).toEqual(runId === "empty" ? [] : [
+        { id: "charge", hasData: true },
+        { id: "retry", hasData: true },
+        { id: "sleep", hasData: false },
+      ]);
+    }
+  } finally {
+    server.stop(true);
+  }
+});

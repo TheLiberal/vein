@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vein Cloud</title>
+    <link rel="icon" href="/favicon.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div>
+        <img src="/favicon.svg" width="32" alt="" />Vein <span>Cloud</span
+        ><small id="mode"></small>
+      </div>
+    </header>
+    <nav>
+      <a href="#overview">Overview</a><a href="#keys">API keys</a
+      ><a href="#billing">Billing</a><a href="#quickstart">Quickstart</a>
+    </nav>
+    <main>
+      <p id="error" role="alert"></p>
+      <section id="view">Connecting…</section>
+    </main>
+    <dialog>
+      <form>
+        <h2></h2>
+        <div id="fields"></div>
+        <footer>
+          <button type="button" class="quiet">Close</button
+          ><button>Confirm</button>
+        </footer>
+      </form>
+    </dialog>
+  </body>
+</html>

@@ -1,17 +1,17 @@
-// Scientific TypeScript Compiler Benchmark: `inngest@3.54.0` vs `vein-sdk`
-// Generates 620 functions (matching Acquisity's exact scale and 6-middleware stack)
+// Scientific TypeScript Compiler Benchmark: `inngest@3.54.0` vs `@vein-dev/sdk`
+// Generates 620 functions (matching Acquisity's exact scale and 4-middleware stack)
 // and runs `tsc --noEmit --extendedDiagnostics` against both SDKs on the same machine.
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
-const BENCH_DIR = join(import.meta.dir, ".bench-tmp");
+const sdkDir = join(import.meta.dir, "../sdk");
 const FN_COUNT = 620;
 
 function generateFixture(sdkImport: string, dir: string) {
   mkdirSync(dir, { recursive: true });
   const lines: string[] = [
-    `import { Inngest, InngestMiddleware, NonRetriableError } from "${sdkImport}";`,
+    `import { Inngest, InngestMiddleware, NonRetriableError } from ${JSON.stringify(sdkImport)};`,
     ``,
     `const mw1 = new InngestMiddleware({ name: "mw1", init: () => ({ onFunctionRun: () => ({ transformInput: () => ({ ctx: { tenantId: "t1" as string } }) }) }) });`,
     `const mw2 = new InngestMiddleware({ name: "mw2", init: () => ({ onFunctionRun: () => ({ transformInput: () => ({ ctx: { traceId: "tr1" as string } }) }) }) });`,
@@ -58,11 +58,12 @@ function generateFixture(sdkImport: string, dir: string) {
 }
 
 function runTsc(dir: string) {
-  const proc = Bun.spawnSync(["bunx", "tsc", "-p", join(dir, "tsconfig.json"), "--extendedDiagnostics"], {
+  const proc = Bun.spawnSync([join(sdkDir, "node_modules/.bin/tsc"), "-p", join(dir, "tsconfig.json"), "--extendedDiagnostics"], {
     stdout: "pipe",
     stderr: "pipe",
   });
   const out = proc.stdout.toString() + proc.stderr.toString();
+  if (proc.exitCode !== 0) throw new Error(out.slice(0, 2000));
   const extract = (label: string) => {
     const m = out.match(new RegExp(`${label}:\\s+(.+)`));
     return m ? m[1].trim() : "N/A";
@@ -77,22 +78,20 @@ function runTsc(dir: string) {
   };
 }
 
-rmSync(BENCH_DIR, { recursive: true, force: true });
-
-const inngestPath = "/Users/blaise/acquisity/node_modules/.bun/inngest@3.54.0+1e73fadbba9de9e4/node_modules/inngest";
-const veinPath = join(import.meta.dir, "../sdk");
-
-const dInngest = join(BENCH_DIR, "inngest");
-const dVein = join(BENCH_DIR, "vein");
-
-generateFixture(inngestPath, dInngest);
-generateFixture(veinPath, dVein);
-
-console.log(`Benchmarking ${FN_COUNT} durable functions with 4-middleware stack (tsc --extendedDiagnostics)...\n`);
-const rInngest = runTsc(dInngest);
-const rVein = runTsc(dVein);
-
-console.log("inngest@3.54.0:", JSON.stringify(rInngest, null, 2));
-console.log("vein-sdk@0.1.0:", JSON.stringify(rVein, null, 2));
-
-rmSync(BENCH_DIR, { recursive: true, force: true });
+// The comparison SDK is optional in CI. Locally, point INNGEST_PATH at
+// an installed package directory or install inngest in an ancestor directory.
+const dir = mkdtempSync(join(import.meta.dir, ".bench-tmp-"));
+try {
+  console.log(`Benchmarking ${FN_COUNT} durable functions with 4 middleware`);
+  if (!process.argv.includes("--vein-only")) {
+    const inngest = process.env.INNGEST_PATH ? resolve(process.env.INNGEST_PATH) : "inngest";
+    const baseline = join(dir, "inngest");
+    generateFixture(inngest, baseline);
+    console.log("inngest", runTsc(baseline));
+  }
+  const vein = join(dir, "vein");
+  generateFixture(sdkDir, vein);
+  console.log("@vein-dev/sdk", runTsc(vein));
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

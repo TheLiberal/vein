@@ -3,9 +3,21 @@
 // durable runs, Dead-Letter Queue replays, event emission, app syncing, and live step traces.
 
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Ajv } from "ajv";
 import { setTimeout as delay } from "node:timers/promises";
 import { HttpError, adminHeaders, apiJson as requestJson, listPage, queryString } from "./http.js";
+
+function readMcpVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"));
+    if (typeof pkg.version === "string" && pkg.version) return pkg.version;
+  } catch {}
+  return "0.4.2";
+}
+const MCP_VERSION = readMcpVersion();
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -118,9 +130,10 @@ const TOOLS = [
     description: "Replay a single run from attempt 0 with fresh step state.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       required: ["runId"],
       properties: {
-        runId: { type: "string", description: "Run ID to replay" },
+        runId: { type: "string", minLength: 1, description: "Run ID to replay" },
       },
     },
   },
@@ -129,10 +142,11 @@ const TOOLS = [
     description: "Bulk-replay all FAILED runs in the Dead-Letter Queue (optionally scoped to one functionId and env).",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       properties: {
         ...guard,
-        functionId: { type: "string", description: "Optional function ID to scope DLQ replay" },
-        env: { type: "string", description: "Optional environment name (defaults to prod)" },
+        functionId: { type: "string", minLength: 1, description: "Optional function ID to scope DLQ replay" },
+        env: { type: "string", minLength: 1, description: "Optional environment name (defaults to prod)" },
       },
     },
   },
@@ -141,11 +155,12 @@ const TOOLS = [
     description: "Cancel a specific run by runId, OR bulk-cancel all active runs for a functionId.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       properties: {
         ...guard,
-        runId: { type: "string", description: "Single run ID to cancel" },
-        functionId: { type: "string", description: "Cancel all active runs for this function ID" },
-        env: { type: "string", description: "Optional environment name when cancelling by functionId (defaults to prod)" },
+        runId: { type: "string", minLength: 1, description: "Single run ID to cancel" },
+        functionId: { type: "string", minLength: 1, description: "Cancel all active runs for this function ID" },
+        env: { type: "string", minLength: 1, description: "Optional environment name when cancelling by functionId (defaults to prod)" },
       },
     },
   },
@@ -218,17 +233,18 @@ const TOOLS = [
     description: "Bulk-cancel all active (QUEUED, RUNNING, SLEEPING, WAITING, DEBOUNCING, BATCHING) runs for a specific functionId.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       required: ["functionId"],
       properties: {
         ...guard,
-        functionId: { type: "string", description: "Function ID whose active runs should be cancelled" },
-        env: { type: "string", description: "Optional environment name (defaults to prod)" },
+        functionId: { type: "string", minLength: 1, description: "Function ID whose active runs should be cancelled" },
+        env: { type: "string", minLength: 1, description: "Optional environment name (defaults to prod)" },
       },
     },
   },
   {
     name: "vein_diagnose_run",
-    description: "One-shot failure diagnosis for a run: returns status, error, attempts, triggering event, completed vs failing steps, and replay guidance.",
+    description: "One-shot failure diagnosis for a run: returns status, error, attempts, output, step metadata and replay guidance.",
     inputSchema: {
       type: "object",
       required: ["runId"],
@@ -409,7 +425,7 @@ export async function handleMcpRequest(
         },
         serverInfo: {
           name: "vein-mcp",
-          version: "0.4.3",
+          version: MCP_VERSION,
         },
       },
     };
@@ -563,7 +579,7 @@ export async function handleMcpRequest(
             if (value && typeof value === "object" && "error" in value && value.error) {
               failedSteps.push({ id, error: value.error });
             } else {
-              completedSteps.push({ id, hasData: value !== undefined });
+              completedSteps.push({ id, hasData: value !== null && value !== undefined });
             }
           }
           result = {

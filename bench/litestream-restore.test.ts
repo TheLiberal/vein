@@ -101,11 +101,36 @@ describe("deploy/entrypoint.sh validation, config generation, and fail-closed ch
     });
     expect(res.exitCode).toBe(0);
     const cfg = readFileSync(cfgPath, "utf8");
+    expect(cfg).not.toContain("endpoint:");
     expect(cfg).toContain("sync-interval: 10s");
     expect(cfg).toContain("retention: 0s");
     expect(cfg).toContain("snapshot-interval: 6h");
     expect(cfg).toContain("url: s3://bucket-a/vein.db/epoch-9?endpoint=https://r2.example.com");
     expect(cfg).toContain("url: s3://bucket-b/vein.db/epoch-9");
+  });
+
+  test("scopes R2 and secondary endpoints independently and rejects YAML injection", () => {
+    const dir = makeTempDir("vein-ep-s3-");
+    const cfg = join(dir, "ls.yml");
+    const env = {
+      ...process.env,
+      VEIN_DB: join(dir, "v.db"),
+      VEIN_LITESTREAM_CFG: cfg,
+      LITESTREAM_BIN: "/usr/bin/true",
+      VEIN_BACKUP_S3_URL: "s3://first/db",
+      VEIN_BACKUP_S3_ENDPOINT: "https://account.r2.cloudflarestorage.com",
+      VEIN_BACKUP_S3_URL_2: "s3://second/db",
+      VEIN_BACKUP_S3_SECONDARY_ENDPOINT: "http://localhost:9000",
+      VEIN_BACKUP_S3_2_REGION: "us-east-1",
+    };
+    expect(Bun.spawnSync(["sh", ENTRYPOINT], { env }).exitCode).toBe(0);
+    const config = Bun.YAML.parse(readFileSync(cfg, "utf8")) as any;
+    expect(config.dbs[0].replicas.map(({ endpoint, region }: any) => [endpoint, region])).toEqual([
+      [env.VEIN_BACKUP_S3_ENDPOINT, "auto"],
+      [env.VEIN_BACKUP_S3_SECONDARY_ENDPOINT, "us-east-1"],
+    ]);
+    env.VEIN_BACKUP_S3_ENDPOINT = "https://bad\n        skip-verify: true";
+    expect(Bun.spawnSync(["sh", ENTRYPOINT], { env }).exitCode).toBe(2);
   });
 
   test("fails closed when VEIN_EXPECT_EXISTING_DB=1 with unset backup URL or 0-byte DB", () => {
@@ -181,6 +206,42 @@ describe("deploy/entrypoint.sh real Litestream v0.3.13 restore regressions", () 
     return;
   }
   const itOrSkip = REAL_LITESTREAM ? test : test.skip;
+
+  itOrSkip("queries the configured S3 endpoint during cold restore", async () => {
+    const dir = makeTempDir("vein-s3-restore-");
+    const paths: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        paths.push(new URL(req.url).pathname);
+        return new Response("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", {
+          headers: { "Content-Type": "application/xml" },
+        });
+      },
+    });
+    try {
+      const proc = Bun.spawn(["sh", ENTRYPOINT], {
+        env: {
+          ...process.env,
+          VEIN_BIN: writeStubVein(dir),
+          VEIN_DB: join(dir, "v.db"),
+          VEIN_LITESTREAM_CFG: join(dir, "ls.yml"),
+          LITESTREAM_BIN: REAL_LITESTREAM!,
+          VEIN_START_FENCED: "1",
+          VEIN_BACKUP_S3_URL: "s3://test-bucket/db",
+          VEIN_BACKUP_S3_ENDPOINT: server.url.origin,
+          VEIN_BACKUP_S3_REGION: "us-east-1",
+          AWS_ACCESS_KEY_ID: "test",
+          AWS_SECRET_ACCESS_KEY: "test",
+        },
+      });
+      expect(await proc.exited).toBe(0);
+      expect(paths.some(path => path.startsWith("/test-bucket"))).toBe(true);
+    } finally {
+      server.stop(true);
+    }
+  });
 
   itOrSkip(
     "picks highest WAL position even if stale primary has newer mtime, falls back when primary is unreadable, preserves arg spaces, and fails closed when empty",

@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release semver (e.g. 0.4.1)"
+        description: "Release semver (e.g. 0.4.2)"
         required: true
         type: string
       npm_tag:
@@ -27,14 +27,30 @@ on:
         default: true
 
 concurrency:
-  group: release-${{ inputs.dry_run && github.run_id || inputs.npm_tag }}
+  group: release-${{ inputs.dry_run && github.run_id || 'publish' }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release version, ref and dist-tag
+        env:
+          VEIN_VERSION: ${{ inputs.version }}
+          VEIN_NPM_TAG: ${{ inputs.npm_tag }}
+          VEIN_DRY_RUN: ${{ inputs.dry_run }}
+        run: bash .github/release/validate.sh
+
   build-binaries:
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
@@ -55,10 +71,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Blood toolchain
-        run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh --version 0.0.21
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        run: bash .github/release/install-blood.sh
 
       - name: Build native Vein binary (${{ matrix.target }})
         run: |
@@ -70,7 +83,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/dist"
           blood build vein.main -o "$RUNNER_TEMP/dist/vein" --release
           chmod 755 "$RUNNER_TEMP/dist/vein"
-          tar -czf "$RUNNER_TEMP/vein-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/dist" vein
+          tar_bin=tar
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            command -v gtar >/dev/null || brew install gnu-tar
+            tar_bin=gtar
+          fi
+          "$tar_bin" --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
+            -C "$RUNNER_TEMP/dist" -cf - vein | gzip -n > "$RUNNER_TEMP/vein-${{ matrix.target }}.tar.gz"
           ls -lh "$RUNNER_TEMP/dist/vein" "$RUNNER_TEMP/vein-${{ matrix.target }}.tar.gz"
 
       - name: Upload binary & tarball
@@ -83,7 +102,7 @@ jobs:
           if-no-files-found: error
 
   publish-github-release:
-    needs: [build-binaries]
+    needs: [build-binaries, build-packages]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     permissions:
@@ -93,6 +112,7 @@ jobs:
     env:
       VEIN_VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
+      NPM_TAG: ${{ inputs.npm_tag }}
     steps:
       - name: Download all binary artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -119,17 +139,19 @@ jobs:
         run: |
           set -euo pipefail
           tag="v${VEIN_VERSION}"
+          flags=()
+          if [[ "$NPM_TAG" != latest ]]; then flags+=(--prerelease); fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" "$RUNNER_TEMP"/release/* --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$tag" "$RUNNER_TEMP"/release/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "Vein ${tag}" \
-              --generate-notes
+              --target "$GITHUB_SHA" "${flags[@]}" --generate-notes
           fi
 
   publish-docker:
-    needs: [build-binaries]
+    needs: [build-binaries, build-packages]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-24.04
     permissions:
@@ -143,6 +165,7 @@ jobs:
         with:
           sparse-checkout: |
             /deploy/Dockerfile
+            /deploy/install-litestream.sh
             /deploy/entrypoint.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -157,6 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ctx/amd64 ctx/arm64 ctx/deploy
+          cp deploy/install-litestream.sh ctx/deploy/
           cp deploy/Dockerfile ctx/Dockerfile
           cp deploy/entrypoint.sh ctx/deploy/entrypoint.sh
           tar -xzf "$RUNNER_TEMP/docker-bins/bin-linux-x86_64/vein-linux-x86_64.tar.gz" -C ctx/amd64 vein
@@ -200,16 +224,17 @@ jobs:
       - name: Compute image tags
         id: tags
         env:
+          NPM_TAG: ${{ inputs.npm_tag }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           {
             echo "tags<<EOF"
             echo "ghcr.io/theliberal/vein:${VEIN_VERSION}"
-            echo "ghcr.io/theliberal/vein:latest"
+            if [ "$NPM_TAG" = latest ]; then echo "ghcr.io/theliberal/vein:latest"; fi
             if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
               echo "docker.io/${DOCKERHUB_USERNAME}/vein:${VEIN_VERSION}"
-              echo "docker.io/${DOCKERHUB_USERNAME}/vein:latest"
+              if [ "$NPM_TAG" = latest ]; then echo "docker.io/${DOCKERHUB_USERNAME}/vein:latest"; fi
             fi
             echo "EOF"
             if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
@@ -240,9 +265,12 @@ jobs:
           file: ctx/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: true
+          sbom: true
           tags: ${{ steps.tags.outputs.tags }}
 
   build-packages:
+    needs: validate
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -262,6 +290,8 @@ jobs:
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: "1.4.5"
 
       - name: Build & pack @vein-dev/sdk and @vein-dev/cli
         id: pack
@@ -272,15 +302,10 @@ jobs:
           out="$RUNNER_TEMP/npm-tarballs"
           mkdir -p "$out"
 
-          sdk_ver=$(jq -r .version sdk/package.json)
-          cli_ver=$(jq -r .version cli/package.json)
-          [ "$sdk_ver" = "$VEIN_VERSION" ] || { echo "sdk/package.json version ($sdk_ver) != $VEIN_VERSION" >&2; exit 1; }
-          [ "$cli_ver" = "$VEIN_VERSION" ] || { echo "cli/package.json version ($cli_ver) != $VEIN_VERSION" >&2; exit 1; }
-
-          (cd sdk && (bun install --frozen-lockfile || bun install))
+          (cd sdk && bun install --frozen-lockfile)
           (cd sdk && bun run build && npm pack --pack-destination "$out")
 
-          (cd cli && (bun install --frozen-lockfile || bun install))
+          (cd cli && bun install --frozen-lockfile)
           (cd cli && bun run build && npm pack --pack-destination "$out")
 
           sdk_tgz="$out/vein-dev-sdk-${VEIN_VERSION}.tgz"
@@ -299,9 +324,14 @@ jobs:
           if-no-files-found: error
 
   publish-npm:
-    needs: [build-packages]
+    needs: [build-binaries, build-packages, publish-github-release]
+    # Dry runs intentionally skip the release. Live CLIs need published binaries.
+    if: >-
+      !cancelled() && needs.build-binaries.result == 'success' &&
+      needs.build-packages.result == 'success' &&
+      (inputs.dry_run || needs.publish-github-release.result == 'success')
     runs-on: ubuntu-24.04
-    environment: ${{ inputs.dry_run && '' || 'release' }}
+    environment: ${{ !inputs.dry_run && 'release' || '' }}
     permissions:
       contents: read
       id-token: write

@@ -1,5 +1,6 @@
 # Continuous SQLite WAL replication to Cloudflare R2 ($0 egress) via Litestream.
-# Run alongside `vein --litestream` (or set `VEIN_LITESTREAM=1`) on your VPS for sub-second PITR.
+# Requires a source-built engine with --litestream support (absent from GitHub v0.4.2).
+# Run alongside `vein --litestream` (or set `VEIN_LITESTREAM=1`) on your VPS for continuous backups.
 #
 # Env vars required:
 #   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET, R2_ACCOUNT_ID

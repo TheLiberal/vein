@@ -16,10 +16,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: "1.4.5"
       - name: Build Vein TypeScript SDK
-        run: cd sdk && bun install && bun run build
+        run: cd sdk && bun install --frozen-lockfile && bun run build
       - name: Build Vein CLI & MCP Server
-        run: cd cli && bun install && bun run build
+        run: cd cli && bun install --frozen-lockfile && bun run build
+
+      - name: Type-check the 620-function SDK benchmark
+        run: bun bench/tsc-bench.ts --vein-only
 
   blood-engine-linux:
     strategy:
@@ -37,11 +42,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: "1.4.5"
       - name: Install Blood toolchain
-        run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh --version 0.0.21
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        run: bash .github/release/install-blood.sh
       - name: Check, test, and build native Blood binary
         run: |
           cd engine
@@ -53,15 +57,12 @@ jobs:
           ls -lh ../bin/vein
       - name: Install Litestream v0.3.13
         run: |
-          LS_ARCH="${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}"
-          curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-${LS_ARCH}.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin litestream
-          sudo chmod 755 /usr/local/bin/litestream
+          sudo sh deploy/install-litestream.sh "${{ matrix.docker_arch }}"
           litestream version
       - name: Run full SDK E2E, MCP, and kill -9 Chaos suites
         run: |
-          cd sdk && bun install && bun test
-          cd ../cli && bun install && bun test
+          cd sdk && bun install --frozen-lockfile && bun test
+          cd ../cli && bun install --frozen-lockfile && bun test
           cd .. && bun test --timeout 25000 bench/chaos-kill9.test.ts bench/fencing.test.ts bench/litestream-restore.test.ts
       - name: Smoke-test Docker runtime image (${{ matrix.docker_arch }})
         run: |

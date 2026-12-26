@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "vein-jobs",
+      "name": "@vein-dev/cli",
       "dependencies": {
         "ajv": "^8.20.0",
       },

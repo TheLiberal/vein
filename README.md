@@ -32,30 +32,51 @@
 # 1. Swap the SDK (zero code changes)
 bun add inngest@npm:@vein-dev/sdk
 
-# 2. Local dev (auto-downloads SHA-256 verified native binary)
-npx @vein-dev/cli dev
+# 2. In a separate terminal, build the CLI for verified binary downloads
+git clone https://github.com/TheLiberal/vein.git
+cd vein
+(cd cli && bun install --frozen-lockfile && bun run build)
+node cli/dist/cli.js dev
 
 # 3. Open the built-in Inspector UI
 open http://127.0.0.1:8288/
 ```
 
-## One-Click Self-Hosting
+For production registration, use the [source SDK and ownership proof setup](docs/MIGRATION.md#production-sdk).
 
-- **Render (1-Click Blueprint):** [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/TheLiberal/vein)
-- **Fly.io:** `fly launch --config deploy/fly.toml` (pulls `ghcr.io/theliberal/vein:latest`, NVMe volume + auto-TLS)
-- **Docker Compose:** `VEIN_SIGNING_KEY=$(openssl rand -hex 32) VEIN_EVENT_KEY=$(openssl rand -hex 24) VEIN_ADMIN_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker-compose.yml up -d`
+## Self-hosting
+
+The default GHCR image currently denies anonymous pulls. [Build the Linux engine and container](docs-site/content/docs/self-hosting/deploy.mdx) before running Compose or using the hosted templates. Use your own registry for Render, Fly.io, Coolify and DigitalOcean.
+
+- **Docker Compose:** `VEIN_IMAGE=vein:local VEIN_SIGNING_KEY=$(openssl rand -hex 32) VEIN_EVENT_KEY=$(openssl rand -hex 24) VEIN_ADMIN_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker-compose.yml up -d`
 - **Ubuntu/Debian VPS (auto-HTTPS + systemd + random secrets):**
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/deploy/vps-setup.sh | sudo sh -s -- vein.yourdomain.com
+  sudo sh deploy/vps-setup.sh vein.yourdomain.com ./bin/vein
   ```
-- **Zero-config S3/R2 WAL backups:** set `VEIN_BACKUP_S3_URL=s3://your-bucket/vein.db` (+ AWS/R2 creds) and the container automatically restores on boot and streams SQLite WAL every 1s via Litestream.
+- **[S3/R2 backups](docs-site/content/docs/self-hosting/backups-and-monitoring.mdx)** use `VEIN_BACKUP_S3_URL=s3://your-bucket/vein.db` and AWS credentials. For R2 also set `VEIN_BACKUP_S3_ENDPOINT`. Litestream restores on cold boot and syncs WAL every 10 seconds by default.
+
+The VPS command above requires a source-built engine. The CLI can download a release binary for local development. For fail-closed production authentication, Litestream backups and environment-scoped bulk actions, use the [source build](docs-site/content/docs/self-hosting/deploy.mdx#build-a-compatible-engine). GitHub v0.4.2 predates these features.
+
+## MCP reference
+
+Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 19 tools below are in the repository CLI (0.4.2). The npm 0.4.0 CLI has fewer tools and requires an existing engine for local development. The [tool and resource reference](docs-site/content/docs/cli-and-mcp.mdx) lists parameters and authentication settings.
+
+| Task | Tools |
+|---|---|
+| Inspect the engine | `vein_status`, `vein_metrics`, `vein_list_apps`, `vein_list_functions` |
+| Register apps and send events | `vein_sync_app`, `vein_send_event`, `vein_list_events`, `vein_trigger_and_wait` |
+| Trace runs | `vein_list_runs`, `vein_search_runs`, `vein_inspect_run`, `vein_wait_for_run`, `vein_diagnose_run` |
+| Replay or cancel | `vein_replay_run`, `vein_replay_failed`, `vein_cancel_run`, `vein_cancel_function` |
+| Publish and manage environments | `vein_realtime_publish`, `vein_delete_env` |
+
+Read `vein://status`, `vein://functions` and `vein://runs/failed` for health, registered functions and recent failures.
 
 ## Monorepo Layout
 
 | Directory | Description |
 |---|---|
 | `engine/` | Pure-Blood durable execution engine (`bsqlite` WAL, `http`, `schedule` cron, CEL evaluator, built-in Inspector UI) |
-| `sdk/` | Zero-dependency, ultra-fast drop-in TypeScript SDK (`vein-sdk`) |
+| `sdk/` | Zero-dependency, ultra-fast drop-in TypeScript SDK (`@vein-dev/sdk`) |
 | `cli/` | Full-featured `vein` CLI + 19-tool Model Context Protocol (`vein mcp`) server |
 | `examples/` | 3 open-source showcase apps (`ai-research-pipeline`, `human-in-the-loop-approvals`, `webhook-fanout-engine`) |
 | `site/` | Crimson Glass marketing site and docs |
