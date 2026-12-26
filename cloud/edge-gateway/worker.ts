@@ -318,7 +318,9 @@ export class Journal {
       return Response.json({ ids }, { status: 202 });
     }).catch((e) => (e instanceof Response ? e : fail(503)));
   }
-  async alarm() {
+  // Schedule under the same queue as ingestion and replay. Keep the durable
+  // alarm before the write so a failed scheduler cannot strand a new row.
+  private async prepareAlarm() {
     const sql = this.storage.sql;
     const tenant = await this.storage.get<string>("tenant");
     if (!tenant) return;
@@ -341,8 +343,18 @@ export class Journal {
       return;
     }
     await this.storage.setAlarm(Date.now() + 15000);
+    return {
+      tenant,
+      batch,
+      generation: await this.storage.get<string>("generation"),
+    };
+  }
+  async alarm() {
+    const work = await this.serial(() => this.prepareAlarm());
+    if (!work) return;
+    const { tenant, batch, generation } = work;
+    const sql = this.storage.sql;
     try {
-      const generation = await this.storage.get<string>("generation");
       let route = await this.serial(() => this.route(tenant));
       for (const row of batch) {
         // A signed cell request may bridge only durable quarantine rows.

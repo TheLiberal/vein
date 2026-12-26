@@ -257,7 +257,7 @@ async function api(req: Request) {
       return json({
         ...account,
         dev,
-        quorum,
+        quorum: !!quorum,
         tenants: await db.query(
           `select t.id,t.name,t.credential_version,p.epoch,e.host,p.backup_at,
  coalesce(l.expires>clock_timestamp(),false) active from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) left join leases l using(tenant,epoch) where t.owner=$1 order by t.name`,

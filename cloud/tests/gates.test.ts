@@ -256,3 +256,63 @@ test("provider grant bounds and STS session policy cannot cross an epoch", async
     expect(await provider.revoke(path, Date.now() - 1)).toBeTrue();
   }
 });
+import { assignSlot } from "../host-agent/agent";
+test("slot reassignment includes private SQLite sidecars", async () => {
+  const dir = (await mkdtemp(tmpdir() + "/reassign-")) + "/";
+  try {
+    const paths = ["", "-shm", "-wal", "-journal"].map(
+      (s) => dir + "vein.db" + s,
+    );
+    for (const path of paths) await Bun.write(path, "data");
+    const seen = new Set<string>();
+    await assignSlot(dir, 60002, async (path, uid, gid) => {
+      expect([uid, gid]).toEqual([60002, 60002]);
+      seen.add(String(path));
+    });
+    expect(seen).toEqual(new Set([...paths, dir]));
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+test("retention alarm cannot supersede a replay paused before its SQLite write", async () => {
+  const db = new Database(":memory:");
+  const paused = Promise.withResolvers<void>(),
+    resume = Promise.withResolvers<void>();
+  const times: number[] = [];
+  const storage = {
+    sql: {
+      exec: (query: string, ...args: any[]) => {
+        const rows = db.query(query).all(...args);
+        return { toArray: () => rows, one: () => rows[0] };
+      },
+    },
+    transactionSync: (fn: () => void) => db.transaction(fn)(),
+    get: async () => undefined as unknown,
+    put: async () => {
+      paused.resolve();
+      await resume.promise;
+    },
+    setAlarm: async (t: number) => {
+      times.push(t);
+    },
+  };
+  storage.get = async () => "tenant";
+  const journal = new Journal({ storage } as any, {} as any);
+  db.run("insert into events(seq,delivered,sent) values(1,1,?)", [Date.now()]);
+  db.run("update progress set high=1,watermark=1");
+  const replay = journal.fetch(
+    new Request("https://journal/replay", {
+      method: "POST",
+      body: JSON.stringify({ after: 0 }),
+    }),
+  );
+  await paused.promise;
+  const alarm = journal.alarm();
+  await Bun.sleep(0);
+  resume.resolve();
+  expect((await replay).ok).toBeTrue();
+  await alarm;
+  expect(times.every((t) => t <= Date.now() + 15000)).toBeTrue();
+  expect(db.query("select delivered from events").values()).toEqual([[0]]);
+  db.close();
+});

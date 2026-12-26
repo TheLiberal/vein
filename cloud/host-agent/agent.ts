@@ -3,7 +3,8 @@ import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
 import {
   mkdir,
-  chown,
+  lchown,
+  lstat,
   writeFile,
   unlink,
   readFile,
@@ -133,6 +134,21 @@ export async function initialize(
     await rm(temp, { force: true });
   }
 }
+export async function assignSlot(dir: string, uid: number, assign = lchown) {
+  const file = dir + "vein.db";
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const path = file + suffix;
+    try {
+      const stat = await lstat(path);
+      if (!stat.isFile() || stat.nlink !== 1)
+        throw Error("unsafe database file");
+      await assign(path, uid, uid);
+    } catch (error: any) {
+      if (!suffix || error.code !== "ENOENT") throw error;
+    }
+  }
+  await assign(dir, uid, uid);
+}
 async function run(
   id: string,
   epoch: number,
@@ -227,8 +243,7 @@ async function run(
     await initialize(file, id, grant.lineage, pending);
   }
   inspect(file, id, grant.lineage);
-  await chown(dir, uid, uid);
-  await chown(file, uid, uid);
+  await assignSlot(dir, uid);
   const gateway = "http://10.77." + slot + ".1";
   const secrets = {
     VEIN_SIGNING_KEY: grant.signing,
