@@ -8,6 +8,13 @@ import type { Query } from "./db";
 
 const routes = {
   owner: [
+    "/plans",
+    "/subscribe",
+    "/portal",
+    "/replica",
+    "/alerts",
+    "/inspect",
+    "/replay",
     "/environments",
     "/sources",
     "/signing-key",
@@ -32,15 +39,17 @@ const routes = {
     "/team/metadata",
   ],
   developer: ["/issue", "/revoke"],
-  readonly: ["/overview"],
+  readonly: ["/overview", "/metrics", "/otlp"],
 };
 const roles = Object.keys(routes);
 const scopes: Record<string, string[]> = {
-  readonly: ["/overview"],
+  readonly: ["/overview", "/metrics", "/otlp"],
   mcp: ["/overview", "/mcp/tenants"],
   ingest: ["/ingest"],
   admin: [
     "/overview",
+    "/metrics",
+    "/otlp",
     "/issue",
     "/revoke",
     "/provision",
@@ -114,7 +123,11 @@ export class Teams {
       403,
     );
     await checkIP(q, org, ip);
-    if (path === "/checkout" || path === "/provision")
+    if (
+      ["/checkout", "/provision", "/subscribe", "/portal", "/plans"].includes(
+        path,
+      )
+    )
       requireThat(
         (await q("select 1 from orgs where id=$1 and approved", [org])).length,
         403,

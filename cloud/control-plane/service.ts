@@ -1,3 +1,4 @@
+import { reserve, region } from "./plans";
 import { audit } from "./audit";
 import type { LeaseStore } from "./quorum";
 import { createHmac } from "node:crypto";
@@ -42,12 +43,23 @@ export class Service {
         ]);
     });
   }
+  private async capacity(q: Query, host: string, replacing?: string) {
+    await q("select pg_advisory_xact_lock(779103)");
+    const [pool] = await q(
+      "select count(*) used from cell_placement join epochs using(tenant,epoch) where host=$1 and tenant is distinct from $2::uuid",
+      [host, replacing ?? null],
+    );
+    requireThat(Number(pool.used) < this.slots, 503);
+  }
   async provision(
     owner: string,
     name: string,
     operation: string,
     actor = "bootstrap",
+    placement?: string,
   ) {
+    const host = region(placement);
+    requireThat(Object.hasOwn(this.hosts, host), 400);
     requireThat(
       isId(operation) &&
         typeof name === "string" &&
@@ -55,7 +67,7 @@ export class Service {
       400,
     );
     const tenant = await this.db.transaction((q) =>
-      this.reserve(q, owner, name, operation, actor),
+      this.reserve(q, owner, name, operation, actor, host),
     );
     return { tenant, token: await this.snapshot(tenant) };
   }
@@ -65,44 +77,36 @@ export class Service {
     name: string,
     operation: string,
     actor = "bootstrap",
+    host = "iad",
   ) {
     await q("select id from accounts where id=$1 for update", [owner]);
     const [prior] = await q(
-      "select * from tenants where owner=$1 and operation=$2",
+      "select t.*,e.host from tenants t join epochs e on t.id=e.tenant and e.epoch=1 where owner=$1 and operation=$2",
       [owner, operation],
     );
     if (prior) {
-      requireThat(prior.name === name && prior.reservation !== "released");
+      requireThat(
+        prior.host === host &&
+          prior.name === name &&
+          prior.reservation !== "released",
+      );
       return prior.id;
     }
-    requireThat(
-      (
-        await q(
-          "update accounts set balance=balance-2900 where id=$1 and balance>=2900 returning id",
-          [owner],
-        )
-      ).length,
-      402,
-    );
-    await q("select pg_advisory_xact_lock(779103)");
-    const [pool] = await q(
-      "select count(*) used from cell_placement p join epochs e using(tenant,epoch) where host='iad'",
-    );
-    requireThat(Number(pool.used) < this.slots, 503);
+    const funding = await reserve(q, owner);
+    await this.capacity(q, host);
     const id = uuid();
-    await q("insert into billing_ledger values($1,$2,-2900)", [
-      "reserve:" + id,
-      owner,
-    ]);
-    await q("insert into tenants values($1,$2,$3,$4)", [
-      id,
-      owner,
-      name,
-      operation,
-    ]);
+    if (funding === "prepaid")
+      await q("insert into billing_ledger values($1,$2,-2900)", [
+        "reserve:" + id,
+        owner,
+      ]);
+    await q(
+      "insert into tenants(id,owner,name,operation,funding) values($1,$2,$3,$4,$5)",
+      [id, owner, name, operation, funding],
+    );
     if (this.simulate)
       await q("update tenants set reservation='captured' where id=$1", [id]);
-    await q("insert into epochs values($1,1,'iad')", [id]);
+    await q("insert into epochs values($1,1,$2)", [id, host]);
     await q("insert into cell_placement values($1,1)", [id]);
     await audit(q, owner, actor, "provision", id);
     return id;
@@ -115,7 +119,7 @@ export class Service {
       await this.db.transaction(async (q) => {
         await q("select id from accounts where id=$1 for update", [owner]);
         const [t] = await q(
-          "select reservation from tenants where id=$1 for update",
+          "select reservation,funding from tenants where id=$1 for update",
           [id],
         );
         if (t.reservation !== "held") return;
@@ -131,6 +135,7 @@ export class Service {
         await this.quorum?.seal(id, 1);
         await q("update tenants set reservation='released' where id=$1", [id]);
         await q("delete from cell_placement where tenant=$1", [id]);
+        if (t.funding !== "prepaid") return;
         await q("insert into billing_ledger values($1,$2,2900)", [
           "release:" + id,
           owner,
@@ -348,6 +353,7 @@ export class Service {
           )
         ).length,
       );
+      await this.capacity(q, host, id);
       await q("insert into epochs values($1,$2,$3)", [id, epoch + 1, host]);
       await q(
         "update cell_placement set epoch=$2,backup_at=null,verified_txid=null where tenant=$1",

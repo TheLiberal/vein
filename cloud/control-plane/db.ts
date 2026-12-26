@@ -16,6 +16,9 @@ export async function local(): Promise<DB> {
   await db.exec(
     await Bun.file(import.meta.dir + "/004_envs_webhooks.sql").text(),
   );
+  await db.exec(
+    await Bun.file(import.meta.dir + "/005_billing_alerts.sql").text(),
+  );
   return {
     query: async (s, p) => (await db.query<Record<string, any>>(s, p)).rows,
     transaction: (fn) =>

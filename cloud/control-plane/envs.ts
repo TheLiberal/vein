@@ -473,9 +473,12 @@ export class Environments {
   }
   async assignments(host: string): Promise<Record<string, any>[]> {
     const rows = await this.db.query(
-      `select p.tenant,p.epoch,r.staged_digest,t.credential_version,v.url,v.sealed_headers,v.concurrency,v.per_minute,v.archived,v.revision,
+      `select p.tenant,p.epoch,p.desired_version,coalesce(pl.tier='free',false) hobby,
+ coalesce(pl.tier in ('pro','enterprise') and (pl.paid_until<=now() or exists(select 1 from invoice_adjustments where invoice=pl.paid_invoice and (refunded or disputed))),false) suspended,
+ r.staged_digest,t.credential_version,v.url,v.sealed_headers,v.concurrency,v.per_minute,v.archived,v.revision,
  (select json_agg(d.url) from verified_deployments d where d.cell=v.cell and d.hook=v.vercel_hook) verified
  from cell_placement p join tenants t on t.id=p.tenant join epochs e using(tenant,epoch)
+ left join plans pl on pl.owner=t.owner
  left join environments v on v.cell=p.tenant
  left join recovery r on r.tenant=p.tenant and r.epoch=p.epoch-1
  where e.host=$1 and not exists(select 1 from recovery old where old.tenant=p.tenant and old.epoch=p.epoch)`,
