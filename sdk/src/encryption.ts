@@ -75,7 +75,7 @@ export function encryptionMiddleware(opts: EncryptionMiddlewareOptions): Inngest
         encryptPayloads: async ({ payloads }) => ({
           payloads: await Promise.all(wireEvents(payloads).map(async p => {
             const id = p.id?.trim() ? p.id : crypto.randomUUID();
-            return { ...p, id, data: await encrypt(p.data ?? {}, aad("event.data", p.name, id)) };
+            return { ...p, id, data: await encrypt(p.data === undefined ? {} : p.data, aad("event.data", p.name, id)) };
           })),
         }),
       }),

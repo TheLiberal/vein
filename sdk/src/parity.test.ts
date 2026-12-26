@@ -1315,3 +1315,46 @@ test("inference prepares options only on fresh execution", async () => {
   expect(out.result).toBe(42);
   expect(copies).toBe(1);
 });
+
+test("child payload serialization uses original proxy receivers", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const value = new Proxy({ id: 42, internal: "private" }, {
+    get(target, key) {
+      return key === "toJSON" ? () => ({ id: target.id }) : Reflect.get(target, key);
+    },
+  });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+    step.invoke("child", { function: "child", data: value, user: value }));
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  expect(res.status).toBe(206);
+  expect((await res.json())[0].opts.payload).toEqual({ data: { id: 42 }, user: { id: 42 } });
+});
+
+test("replacing a durable fetch body leaves the original request reusable", async () => {
+  const server = Bun.serve({ port: 0, async fetch(req) { return new Response(await req.text()); } });
+  try {
+    const client = new Inngest({ id: "app" });
+    const request = new Request(server.url, { method: "POST", body: "original" });
+    const fn = client.createFunction({ id: "task", retries: 0 }, { event: "go" }, ({ step }) =>
+      Promise.all(["a", "b"].map(body => step.fetch(request, { body }).then(r => r.text()))));
+    expect((await new TestEngine({ function: fn }).execute()).result).toEqual(["a", "b"]);
+    expect(await request.text()).toBe("original");
+  } finally { server.stop(true); }
+});
+
+test("encrypted events distinguish serialized null from absent data", async () => {
+  const sent: any[] = [];
+  const client = new Inngest({ id: "app", isDev: true,
+    middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) })],
+    fetch: async (_, init) => {
+      const events = JSON.parse(String(init?.body));
+      sent.push(...events);
+      return Response.json({ ids: events.map((e: any) => e.id) });
+    },
+  });
+  await client.send([{ name: "go", data: { toJSON: () => null } }, { name: "go" }]);
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, async ({ event }) => [event.data]);
+  const { POST } = serve({ client, functions: [fn] });
+  expect(await (await POST(post(sent[0]))).json()).toEqual([null]);
+  expect(await (await POST(post(sent[1]))).json()).toEqual([{}]);
+});

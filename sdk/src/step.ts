@@ -53,8 +53,7 @@ function snapshot<T>(prepare: () => T): () => T {
 // Keep runtime options such as Bun proxy, Node dispatcher and Next cache
 // settings on the fetch call. Request alone does not retain those options.
 function captureFetch(input: string | URL | Request, init?: RequestInit): [string | URL | Request, RequestInit?] {
-  const target = input instanceof Request ? new Request(input) : copyInput(input);
-  if (!init) return [target];
+  if (!init) return [input instanceof Request ? new Request(input) : copyInput(input)];
   const options: RequestInit & Record<string, unknown> = { ...init };
   // RequestInit is a Web IDL dictionary. Its properties can be inherited
   // getters, including runtime-specific network routing options.
@@ -83,7 +82,14 @@ function captureFetch(input: string | URL | Request, init?: RequestInit): [strin
     body.forEach((value, key) => form.append(key, value));
     options.body = form;
   }
-  return [target, options];
+  if (input instanceof Request) {
+    // Apply overrides before transferring a body. A replacement leaves the
+    // original request reusable. Forward runtime extensions separately.
+    const request = new Request(input, options);
+    const { method, headers, body, ...extensions } = options;
+    return [request, extensions];
+  }
+  return [copyInput(input), options];
 }
 
 // Both module loaders must observe the same async scope.
@@ -499,6 +505,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       if (codec) throw new NonRetriableError("Encrypted step.invoke is unsupported");
       if (hasMemoized(id)) return resumeControl(() => replayData(id));
 
+      if (managed && (batchClosed || pendingControl)) return neverResolve<never>();
       const targetFn = opts.function as any;
       const fnId =
         typeof targetFn === "string"
@@ -513,11 +520,11 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         name,
         opts: {
           function_id: fnId,
-          payload: copyInput({
+          payload: JSON.parse(JSON.stringify({
             data: opts.data ?? {},
             ...(opts.user ? { user: opts.user } : {}),
             ...(opts.v ? { v: opts.v } : {}),
-          }),
+          })),
           ...(opts.timeout ? { timeout: durationToString(opts.timeout) } : {}),
         },
       });
