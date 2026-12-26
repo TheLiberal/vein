@@ -158,6 +158,10 @@ export interface StepTools {
   fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
   ai: {
     /** Runs a client-side provider callback once per durable step. */
+    infer<TModel, T>(id: string, opts: {
+      model: TModel;
+      run: (this: { model: TModel }) => T | Promise<T>;
+    }): Promise<StepReturn<Awaited<T>>>;
     infer<T>(id: string, opts: { run: () => T | Promise<T> }): Promise<StepReturn<Awaited<T>>>;
     wrap<T>(id: string, fn: (...args: any[]) => Promise<T> | T, ...args: any[]): Promise<StepReturn<Awaited<T>>>;
   };

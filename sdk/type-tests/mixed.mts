@@ -10,3 +10,17 @@ serve({ client: cjs, functions: [cjs.createFunction({ id: "task" }, { event: "go
 
 import fastifyPlugin from "@vein-dev/sdk/fastify";
 fastifyPlugin({ route() {} }, { client: esm, functions: [] }, () => {});
+
+for (const client of [esm, cjs]) {
+  client.createFunction({ id: "inference" }, { event: "go" }, ({ step }) => {
+    const result: Promise<string> = step.ai.infer("generate", {
+      model: { gen: () => "ok" },
+      run() {
+        // @ts-expect-error model must not be any in the built declarations
+        this.model.missing();
+        return this.model.gen();
+      },
+    });
+    return result;
+  });
+}

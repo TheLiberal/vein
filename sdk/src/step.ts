@@ -558,7 +558,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     },
 
     ai: {
-      infer(id, opts) {
+      infer<T>(id: string, opts: { run: () => T | Promise<T> }) {
         return stepTools.run(id, (bound: typeof opts) => bound.run(), opts);
       },
       async wrap<T>(

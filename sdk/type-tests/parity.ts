@@ -68,3 +68,20 @@ client.createFunction({
     return id;
   },
 }, { event: "created" }, () => 1);
+
+client.createFunction({ id: "inference" }, { event: "created" }, async ({ step }) => {
+  const model = new Proxy({ gen: async () => ({ date: new Date() }) }, {});
+  const output = await step.ai.infer("generate", {
+    model,
+    run() {
+      // @ts-expect-error the receiver must retain the model's actual methods
+      this.model.missing();
+      return this.model.gen();
+    },
+  });
+  const date: string = output.date;
+  // @ts-expect-error inferred output is JSON, not any
+  output.date.getTime();
+  const plain: number = await step.ai.infer<number>("plain", { run: () => 1 });
+  return { date, plain };
+});
