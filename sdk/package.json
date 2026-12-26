@@ -1,6 +1,6 @@
 {
   "name": "@vein-dev/sdk",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Ultra-fast, drop-in Inngest-compatible TypeScript SDK for the Vein durable execution engine (written in Blood).",
   "license": "MIT",
   "repository": {

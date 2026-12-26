@@ -124,7 +124,7 @@ priv fn json_response(status: u16, body: str) -> http.Response {
     http.Response.bytes(status, std.bytes.of_str(body))
         .with_header("Content-Type", "application/json; charset=utf-8")
         .with_header("Access-Control-Allow-Origin", "*")
-        .with_header("X-Vein-Engine", "blood-0.4.2")
+        .with_header("X-Vein-Engine", "blood-0.5.0")
 }
 
 priv fn html_response(status: u16, body: str) -> http.Response {
@@ -1975,7 +1975,7 @@ pub fn main() -> u8 {
                 ""
             }
             let proxy_label = if use_proxy { " · proxy=ON" } else { "" }
-            std.sys.Stdio.eprintln("vein 0.4.2 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$state_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
+            std.sys.Stdio.eprintln("vein 0.5.0 (blood · async reactor · sync=$sync_label · $auth_label$epoch_label$state_label$proxy_label) listening on http://0.0.0.0:${port} · db=${db_path} · max_concurrency=${max_conc}")
 
             let reactor_cfg = http.ClientReactorConfig {
                 allow_http: transport_allow_http,

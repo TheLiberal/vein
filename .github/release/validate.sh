@@ -31,8 +31,8 @@ check_version() {
   grep -Fq -- "$2" "$1" || { echo "Stale version in $1 (expected $VEIN_VERSION)" >&2; exit 1; }
 }
 check_version sdk/src/version.ts "SDK_VERSION = \"$VEIN_VERSION\""
-check_version cli/src/cli.ts "CLI_VERSION = \"$VEIN_VERSION\""
-check_version cli/src/mcp.ts "version: \"$VEIN_VERSION\""
+check_version cli/src/cli.ts "return \"$VEIN_VERSION\";"
+check_version cli/src/mcp.ts "return \"$VEIN_VERSION\";"
 check_version engine/main.blood "\"blood-$VEIN_VERSION\""
 check_version engine/main.blood "\"vein $VEIN_VERSION (blood"
 check_version engine/executor.blood "\"vein:v$VEIN_VERSION\""
