@@ -91,3 +91,42 @@ test("single-run actions reject --env and malformed bulk scope before HTTP", asy
     expect(requests).toBe(0);
   } finally { server.stop(true); }
 });
+
+test("functions CLI prints the requested page with scheduling fields and a continuation", async () => {
+  const data = ["first", "second", "third"].map(id => ({
+    id, retries: 1, triggers: [], env: "dev", throttle: { limit: 3 }, hasOnFailure: false,
+  }));
+  const server = Bun.serve({ port: 0, fetch: () => Response.json({ data }) });
+  try {
+    const proc = Bun.spawn([...cli, "functions", "--url", server.url.href, "--limit", "1", "--cursor", "1"],
+      { stdout: "pipe", stderr: "pipe" });
+    const output = await new Response(proc.stdout).text();
+    expect(await proc.exited).toBe(0);
+    expect(output.trim().split("\n")).toHaveLength(1);
+    expect(output).toStartWith("second");
+    expect(output).toContain('throttle={"limit":3}');
+    expect(output).toContain("hasOnFailure=false");
+    expect(await new Response(proc.stderr).text()).toContain("--cursor 2");
+  } finally { server.stop(true); }
+});
+
+test("send passes the requested branch environment to ingest", async () => {
+  const server = Bun.serve({ port: 0, fetch: req => Response.json({ env: req.headers.get("x-inngest-env") }) });
+  try {
+    const proc = Bun.spawn([...cli, "send", "go", "--env", "preview", "--url", server.url.href], { stdout: "pipe" });
+    expect(await new Response(proc.stdout).json()).toEqual({ env: "preview" });
+    expect(await proc.exited).toBe(0);
+  } finally { server.stop(true); }
+});
+
+test("send and functions reject unknown flags before HTTP", async () => {
+  let hits = 0;
+  const server = Bun.serve({ port: 0, fetch() { hits++; return Response.json({ data: [] }); } });
+  try {
+    for (const args of [["send", "go", "--evn", "preview"], ["functions", "--compact"], ["functions", "--limit", "1e1"]]) {
+      const proc = Bun.spawn([...cli, ...args, "--url", server.url.href], { stderr: "pipe" });
+      expect(await proc.exited).toBe(1);
+    }
+    expect(hits).toBe(0);
+  } finally { server.stop(true); }
+});
