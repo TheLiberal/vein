@@ -3,6 +3,7 @@
   "pages": [
     "index",
     "deploy",
+    "ha-multi-cloud",
     "backups-and-monitoring"
   ]
 }

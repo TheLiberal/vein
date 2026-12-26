@@ -386,11 +386,14 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
       { id: "wake-wf", triggers: [{ event: "wake/go" }] },
     ]);
 
-    // Let engine settle into idle sleep for 1.5s
+    // Let engine settle into idle sleep for 1.5s.
+    // `ps -o %cpu=` reports lifetime average since process start (including
+    // initial SQLite boot + app registration), which can read ~1.9% on slower
+    // shared ARM64 CI runners while a busy-spin loop reads 50–100%.
     await Bun.sleep(1500);
     const psOut = Bun.spawnSync(["ps", "-p", String(proc.pid), "-o", "%cpu="]).stdout.toString().trim();
     const cpuPct = parseFloat(psOut || "0");
-    expect(cpuPct).toBeLessThan(1.5);
+    expect(cpuPct).toBeLessThan(3.5);
 
     // Send event while idle — waker must wake dispatcher immediately (< 250ms!)
     const t0 = Date.now();

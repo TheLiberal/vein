@@ -6,7 +6,7 @@ import { Sources } from "./webhooks";
 import { Auth, config, cleanup } from "./auth";
 import { Teams, clientIP } from "./teams";
 import { audit } from "./audit";
-import { sealEventKey } from "../route";
+import { sealEventKey, signManagementGrant } from "../route";
 import { Quorum } from "./quorum";
 import { local, catalog } from "./db";
 import { Service, isId, requireThat, uuid } from "./service";
@@ -217,6 +217,46 @@ async function api(req: Request, ip?: string) {
     requireThat(isId(b.id), 400);
   if (path === "/route" && hash === (await digest(edge)))
     return json({ token: await service.snapshot(b.id) });
+  if (path === "/management/authorize" && hash === (await digest(edge))) {
+    requireThat(
+      typeof b.token === "string" &&
+        b.token.length >= 32 &&
+        ["read", "write", "owner"].includes(b.scope),
+      400,
+    );
+    const { org: owner, actor } = await teams.authorize(
+      db.query,
+      "/manage/" + b.scope,
+      b.token,
+      undefined,
+      typeof b.ip === "string" ? b.ip : undefined,
+    );
+    const [row] = await db.query(
+      `select t.owner, p.host, p.epoch, l.session
+       from tenants t
+       join cell_placement p on p.tenant = t.id
+       join leases l on l.tenant = t.id and l.epoch = p.epoch and l.host = p.host
+       where t.id = $1 and t.owner = $2 and l.expires > clock_timestamp()`,
+      [b.id, owner],
+    );
+    requireThat(row, 404);
+    const hostOrigin = service.hosts[row.host];
+    requireThat(hostOrigin && new URL(hostOrigin).protocol === "https:", 503);
+    if (quorum) await quorum.verify(b.id, row.epoch, row.host, row.session);
+    if (b.scope === "owner")
+      await audit(db.query, owner, "snapshot.export", b.id, actor);
+    const admin = service.derive("admin:" + row.epoch + ":" + b.id);
+    const grant = await signManagementGrant(
+      {
+        tenant: b.id,
+        epoch: row.epoch,
+        scope: b.scope,
+        expires: Date.now() + 60000,
+      },
+      admin,
+    );
+    return json({ origin: hostOrigin, epoch: row.epoch, grant });
+  }
   if (
     quorum &&
     path === "/grant-check" &&

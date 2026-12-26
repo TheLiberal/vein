@@ -1,4 +1,5 @@
 import { consoleRequest } from "./console";
+import { managementRequest } from "./export";
 import {
   Slots,
   drained,
@@ -32,7 +33,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { prefix, inspect, hash } from "./backup";
-import { digest } from "../route";
+import { digest, verifyManagementGrant } from "../route";
 import { uuid, isId } from "../control-plane/service";
 export class Lease {
   deadline = 0;
@@ -98,6 +99,7 @@ type Cell = {
   ingress: string;
   version: number;
   file: string;
+  lineage: string;
   ceiling: number;
   parked?: Set<string>;
   generation: string;
@@ -402,6 +404,7 @@ async function run(
       wake: false,
       busy: 0,
       file,
+      lineage: grant.lineage,
     });
     let unit = unitName(cells.get(id)!);
     const cell = cells.get(id)!;
@@ -1100,7 +1103,61 @@ if (import.meta.main && process.argv[2] === "stage") {
     hostname: "0.0.0.0",
     maxRequestBodySize: connectLimit,
     async fetch(req, server) {
-      const path = new URL(req.url).pathname;
+      const url = new URL(req.url);
+      const path = url.pathname;
+      const manageMatch = /^\/manage\/([a-f0-9-]{36})(\/.*)$/.exec(path);
+      if (manageMatch) {
+        const [, manageId, subPath] = manageMatch;
+        const cell = cells.get(manageId);
+        if (!cell?.lease.active() || expired(cell.id))
+          return new Response(null, { status: 503 });
+        if (req.headers.get("x-vein-cell-epoch") !== String(cell.epoch))
+          return new Response(null, { status: 421 });
+        if (!leaseStillHeld(cell))
+          return new Response(null, { status: 503 });
+        cell.last = Date.now();
+        if (!cell.serving || cell.suspended) {
+          cell.wake = true;
+          return new Response(null, { status: 503 });
+        }
+        const rawBearer = /^Bearer (\S+)$/.exec(
+          req.headers.get("authorization") ?? "",
+        )?.[1];
+        if (!rawBearer) return new Response(null, { status: 401 });
+        const scope = await verifyManagementGrant(
+          rawBearer,
+          cell.id,
+          cell.epoch,
+          cell.admin,
+        );
+        if (!scope) return new Response(null, { status: 403 });
+        server.timeout(req, 0);
+        const slot = cell.slot;
+        const ip = "10.77." + slot + ".2";
+        const generation = cell.generation;
+        const rewritten = new Request(
+          url.origin + subPath + url.search,
+          req,
+        );
+        return managementRequest(rewritten, async (_digest, tenant) =>
+          tenant === cell.id
+            ? {
+                tenant: cell.id,
+                scope,
+                file: cell.file,
+                lineage: cell.lineage,
+                active: () =>
+                  cell.serving &&
+                  !cell.suspended &&
+                  !expired(cell.id) &&
+                  generation === cell.generation &&
+                  slot === cell.slot &&
+                  leaseStillHeld(cell),
+                dispatch: (p, init) => fetch("http://" + ip + ":8288" + p, init),
+              }
+            : undefined,
+        );
+      }
       const cell = cells.get(path.split("/").at(-1)!);
       if (!cell?.lease.active() || expired(cell.id))
         return new Response(null, { status: 503 });

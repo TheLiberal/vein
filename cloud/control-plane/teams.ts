@@ -27,6 +27,7 @@ const routes = {
     "/team/saml",
     "/keys/issue",
     "/keys/revoke",
+    "/manage/owner",
   ],
   admin: [
     "/checkout",
@@ -39,13 +40,13 @@ const routes = {
     "/team/metadata",
     "/console/manage",
   ],
-  developer: ["/issue", "/revoke", "/console/operate"],
-  readonly: ["/overview", "/metrics", "/otlp", "/console/read"],
+  developer: ["/issue", "/revoke", "/console/operate", "/manage/write"],
+  readonly: ["/overview", "/metrics", "/otlp", "/console/read", "/manage/read"],
 };
 const roles = Object.keys(routes);
 const scopes: Record<string, string[]> = {
-  readonly: ["/overview", "/metrics", "/otlp"],
-  mcp: ["/overview", "/mcp/tenants"],
+  readonly: ["/overview", "/metrics", "/otlp", "/manage/read"],
+  mcp: ["/overview", "/mcp/tenants", "/manage/read"],
   ingest: ["/ingest"],
   admin: [
     "/overview",
@@ -56,6 +57,8 @@ const scopes: Record<string, string[]> = {
     "/provision",
     "/audit",
     "/audit.csv",
+    "/manage/read",
+    "/manage/write",
   ],
 };
 export function allowed(path: string, role: string, scope?: string) {

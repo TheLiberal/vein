@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { managementRequest, type ManagementGrant } from "../host-agent/export";
-import { digest } from "../route";
+import { digest, signManagementGrant, verifyManagementGrant } from "../route";
 
 const tenant = crypto.randomUUID();
 const key = await digest("owner-token");
@@ -203,4 +203,22 @@ test("blank environments fail closed and aborted or missing exports release thei
       })
     ).status,
   ).toBe(503);
+});
+
+test("signed management grants bind tenant, epoch, scope and expiry", async () => {
+  const admin = "a".repeat(64);
+  const grant = await signManagementGrant(
+    { tenant, epoch: 3, scope: "owner", expires: Date.now() + 30000 },
+    admin,
+  );
+  expect(await verifyManagementGrant(grant, tenant, 3, admin)).toBe("owner");
+  expect(await verifyManagementGrant(grant, tenant, 4, admin)).toBeNull();
+  expect(await verifyManagementGrant(grant, crypto.randomUUID(), 3, admin)).toBeNull();
+  expect(await verifyManagementGrant(grant, tenant, 3, "b".repeat(64))).toBeNull();
+  expect(await verifyManagementGrant(grant + "0", tenant, 3, admin)).toBeNull();
+  const expired = await signManagementGrant(
+    { tenant, epoch: 3, scope: "read", expires: Date.now() - 1000 },
+    admin,
+  );
+  expect(await verifyManagementGrant(expired, tenant, 3, admin)).toBeNull();
 });
