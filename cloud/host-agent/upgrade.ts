@@ -43,9 +43,21 @@ export async function binary(version: string) {
     throw Error("untrusted release");
   return path;
 }
+// A stopped cell must leave a regular database and regular SQLite sidecars.
+async function regular(file: string) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    try {
+      const st = await lstat(file + suffix);
+      if (!st.isFile() || st.nlink !== 1) throw Error("unsafe SQLite path");
+    } catch (error: any) {
+      if (!suffix || error.code !== "ENOENT") throw error;
+    }
+  }
+}
 export async function snapshot(file: string, destination: string) {
   // SQLite's online snapshot includes committed WAL frames without competing
   // with Litestream for checkpoints. Destination is outside the cell mount.
+  await regular(file);
   const temp = destination + "." + uuid();
   const fs = await statfs(file);
   const needed =
@@ -72,7 +84,22 @@ export async function snapshot(file: string, destination: string) {
     await rm(temp, { force: true });
   }
 }
-export function idle(file: string) {
+export async function idle(file: string, uid = process.getuid!()) {
+  const child = Bun.spawn(
+    [process.execPath, import.meta.path, "idle", file, String(uid)],
+    {
+      env: { PATH: process.env.PATH },
+      stdout: "ignore",
+      stderr: "ignore",
+      timeout: 3000,
+      killSignal: "SIGKILL",
+    },
+  );
+  const status = await child.exited;
+  if (status !== 0 && status !== 2) throw Error("idle check failed");
+  return status === 0;
+}
+function isIdle(file: string) {
   const db = new Database(file, { readonly: true });
   try {
     return (
@@ -114,8 +141,26 @@ function collect(
   checkpoint: string,
   bytes: number,
   epoch: number,
+  uid: number,
 ) {
-  const source = new Database(file, { readonly: true });
+  // Only the trusted accounting worker sees the checkpoint. Bound the reader's
+  // lifetime and output before accepting its rows as data.
+  const reader = Bun.spawnSync(
+    [process.execPath, import.meta.path, "scan", file, String(uid)],
+    {
+      env: { PATH: process.env.PATH },
+      stdout: "pipe",
+      stderr: "ignore",
+      timeout: 45000,
+      killSignal: "SIGKILL",
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
+  if (reader.exitCode !== 0) throw Error("scan failed");
+  const { rows, size } = JSON.parse(reader.stdout.toString());
+  if (!Number.isSafeInteger(size) || size < 0 || !Array.isArray(rows))
+    throw Error("invalid scan");
+
   const db = new Database(checkpoint, { create: true });
   try {
     db.exec(`create table if not exists cloud_usage(env text primary key,runs integer default 0,steps integer default 0,egress integer default 0,dlq integer default 0,pending text);
@@ -126,11 +171,14 @@ function collect(
     db.transaction(() => {
       const baseline =
         epoch > 1 && !db.query("select 1 from cloud_usage limit 1").get();
-      for (const row of source
-        .query(
-          "select id,env,status,(select count(*) from json_each(runs.steps_json)) steps from runs",
+      for (const row of rows) {
+        if (
+          typeof row.id !== "string" ||
+          typeof row.env !== "string" ||
+          !Number.isSafeInteger(row.steps) ||
+          row.steps < 0
         )
-        .iterate() as Iterable<any>) {
+          throw Error("invalid run");
         add.run(row.id, row.env, row.steps, Number(row.status === "FAILED"));
       }
       db.run(
@@ -148,8 +196,8 @@ function collect(
  delete from seen where run not in (select run from current_runs);
  insert or replace into seen select run,steps,failed from current_runs;`);
     })();
+    return size;
   } finally {
-    source.close();
     db.close();
   }
 }
@@ -160,6 +208,7 @@ export async function sample(
   bytes: number,
   report: (b: object) => Promise<unknown>,
   checkpoint = file + ".usage",
+  uid = process.getuid!(),
 ) {
   const worker = Bun.spawn(
     [
@@ -170,15 +219,17 @@ export async function sample(
       checkpoint,
       String(bytes),
       String(epoch),
+      String(uid),
     ],
     {
       env: { PATH: process.env.PATH },
-      stdout: "ignore",
+      stdout: "pipe",
       stderr: "ignore",
       timeout: 60000,
     },
   );
   if ((await worker.exited) !== 0) throw Error("usage collection failed");
+  const size = Number(await new Response(worker.stdout).text());
   const db = new Database(checkpoint, { readwrite: true, create: false });
   try {
     for (const { env } of db.query("select env from cloud_usage").all() as {
@@ -204,7 +255,7 @@ export async function sample(
             steps: r.steps,
             failed,
             dlq,
-            storageBytes: env === "prod" ? Bun.file(file).size : 0,
+            storageBytes: env === "prod" ? size : 0,
             egressBytes: r.egress,
           };
           db.run(
@@ -259,16 +310,55 @@ export async function copyReplica(
     continuationToken = page.nextContinuationToken;
   } while (continuationToken);
 }
-if (import.meta.main && process.argv[2] === "sample") {
+if (import.meta.main && ["scan", "idle"].includes(process.argv[2])) {
+  const uid = Number(process.argv[4]),
+    file = process.argv[3];
+  if (process.getuid!() !== uid) {
+    if (!Number.isInteger(uid) || uid < 60001 || uid > 60254)
+      throw Error("bad slot");
+    process.setgroups!([]);
+    process.setgid!(uid);
+    process.setuid!(uid);
+    if (process.getuid!() !== uid || process.getgid!() !== uid)
+      throw Error("privilege drop failed");
+  }
+  await regular(file);
+  if (process.argv[2] === "idle") process.exit(isIdle(file) ? 0 : 2);
+  const source = new Database(file, { readonly: true });
+  try {
+    const rows = source
+      .query(
+        "select id,env,status,(select count(*) from json_each(runs.steps_json)) steps from runs",
+      )
+      .iterate();
+    let chunk = '{"size":' + Bun.file(file).size + ',"rows":[',
+      first = true;
+    for (const row of rows) {
+      chunk += (first ? "" : ",") + JSON.stringify(row);
+      first = false;
+      if (chunk.length >= 65536) {
+        await Bun.write(Bun.stdout, chunk);
+        chunk = "";
+      }
+    }
+    await Bun.write(Bun.stdout, chunk + "]}");
+  } finally {
+    source.close();
+  }
+} else if (import.meta.main && process.argv[2] === "sample") {
   process.umask(0o077);
-  collect(
-    process.argv[3],
-    process.argv[4],
-    Number(process.argv[5]),
-    Number(process.argv[6]),
+  console.log(
+    collect(
+      process.argv[3],
+      process.argv[4],
+      Number(process.argv[5]),
+      Number(process.argv[6]),
+      Number(process.argv[7]),
+    ),
   );
 } else if (import.meta.main && process.argv[2] === "snapshot") {
   process.umask(0o077);
+  await regular(process.argv[3]);
   const db = new Database(process.argv[3], { readonly: true });
   try {
     db.run("VACUUM INTO ?", [process.argv[4]]);

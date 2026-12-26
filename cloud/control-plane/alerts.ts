@@ -62,7 +62,7 @@ async function post(url: URL, body: string, headers: Record<string, string>) {
         res.destroy();
         const status = res.statusCode ?? 500;
         if (status >= 200 && status < 300) resolve();
-        else reject(Error("delivery rejected"));
+        else reject(new Response(null, { status }));
       },
     );
     out.on("error", reject);
@@ -159,10 +159,22 @@ export class Alerts {
     }
     destination(channel, target);
     const label = context({ ...b, tenant: id });
-    await db.query(
-      "insert into destinations values($1,$2,$3,$4,$5,$6) on conflict(tenant,env,kind,channel) do update set threshold=$5,ciphertext=$6",
-      [...args, threshold, seal(this.service.derive("alerts"), label, target)],
-    );
+    await db.transaction(async (q) => {
+      await q("select id from tenants where id=$1 for update", [id]);
+      const [limit] = await q(
+        "select count(*)::int n from destinations where tenant=$1 and (env,kind,channel)<>($2,$3,$4)",
+        args,
+      );
+      requireThat(limit.n < 32, 429);
+      await q(
+        "insert into destinations values($1,$2,$3,$4,$5,$6) on conflict(tenant,env,kind,channel) do update set threshold=$5,ciphertext=$6",
+        [
+          ...args,
+          threshold,
+          seal(this.service.derive("alerts"), label, target),
+        ],
+      );
+    });
     return { signingKey: this.service.derive("signature:" + label) };
   }
   async report(host: string, b: any) {
@@ -223,9 +235,20 @@ export class Alerts {
     const db = this.service.db;
     await db.query(`insert into notifications(tenant,env,kind,channel,occurrence,payload)
  select tenant,env,kind,channel,to_char(now(),'YYYY-MM-DD-HH24'),json_build_object('lastBackup',backup_at)::text from destinations join cell_placement using(tenant) join tenants t on t.id=tenant where kind='backup_stale' and coalesce(backup_at,t.reserved_at)<now()-threshold*interval '1 second' on conflict do nothing`);
-    const batch =
-      await db.query(`with due as (select id from notifications where retry_at<=now() order by retry_at limit 8 for update skip locked)
- update notifications n set attempts=attempts+1,retry_at=now()+interval '60 seconds' from due,destinations d where n.id=due.id and (n.tenant,n.env,n.kind,n.channel)=(d.tenant,d.env,d.kind,d.channel) returning n.*,d.ciphertext`);
+    const batch = await db.query(`with ranked as (
+ select id,row_number() over(partition by tenant order by retry_at,id) as position
+ from notifications where retry_at<=now()
+ ), due as (
+ select n.id from notifications n join ranked using(id) join tenants t on t.id=n.tenant
+ where n.retry_at<=now() order by position,t.alert_served nulls first,n.retry_at,n.id
+ limit 8 for update of n skip locked
+ ), claimed as (
+ update notifications n set attempts=attempts+1,
+ retry_at=case when attempts<5 then now()+interval '60 seconds'*power(2,attempts) end
+ from due,destinations d where n.id=due.id and (n.tenant,n.env,n.kind,n.channel)=(d.tenant,d.env,d.kind,d.channel) returning n.*,d.ciphertext
+ ), served as (
+ update tenants set alert_served=now() where id in (select tenant from claimed)
+ ) select * from claimed`);
     await Promise.all(
       batch.map(async (r) => {
         const label = context(r);
@@ -239,7 +262,15 @@ export class Alerts {
           await db.query("update notifications set retry_at=null where id=$1", [
             r.id,
           ]);
-        } catch {
+        } catch (error) {
+          if (
+            error instanceof Response &&
+            [400, 401, 403, 404, 410].includes(error.status)
+          )
+            await db.query(
+              "update notifications set retry_at=null where id=$1",
+              [r.id],
+            );
           console.error("Alert delivery failed", r.id);
         }
       }),

@@ -46,3 +46,4 @@ create table invoice_adjustments (
  primary key(invoice,intent)
 );
 create unique index outstanding_topup on checkout(owner) where automatic and intent is null and not failed;
+alter table tenants add column alert_served timestamptz;

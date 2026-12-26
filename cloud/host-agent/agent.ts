@@ -275,10 +275,9 @@ async function run(
       throw Error("missing epoch credentials");
     let uid = 60000 + slot;
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    if (!existsSync("/run/systemd/system")) {
-      await chmod("/var/lib/vein-cloud/tenants", 0o711).catch(() => {});
-      await chmod("/var/lib/vein-cloud/tenants/" + id, 0o711).catch(() => {});
-    }
+    // Slot readers may traverse these parents. Epoch directories stay private.
+    await chmod("/var/lib/vein-cloud/tenants", 0o711);
+    await chmod("/var/lib/vein-cloud/tenants/" + id, 0o711);
     if (!(await Bun.file(file).exists())) {
       if (epoch !== 1) throw Error("restore required");
       await rpc("bootstrap", { id, session });
@@ -468,8 +467,10 @@ async function run(
       failed = false,
       measuring = false,
       bytes = 0,
-      lastSample = 0;
+      lastSample = 0,
+      lastIdleCheck = 0;
     const transitionTo = async () => {
+      lastIdleCheck = Date.now();
       cell.serving = false;
       while (cell.busy && lease.active()) await Bun.sleep(50);
       if (!lease.active()) throw Error("fenced");
@@ -488,11 +489,13 @@ async function run(
         cell.wake = false;
       } else if (
         cell.suspended ||
-        (cell.hobby && Date.now() - cell.last > 900000 && idle(file))
+        (cell.hobby &&
+          Date.now() - cell.last > 900000 &&
+          (await idle(file, uid)))
       ) {
         await stop();
         // Check again after drain. A run may have been enqueued during shutdown.
-        if (cell.suspended || idle(file)) {
+        if (cell.suspended || (await idle(file, uid))) {
           await release();
           cell.slot = slot = 0;
           return;
@@ -608,7 +611,7 @@ async function run(
                 (cell.suspended ||
                   (cell.hobby &&
                     Date.now() - cell.last > 900000 &&
-                    idle(file)) ||
+                    Date.now() - lastIdleCheck > 60000) ||
                   (cell.desired &&
                     cell.desired !== attempted &&
                     Date.now() >= retryVersionAt &&
@@ -636,6 +639,7 @@ async function run(
                     delta,
                     (b) => rpc("usage", b),
                     pending + ".usage",
+                    uid,
                   );
                 })
                 .catch(() => console.error("Usage sample failed", id, epoch))

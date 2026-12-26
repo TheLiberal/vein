@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink, link, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createHmac } from "node:crypto";
 import { local } from "../control-plane/db";
@@ -476,11 +476,11 @@ test("snapshot includes WAL, idle excludes timers, durable usage retries", async
     );
     await sample(file, id, 1, 1, async () => {});
     db.exec("insert into runs values('a','prod','RUNNING','{}')");
-    expect(idle(file)).toBe(false);
+    expect(await idle(file)).toBe(false);
     db.exec(`update runs set status='FAILED',steps_json='{"x":1}'`);
-    expect(idle(file)).toBe(true);
+    expect(await idle(file)).toBe(true);
     db.exec("insert into cron_state values(1)");
-    expect(idle(file)).toBe(false);
+    expect(await idle(file)).toBe(false);
     let lost: any;
     await expect(
       sample(file, id, 1, 10, async (b) => {
@@ -679,3 +679,98 @@ if (process.env.VEIN_DR_ENGINE)
       await rm(dir, { recursive: true, force: true });
     }
   }, 25000);
+test("fair delivery, capped rules and terminal retry states", async () => {
+  const db = await local();
+  await db.query("insert into accounts values('alerts',5800)");
+  const s = new Service(db, uuid(), uuid(), service.hosts, 2, true),
+    a = new Alerts(s);
+  const { tenant: noisy } = await s.provision("alerts", "noisy", uuid()),
+    { tenant: quiet } = await s.provision("alerts", "quiet", uuid());
+  const rule = (id: string, env: string) =>
+    a.rule("alerts", {
+      id,
+      env,
+      kind: "run_failed",
+      channel: "webhook",
+      target: "https://example.com/" + id,
+    });
+  for (let i = 0; i < 32; i++) await rule(noisy, "env" + i);
+  await rule(noisy, "env0");
+  await expect(rule(noisy, "extra")).rejects.toMatchObject({ status: 429 });
+  await rule(quiet, "env0");
+  for (const id of [noisy, quiet])
+    await a.report("iad", {
+      id,
+      epoch: 1,
+      operation: uuid(),
+      env: "env0",
+      runs: 20,
+      steps: 0,
+      egressBytes: 0,
+      storageBytes: 0,
+      dlq: 0,
+      failed: Array.from(
+        { length: id === noisy ? 20 : 1 },
+        (_, i) => "run" + i,
+      ),
+    });
+  const sent: string[] = [];
+  await a.flush(async (url, body) => {
+    sent.push(url.pathname);
+    const run = JSON.parse(body).event.run;
+    if (url.pathname === "/" + noisy && run === "run0")
+      throw new Response(null, { status: 410 });
+    if (run === "run1") throw Error("temporary");
+  });
+  expect(sent).toContain("/" + quiet);
+  const lookup = async (run: string) =>
+    (
+      await db.query(
+        "select attempts, retry_at is null done,extract(epoch from retry_at-now())::int delay from notifications where tenant=$1 and occurrence=$2",
+        [noisy, run],
+      )
+    )[0];
+  expect(await lookup("run0")).toMatchObject({ attempts: 1, done: true });
+  expect((await lookup("run1")).delay).toBeGreaterThan(50);
+  await db.query(
+    "update notifications set retry_at=now()-interval '1 hour', attempts=5 where tenant=$1 and occurrence='run1'",
+    [noisy],
+  );
+  await a.flush(async (_, body) => {
+    if (JSON.parse(body).event.run === "run1") throw Error("temporary");
+  });
+  expect(await lookup("run1")).toMatchObject({ attempts: 6, done: true });
+}, 15000);
+test("reject symlinks, hard links and FIFOs before SQLite reads or snapshots", async () => {
+  const root = await mkdtemp(tmpdir() + "/vein-path-"),
+    file = root + "/cell",
+    other = root + "/other";
+  try {
+    await writeFile(other, "private");
+    for (const create of [
+      () => symlink(other, file),
+      () => link(other, file),
+      async () => {
+        expect(await Bun.spawn(["mkfifo", file]).exited).toBe(0);
+      },
+    ]) {
+      await create();
+      await expect(idle(file)).rejects.toThrow();
+      await expect(
+        sample(file, uuid(), 1, 0, async () => {}),
+      ).rejects.toThrow();
+      await expect(snapshot(file, root + "/copy")).rejects.toThrow(
+        "unsafe SQLite path",
+      );
+      await rm(file);
+    }
+    await writeFile(file, "db");
+    await symlink(other, file + "-wal");
+    await expect(snapshot(file, root + "/copy")).rejects.toThrow(
+      "unsafe SQLite path",
+    );
+    expect(await Bun.file(other).text()).toBe("private");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
