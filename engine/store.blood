@@ -58,6 +58,7 @@ pub struct RunRecord {
     pub retry_max_ms: i64,
     pub replay_count: i64,
     pub legacy_step_ids: bool,
+    pub signing_attempt: u64 = 0,
 }
 
 pub struct Store {
@@ -171,26 +172,56 @@ pub fn monotonic_ms(boot_ns: u64) -> u64 needs { std.sys.Clock } {
     if now_ns <= boot_ns { 1u64 } else { ((now_ns - boot_ns) / 1_000_000u64) + 1u64 }
 }
 
-// The scheduler only supports UTC. Never discard an arbitrary timezone.
-priv fn strip_cron_tz(raw: str) -> str {
-    let s = raw.trim()
-    if s.starts_with("TZ=UTC ") { return s[7..s.len()].trim() }
-    s
+// Use identical historical transitions, aliases and future rules on every
+// host. Decode only the requested zone, without process-global TZ or file I/O.
+priv fn cron_zone(name: str) -> Option<time.TimeZone> {
+    let encoded = embedded_zone(name)
+    if encoded.is_empty() { return .None }
+    let compressed: buf<u8> = std.buf.new<u8>()
+    let data: Vec<u8> = []
+    try {
+        let _ = std.enc.base64_decode(encoded, std.enc.Base64.Standard, mut compressed)?
+        let _ = std.compress.gzip.decompress_into(compressed.view_of(), time.MAX_TZIF_BYTES, mut data)?
+        .Some(time.TimeZone.parse(data.view_of())?)
+    } catch { _ => .None }
 }
 
-/// Compute next cron fire time in epoch milliseconds after `after_ms`.
+// A parsed but impossible calendar is a disabled trigger. Keep that distinct
+// from invalid syntax and unavailable time zones during registration.
+priv fn cron_schedule(raw: str, after_ms: i64) -> Result<Option<i64>, str> {
+    let expr = raw.trim()
+    let zone = time.TimeZone.utc()
+    let local = false
+    if expr.starts_with("TZ=") {
+        let end: u64 = 3
+        while end < expr.len() && expr.byte(end) > 32u8 { end += 1 }
+        let name = expr[3..end].clone()
+        if name != "UTC" {
+            zone = cron_zone(name) ?? return .Err("unknown or unavailable time zone")
+            local = true
+        }
+        expr = expr[end..expr.len()].trim()
+    }
+    let parsed = try { schedule.CronSchedule.parse(expr)? } catch {
+        schedule.CronError { kind: .ImpossibleDate, .. } => return .Ok(.None)
+        _ => return .Err("invalid cron expression")
+    }
+    if after_ms < -9223372036854 || after_ms > 9223372036854 { return .Err("timestamp out of range") }
+    let after_ns = after_ms * 1_000_000
+    let next = if local {
+        // Skip nonexistent local minutes and run both occurrences of a repeated minute.
+        parsed.next_after_with_offset(after_ns, { ns => zone.offset_at_timestamp(std.time.Timestamp { ns }).offset_secs }, .Skip, .Both)
+    } else { parsed.next_after_utc(after_ns) }
+    match next {
+        .Some(ns) => .Ok(.Some(ns / 1_000_000))
+        .None => .Err("no representable next fire time")
+    }
+}
+
 pub fn next_cron_ms(raw_cron: str, after_ms: i64) -> Option<i64>
     ensures { result => match result { .Some(t) => t > after_ms, .None => true } }
 {
-    if after_ms < -9223372036854 || after_ms > 9223372036854 { return .None }
-    let expr = strip_cron_tz(raw_cron)
-    if expr.starts_with("TZ=") { return .None }
-    let parsed = try { schedule.CronSchedule.parse(expr)? } catch { _ => return .None }
-    let after_ns = after_ms * 1_000_000
-    match parsed.next_after_utc(after_ns) {
-        .Some(next_ns) => .Some(next_ns / 1_000_000)
-        .None => .None
-    }
+    match cron_schedule(raw_cron, after_ms) { .Ok(next) => next, .Err(_) => .None }
 }
 
 /// Escape a string as a JSON string literal (with surrounding quotes).
@@ -567,6 +598,7 @@ CREATE TABLE IF NOT EXISTS run_claims (
     let has_reclaimed = false
     let has_throttle_key = false
     let has_throttle_deferred = false
+    let has_origin = false
     let has_token_required = false
     for i in 0..runs_ti.rows.len() {
         let col_name = cell_str(runs_ti, i, 1)
@@ -581,9 +613,16 @@ CREATE TABLE IF NOT EXISTS run_claims (
         if col_name == "reclaimed" { has_reclaimed = true }
         if col_name == "throttle_key" { has_throttle_key = true }
         if col_name == "throttle_deferred" { has_throttle_deferred = true }
+        if col_name == "origin_parent_id" { has_origin = true }
         if col_name == "token_required" { has_token_required = true }
     }
     let _ = db.exec("BEGIN IMMEDIATE")?
+    // Live parent pointers are cleared on settlement. Retain provenance separately
+    // so reads never affect wakeups, replay, or cancellation.
+    if !has_origin {
+        let _ = db.exec("ALTER TABLE runs ADD COLUMN origin_parent_id TEXT NOT NULL DEFAULT ''; ALTER TABLE runs ADD COLUMN step_telemetry TEXT NOT NULL DEFAULT ''; UPDATE runs SET origin_parent_id=parent_run_id WHERE parent_run_id<>''")?
+    }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_runs_origin ON runs(origin_parent_id, env)")?
     if !has_child {
         let _ = db.exec("ALTER TABLE runs ADD COLUMN waiting_child_id TEXT NOT NULL DEFAULT '';")?
         let _ = db.exec("UPDATE runs SET waiting_child_id = COALESCE((SELECT c.id FROM runs c WHERE c.parent_run_id = runs.id AND c.status NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY c.created_at_ms DESC LIMIT 1), '') WHERE status = 'WAITING' AND id NOT IN (SELECT run_id FROM event_waiters)")?
@@ -615,11 +654,11 @@ CREATE TABLE IF NOT EXISTS run_claims (
                 if triggers is .List { items } {
                     for ti in 0..items.len() {
                         let expr = optional_rule_string(items[ti], "cron") ?? continue
-                        let next_ms = next_cron_ms(expr, upgrade_ms) ?? continue
                         let existing = cell_str(configs, fi, 3) == expr
+                        let next_ms = if existing { cell_i64(configs, fi, 4) } else { next_cron_ms(expr, upgrade_ms) ?? continue }
                         let args: Vec<bsqlite.OwnedVal> = [
                             txt(cell_str(configs, fi, 0)), txt(cell_str(configs, fi, 1)), txt(expr),
-                            num(if existing { cell_i64(configs, fi, 4) } else { next_ms }),
+                            num(next_ms),
                             num(if existing { cell_i64(configs, fi, 5) } else { 0 }),
                         ]
                         let _ = db.exec_params(
@@ -1639,19 +1678,24 @@ priv fn has_rule_key(opts: std.json.Value) -> bool {
     }
 }
 
-priv fn validate_rule_key(opts: std.json.Value, field: str) fails { std.json.Bad } {
+priv fn registration_error(id: str, field: str, value: std.json.Value, reason: str) -> std.json.Bad {
+    let body = "{\"status\":400,\"error\":${json_quote(reason)},\"functionId\":${json_quote(id)},\"field\":${json_quote(field)},\"value\":$value}"
+    std.json.Bad { at: 0, expected: body, found: .Other }
+}
+
+priv fn validate_rule_key(opts: std.json.Value, field: str, id: str, path: str) fails { std.json.Bad } {
     if opts.get_view(field) is .Some(value) {
         if !(value is .Null) && !valid_key_expr(value.as_str() ?? "") {
-            fail std.json.Bad { at: 0, expected: "supported $field expression", found: .Other }
+            fail registration_error(id, path, value, "unsupported key expression")
         }
     }
 }
 
-priv fn validate_group_keys(opts: std.json.Value) fails { std.json.Bad } {
+priv fn validate_group_keys(opts: std.json.Value, id: str, rule: str) fails { std.json.Bad } {
     if opts is .List { items: entries } {
-        for j in 0..entries.len() { validate_rule_key(entries[j], "key")? }
+        for j in 0..entries.len() { validate_rule_key(entries[j], "key", id, "$rule[$j].key")? }
     } else {
-        validate_rule_key(opts, "key")?
+        validate_rule_key(opts, "key", id, "$rule.key")?
     }
 }
 
@@ -1731,13 +1775,15 @@ pub fn Store.register_app_in_env(mut s: Store, body_json: str, default_env: str,
                         .Some(v) => v.as_str() ?? ""
                         .None => ""
                     }
-                    if fn_id.is_empty() { continue }
+                    if fn_id.trim().is_empty() {
+                        fail registration_error(fn_id, "functions[$i].id", f.get("id") ?? .Null, "missing or invalid function id")
+                    }
                     for rule in ["batchEvents", "debounce", "rateLimit", "throttle", "singleton", "concurrency"] {
                         if f.get_view(rule) is .Some(opts) {
-                            validate_group_keys(opts)?
+                            validate_group_keys(opts, fn_id, rule)?
                         }
                     }
-                    validate_rule_key(f, "idempotency")?
+                    validate_rule_key(f, "idempotency", fn_id, "idempotency")?
                     for rule in ["batchEvents", "debounce", "rateLimit", "throttle", "timeouts"] {
                         if f.get_view(rule) is .Some(opts) {
                             for field in ["timeout", "period", "start", "finish"] {
@@ -1745,7 +1791,7 @@ pub fn Store.register_app_in_env(mut s: Store, body_json: str, default_env: str,
                                     if value is .Null && (field == "start" || field == "finish" || (field == "timeout" && rule == "debounce")) { continue }
                                     let raw = value.as_str() ?? ""
                                     if (try parse_duration_ms(raw)).is_err() {
-                                        fail std.json.Bad { at: 0, expected: "valid duration for $rule.$field", found: .Other }
+                                        fail registration_error(fn_id, "$rule.$field", value, "invalid duration")
                                     }
                                 }
                             }
@@ -1878,11 +1924,14 @@ pub fn Store.register_app_in_env(mut s: Store, body_json: str, default_env: str,
                                             let _ = s.db.exec_params("INSERT INTO function_events (env, event_name, fn_id) VALUES (?, ?, ?)", fep.view_of())?
                                         }
                                     }
-                                    if optional_rule_string(trig, "cron") is .Some(cron_expr) {
-                                        if strip_cron_tz(cron_expr).starts_with("TZ=") {
-                                            fail std.json.Bad { at: 0, expected: "Only TZ=UTC is supported for cron triggers", found: .Str }
+                                    if trig.get_view("cron") is .Some(value) {
+                                        if value is .Null { continue }
+                                        let cron_expr = value.as_str() ?? ""
+                                        let next_ms = match cron_schedule(cron_expr, ts_ms) {
+                                            .Ok(.None) => continue
+                                            .Ok(.Some(ms)) => ms
+                                            .Err(reason) => fail registration_error(fn_id, "triggers[$ti].cron", value, reason)
                                         }
-                                        let next_ms = next_cron_ms(cron_expr, ts_ms) ?? fail std.json.Bad { at: 0, expected: "valid cron expression", found: .Other }
                                         schedules.insert(cron_expr.clone(), true)
                                         let cp: Vec<bsqlite.OwnedVal> = [txt(env_name.clone()), txt(fn_id.clone()), txt(cron_expr), num(next_ms)]
                                         let _ = s.db.exec_params(
@@ -2186,7 +2235,7 @@ priv fn Store.enqueue_trigger(mut s: Store, fns_rs: bsqlite.RowSet, fi: u64,
         let valid = true
         for col in [4u64, 5u64, 9u64, 10u64, 11u64, 13u64] {
             let opts = cached_rule(mut rules, cell_str(fns_rs, fi, col))?
-            if (try validate_group_keys(opts)).is_err() { valid = false; break }
+            if (try validate_group_keys(opts, fn_id, "")).is_err() { valid = false; break }
         }
         if !valid { return }
     }
@@ -2416,9 +2465,10 @@ priv fn Store.enqueue_trigger(mut s: Store, fns_rs: bsqlite.RowSet, fi: u64,
         txt(""),
         num(is_fail),
         num(ts_now),
+        txt(if compensation { op_string(resolve_path("event.data", canonical_val, .None) ?? .Null, "run_id") } else { "" }),
     ]
     let _ = s.db.exec_params(
-        "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, throttle_key, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, batch_key, batch_count, singleton_key, start_timeout_at_ms, finish_timeout_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, throttle_key, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, batch_key, batch_count, singleton_key, start_timeout_at_ms, finish_timeout_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms, origin_parent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rp.view_of(),
     )?
 }
@@ -2512,9 +2562,16 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
         let fn_id = cell_str(cr_rs, i, 0)
         let cron_expr = cell_str(cr_rs, i, 6)
 
-        let next_ms = match next_cron_ms(cron_expr, ts_now) {
-            .Some(ms) => ms
-            .None => {
+        let next_ms = match cron_schedule(cron_expr, ts_now) {
+            .Ok(.Some(ms)) => ms
+            .Err(_) => {
+                // A stored zone may be unavailable after a version change.
+                // Keep it recoverable without spinning or blocking other timers.
+                let retry: Vec<bsqlite.OwnedVal> = [num(ts_now.saturating_add(60000)), txt(env_name), txt(fn_id), txt(cron_expr)]
+                let _ = s.db.exec_params("UPDATE cron_state SET next_fire_ms=? WHERE env=? AND fn_id=? AND cron_expr=?", retry.view_of())?
+                continue
+            }
+            .Ok(.None) => {
                 let stale: Vec<bsqlite.OwnedVal> = [txt(env_name), txt(fn_id), txt(cron_expr)]
                 let _ = s.db.exec_params("DELETE FROM cron_state WHERE env = ? AND fn_id = ? AND cron_expr = ?", stale.view_of())?
                 continue
@@ -3339,7 +3396,7 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
         num(0),
         num(if start_ms > 0 { ts_now.saturating_add(start_ms) } else { 0 }),
         num(finish_ms),
-        txt(parent_run_id),
+        txt(parent_run_id.clone()),
         txt(step_id),
         txt("{}"),
         txt("null"),
@@ -3347,9 +3404,10 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
         num(0),
         num(ts_now),
         num(if finished_event { 1 } else { 0 }),
+        txt(parent_run_id),
     ]
     let _ = s.db.exec_params(
-        "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, throttle_key, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, start_timeout_at_ms, finish_timeout_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms, invoke_finished_event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, throttle_key, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, start_timeout_at_ms, finish_timeout_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms, invoke_finished_event, origin_parent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rp.view_of(),
     )?
     true
@@ -3605,7 +3663,7 @@ pub fn Store.replay_outcome(mut s: Store, run_id: str, override_event_json: str,
         txt(run_id.clone()),
     ]
     let updated = s.db.exec_params(
-        "UPDATE runs SET event_json = CASE WHEN ? THEN ? ELSE event_json END, events_json = CASE WHEN ? THEN ? ELSE events_json END, throttle_deferred=0, throttle_key=?, concurrency_key = ?, singleton_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, waiting_child_id = '', claimed_at_ms = 0, claim_gen = claim_gen + 1, reclaimed = 1, ended_at_ms = 0, legacy_step_ids = 0, replay_count = replay_count + 1 WHERE id = ?",
+        "UPDATE runs SET event_json = CASE WHEN ? THEN ? ELSE event_json END, events_json = CASE WHEN ? THEN ? ELSE events_json END, throttle_deferred=0, throttle_key=?, concurrency_key = ?, singleton_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', step_telemetry = '', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, waiting_child_id = '', claimed_at_ms = 0, claim_gen = claim_gen + 1, reclaimed = 1, ended_at_ms = 0, legacy_step_ids = 0, replay_count = replay_count + 1 WHERE id = ?",
         p.view_of(),
     )?
     let _ = s.db.exec("COMMIT")?
@@ -4114,7 +4172,7 @@ pub fn Store.list_functions_json(mut s: Store) -> str
     fails { bsqlite.Error }
 {
     let ep: Vec<bsqlite.OwnedVal> = []
-    let rs = s.db.query_params("SELECT id, app_id, name, app_url, triggers_json, retries, concurrency_json, debounce_json, updated_at_ms FROM functions ORDER BY id ASC", ep.view_of())?
+    let rs = s.db.query_params("SELECT id, app_id, name, app_url, triggers_json, retries, concurrency_json, debounce_json, updated_at_ms, env, config_json, has_on_failure FROM functions ORDER BY id ASC, env ASC", ep.view_of())?
     let out = std.bytes.Bytes.new()
     out.push_str("{\"data\":[")
     for i in 0..rs.rows.len() {
@@ -4123,7 +4181,14 @@ pub fn Store.list_functions_json(mut s: Store) -> str
         let cj = cell_str(rs, i, 6)
         let dj = cell_str(rs, i, 7)
         let dj_out = if dj.is_empty() { "null" } else { dj }
-        out.push_str("{\"id\":${json_quote(cell_str(rs, i, 0))},\"appId\":${json_quote(cell_str(rs, i, 1))},\"name\":${json_quote(cell_str(rs, i, 2))},\"url\":${json_quote(cell_str(rs, i, 3))},\"triggers\":$tj,\"retries\":${cell_i64(rs, i, 5)},\"concurrency\":$cj,\"debounce\":$dj_out,\"updatedAtMs\":${cell_i64(rs, i, 8)}}")
+        out.push_str("{\"id\":${json_quote(cell_str(rs, i, 0))},\"appId\":${json_quote(cell_str(rs, i, 1))},\"name\":${json_quote(cell_str(rs, i, 2))},\"url\":${json_quote(cell_str(rs, i, 3))},\"triggers\":$tj,\"retries\":${cell_i64(rs, i, 5)},\"concurrency\":$cj,\"debounce\":$dj_out,\"updatedAtMs\":${cell_i64(rs, i, 8)},\"env\":${json_quote(cell_str(rs, i, 9))},\"hasOnFailure\":${cell_i64(rs, i, 11) != 0}")
+        let cfg = std.json.decode<std.json.Value>(cell_str(rs, i, 10)) ?? std.json.Value.Null
+        for field in ["throttle", "rateLimit", "batchEvents", "singleton", "idempotency", "priority", "timeouts", "cancelOn"] {
+            let key = if field == "cancelOn" { "cancel" } else { field }
+            let raw = match cfg.get_view(key) { .Some(v) => "$v", .None => "null" }
+            out.push_str(",\"$field\":$raw")
+        }
+        out.push_str("}")
     }
     out.push_str("]}")
     try { out.to_str()? } catch { _ => "{\"data\":[]}" }
@@ -4150,13 +4215,56 @@ pub fn Store.list_events_json(mut s: Store, limit: i64, cursor: i64, name: str, 
     try { out.to_str()? } catch { _ => "{\"data\":[]}" }
 }
 
+// Each telemetry entry measures the engine-observed worker round trip.
+// Siblings returned by one request share its interval, including control ops.
+pub fn Store.record_steps(mut s: Store, run: RunRecord, records: str)
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [txt(records), txt(run.id.clone()), num(run.claim_gen)]
+    let _ = s.db.exec_params("UPDATE runs SET step_telemetry=CASE WHEN step_telemetry='' THEN ?1 ELSE step_telemetry || ',' || ?1 END WHERE id=?2 AND status='RUNNING' AND claim_gen=?3", p.view_of())?
+}
+
+priv const RUN_TRACE: str = "r.origin_parent_id, r.is_failure_run, r.step_telemetry"
+
+// Fetch the page's child links in one indexed lookup under the store lock.
+priv fn child_links(mut st: Store, rs: bsqlite.RowSet) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let links = Map.new<str, str>()
+    if rs.rows.len() == 0 { return links }
+    let params: Vec<bsqlite.OwnedVal> = []
+    let slots = ""
+    for i in 0..rs.rows.len() {
+        if i > 0 { slots.push(",") }
+        slots.push("?")
+        params.push(txt(cell_str(rs, i, 0)))
+    }
+    let children = st.db.query_params("SELECT origin_parent_id,id FROM runs WHERE origin_parent_id IN ($slots) ORDER BY rowid", params.view_of())?
+    for j in 0..children.rows.len() {
+        let id = cell_str(children, j, 0)
+        let list = links.remove(id) ?? ""
+        if !list.is_empty() { list.push(",") }
+        list.push(json_quote(cell_str(children, j, 1)))
+        links.insert(id, list)
+    }
+    links
+}
+
+priv fn run_trace_json(rs: bsqlite.RowSet, i: u64, children: Map<str, str>) -> str {
+    let parent = cell_str(rs, i, 15)
+    let parent_json = if parent.is_empty() { "null" } else { json_quote(parent) }
+    // is_failure_run also guards recursion for explicit failure-event listeners.
+    let handler = !parent.is_empty() && cell_i64(rs, i, 16) != 0
+    let kind = if handler { "failure" } else { "primary" }
+    let links = children.get_view(cell_str(rs, i, 0)) ?? ""
+    ",\"parentRunId\":$parent_json,\"childRunIds\":[$links],\"isFailureHandler\":$handler,\"runKind\":\"$kind\",\"stepTelemetry\":[${cell_str(rs, i, 17)}]"
+}
+
 pub fn Store.list_runs_json(mut s: Store, limit: i64, cursor: i64, status: str, function_id: str, event_id: str, env: str, search: str, compact: bool) -> str
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
     let payload = if compact { "NULL, NULL" } else { "output_json, error_json" }
     let trace = if compact { "NULL" } else { "steps_json" }
-    let columns = "r.id, env, fn_id, r.event_id, status, attempt, max_attempts, run_after_ms, r.rowid AS seq, $payload, created_at_ms, started_at_ms, ended_at_ms, $trace"
+    let columns = "r.id, env, fn_id, r.event_id, status, attempt, max_attempts, run_after_ms, r.rowid AS seq, $payload, created_at_ms, started_at_ms, ended_at_ms, $trace, $RUN_TRACE"
     let filters = "r.rowid < ?1 AND (?2 = '' OR status = ?2) AND instr(fn_id, ?3) > 0 AND (?5 = '' OR env = ?5) AND (?6 = '' OR instr(lower(fn_id),lower(?6)) OR instr(lower(event_json),lower(?6)) OR instr(lower(output_json),lower(?6)) OR instr(lower(error_json),lower(?6)))"
     // Drive the lookup from the matching event, avoiding a history scan
     // under the store lock on every trigger-and-wait poll.
@@ -4167,6 +4275,7 @@ pub fn Store.list_runs_json(mut s: Store, limit: i64, cursor: i64, status: str, 
     }
     let p: Vec<bsqlite.OwnedVal> = [num(cursor), txt(status), txt(function_id), txt(event_id), txt(env), txt(search), num(limit + 1)]
     let rs = s.db.query_params(sql, p.view_of())?
+    let children = child_links(mut s, rs)?
     let out = std.bytes.Bytes.new()
     out.push_str("{\"data\":[")
     for i in 0..std.num.min(rs.rows.len(), limit.to_u64()) {
@@ -4176,7 +4285,8 @@ pub fn Store.list_runs_json(mut s: Store, limit: i64, cursor: i64, status: str, 
             let err = if ej.is_empty() { "null" } else { ej }
             ",\"steps\":${cell_str(rs, i, 14)},\"output\":${cell_str(rs, i, 9)},\"error\":$err"
         }
-        out.push_str("{\"id\":${json_quote(cell_str(rs, i, 0))},\"env\":${json_quote(cell_str(rs, i, 1))},\"functionId\":${json_quote(cell_str(rs, i, 2))},\"eventId\":${json_quote(cell_str(rs, i, 3))},\"status\":${json_quote(cell_str(rs, i, 4))},\"attempt\":${cell_i64(rs, i, 5)},\"maxAttempts\":${cell_i64(rs, i, 6)},\"runAfterMs\":${cell_i64(rs, i, 7)},\"createdAtMs\":${cell_i64(rs, i, 11)},\"startedAtMs\":${cell_i64(rs, i, 12)},\"endedAtMs\":${cell_i64(rs, i, 13)}$payload_json}")
+        let history = run_trace_json(rs, i, children)
+        out.push_str("{\"id\":${json_quote(cell_str(rs, i, 0))},\"env\":${json_quote(cell_str(rs, i, 1))},\"functionId\":${json_quote(cell_str(rs, i, 2))},\"eventId\":${json_quote(cell_str(rs, i, 3))},\"status\":${json_quote(cell_str(rs, i, 4))},\"attempt\":${cell_i64(rs, i, 5)},\"maxAttempts\":${cell_i64(rs, i, 6)},\"runAfterMs\":${cell_i64(rs, i, 7)},\"createdAtMs\":${cell_i64(rs, i, 11)},\"startedAtMs\":${cell_i64(rs, i, 12)},\"endedAtMs\":${cell_i64(rs, i, 13)}$payload_json$history}")
     }
     let next = if rs.rows.len() > limit.to_u64() { json_quote("${cell_i64(rs, limit.to_u64() - 1, 8)}") } else { "null" }
     out.push_str("],\"nextCursor\":$next}")
@@ -4209,7 +4319,7 @@ pub fn Store.get_run_json(mut s: Store, run_id: str) -> Option<str>
 {
     let p: Vec<bsqlite.OwnedVal> = [txt(run_id)]
     let rs = s.db.query_params(
-        "SELECT id, env, fn_id, event_id, event_json, status, attempt, max_attempts, run_after_ms, steps_json, output_json, error_json, created_at_ms, started_at_ms, ended_at_ms FROM runs WHERE id = ?",
+        "SELECT id, env, fn_id, event_id, event_json, status, attempt, max_attempts, run_after_ms, steps_json, output_json, error_json, created_at_ms, started_at_ms, ended_at_ms, $RUN_TRACE FROM runs r WHERE r.id = ?",
         p.view_of(),
     )?
     if rs.rows.len() == 0 { return .None }
@@ -4217,7 +4327,8 @@ pub fn Store.get_run_json(mut s: Store, run_id: str) -> Option<str>
     let oj = cell_str(rs, 0, 10)
     let ej = cell_str(rs, 0, 11)
     let ej_out = if ej.is_empty() { "null" } else { ej }
-    .Some("{\"id\":${json_quote(cell_str(rs, 0, 0))},\"env\":${json_quote(cell_str(rs, 0, 1))},\"functionId\":${json_quote(cell_str(rs, 0, 2))},\"eventId\":${json_quote(cell_str(rs, 0, 3))},\"event\":${cell_str(rs, 0, 4)},\"status\":${json_quote(cell_str(rs, 0, 5))},\"attempt\":${cell_i64(rs, 0, 6)},\"maxAttempts\":${cell_i64(rs, 0, 7)},\"runAfterMs\":${cell_i64(rs, 0, 8)},\"steps\":$sj,\"output\":$oj,\"error\":$ej_out,\"createdAtMs\":${cell_i64(rs, 0, 12)},\"startedAtMs\":${cell_i64(rs, 0, 13)},\"endedAtMs\":${cell_i64(rs, 0, 14)}}")
+    let history = run_trace_json(rs, 0, child_links(mut s, rs)?)
+    .Some("{\"id\":${json_quote(cell_str(rs, 0, 0))},\"env\":${json_quote(cell_str(rs, 0, 1))},\"functionId\":${json_quote(cell_str(rs, 0, 2))},\"eventId\":${json_quote(cell_str(rs, 0, 3))},\"event\":${cell_str(rs, 0, 4)},\"status\":${json_quote(cell_str(rs, 0, 5))},\"attempt\":${cell_i64(rs, 0, 6)},\"maxAttempts\":${cell_i64(rs, 0, 7)},\"runAfterMs\":${cell_i64(rs, 0, 8)},\"steps\":$sj,\"output\":$oj,\"error\":$ej_out,\"createdAtMs\":${cell_i64(rs, 0, 12)},\"startedAtMs\":${cell_i64(rs, 0, 13)},\"endedAtMs\":${cell_i64(rs, 0, 14)}$history}")
 }
 
 test "store register, ingest, claim, step memoize, complete" {

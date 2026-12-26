@@ -1,0 +1,165 @@
+namespace vein
+
+test "parity IANA cron skips gaps and visits both sides of folds" {
+    provide { std.sys.Host } {
+        let spring = parse_iso8601_ms("2026-03-08T05:00:00Z")?
+        let fall = parse_iso8601_ms("2026-11-01T04:00:00Z")?
+        let first = parse_iso8601_ms("2026-11-01T05:30:00Z")?
+        assert next_cron_ms("TZ=America/New_York 30 2 * * *", spring) == .Some(parse_iso8601_ms("2026-03-09T06:30:00Z")?)
+        let repeated = "TZ=America/New_York 30 1 * * *"
+        assert next_cron_ms(repeated, fall) == .Some(first)
+        assert next_cron_ms(repeated, first) == .Some(first + 3600000)
+        assert next_cron_ms("TZ=America/Los_Angeles 0 9 * * *", spring) == .Some(parse_iso8601_ms("2026-03-08T16:00:00Z")?)
+        assert next_cron_ms("TZ=Asia/Dubai 0 9 * * *", fall) == .Some(fall + 3600000)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"functions":[{"id":"job","triggers":[{"cron":"TZ=Europe/Warsaw 0 9 * * *"}]}]}"#
+        assert st.register_app(reg, spring)? == 1
+        assert st.db.query_params("SELECT * FROM cron_state", [])?.rows.len() == 1
+        for bad in ["TZ=../etc/passwd 0 0 30 2 *", "TZ=Invalid/Zone 0 9 * * *", "0 0 32 2 *"] {
+            let rejected: Option<u64> = try st.register_app(reg.replace("TZ=Europe/Warsaw 0 9 * * *", bad), spring)
+            assert rejected.is_none()
+        }
+        assert st.db.query_params("SELECT * FROM cron_state", [])?.rows.len() == 1
+        for disabled in ["0 0 30 2 *", "TZ=Asia/Dubai 0 0 31 4 *"] {
+            assert st.register_app(reg.replace("TZ=Europe/Warsaw 0 9 * * *", disabled), spring)? == 1
+            assert st.db.query_params("SELECT * FROM cron_state", [])?.rows.len() == 0
+            assert st.list_functions_json()?.contains(disabled)
+        }
+    }
+}
+
+test "parity optional fields and key expressions" {
+    let ev = std.json.decode<std.json.Value>(r#"{"data":{"org":"AcMe","source2":null}}"#)?
+    for expr in ["event.data.workflowCandidates != 'none'", "event.data.source == null", "event.data.liveLane != true", "event.data.source2 == event.data.source", "!(event.data.absent == 'pro')"] {
+        assert eval_expr_bool(expr, ev, .None)
+    }
+    for expr in ["event.data.occurrenceId != null", "event..bad != 'x'", "event.data.bad() != null", "true || fake(event.data.org) == null", "event.data.nope > 0"] {
+        assert !eval_expr_bool(expr, ev, .None)
+    }
+    assert eval_expr_str("lowercase(event.data.org) + ':' + uppercase('abc')", ev, .None) == "acme:ABC"
+    assert eval_expr_str("uppercase(lowercase(event.data.org))", ev, .None) == "ACME"
+    for expr in ["lowercase()", "lowercase(event.data.org, 'x')", "uppercase(event..org)"] {
+        assert !valid_key_expr(expr)
+    }
+}
+
+test "parity rotating keys verify branch signatures and proofs" {
+    let old = "signkey-branch-previous"
+    let primary = "signkey-prod-current"
+    let sig = sign_request(old, "payload", 1000)
+    assert sig == sign_request("previous", "payload", 1000)
+    assert verify_rotating_signature(primary, old, "payload", sig, 1000)
+    assert verify_rotating_signature(primary, old, "payload", sign_request(primary, "payload", 1000), 1000)
+    assert !verify_rotating_signature(primary, old, "payload", sig, 2000)
+    assert !verify_rotating_signature(primary, "", "payload", sig, 1000)
+    assert !verify_rotating_signature(primary, old, "other", sig, 1000)
+    assert !verify_rotating_signature(primary, "signkey-test-vein", "payload", sign_request("vein", "payload", 1000), 1000)
+    assert verify_ownership(primary, old, "nonce", "url", compute_ownership_proof(old, "nonce", "url"))
+}
+
+test "parity registration failures identify the exact function field and value" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        for field in ["concurrency[1].key", "throttle.period", "triggers[0].cron", "idempotency"] {
+            let rule = match field {
+                "concurrency[1].key" => r#""concurrency":[{"limit":1},{"key":"bad()"}]"#
+                "throttle.period" => r#""throttle":{"period":"bad()"}"#
+                "idempotency" => r#""idempotency":"bad()""#
+                _ => r#""triggers":[{"cron":"bad()"}]"#
+            }
+            let reg = "{\"functions\":[{\"id\":\"ok\"},{\"id\":\"bad-id\",$rule}]}"
+            let detail = try { let _ = st.register_app(reg, 0)?; "" } catch {
+                std.json.Bad { expected, .. } => expected
+                e => fail e
+            }
+            let msg = std.json.decode<std.json.Value>(detail)?
+            assert op_string(msg, "functionId") == "bad-id"
+            assert op_string(msg, "field") == field
+            assert op_string(msg, "value") == "bad()"
+            assert registration_response("invalid registration: $detail").status == 400u16
+            assert st.list_functions_json()? == r#"{"data":[]}"#
+        }
+    }
+}
+
+test "parity function metadata and durable run lineage across completion and failure" {
+    provide { std.sys.Host } {
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let reg = r#"{"functions":[{"id":"root","hasOnFailure":true,"triggers":[{"event":"go"}],"concurrency":{"limit":1,"key":"lowercase(event.data.org)"}},{"id":"child"},{"id":"config","throttle":{"period":"1s"},"rateLimit":{"period":"1h"},"batchEvents":{"timeout":"2s"},"singleton":{"mode":"skip"},"idempotency":"event.id","cancel":[{"event":"stop"}],"priority":{"run":"10"},"timeouts":{"finish":"5s"}}]}"#
+        assert st.register_app(reg, 1000)? == 3
+        let config = st.list_functions_json()?
+        let _ = std.json.decode<std.json.Value>(config)?
+        for part in [r#""hasOnFailure":true"#, r#""env":"prod""#, r#""cancelOn":[{"event":"stop"}]"#, r#""idempotency":"event.id""#, "throttle", "rateLimit", "batchEvents", "singleton", "priority", "timeouts"] { assert config.contains(part) }
+        let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","data":{"org":"ACME"}}"#)?, 1000)?
+        let root = st.claim_due_runs(1000, 1)?
+        assert root.len() == 1
+        assert cell_str(st.db.query_params("SELECT concurrency_key FROM runs", [])?, 0, 0) == "acme"
+        let id = root[0].id.clone()
+        let resp = http.ClientResponse { status: 206u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(r#"[{"op":"StepRun","id":"a","name":"First","data":1},{"op":"Step","id":"b","data":2}]"#) }
+        assert apply_run_response(mut st, root[0], resp, 1012)
+        assert apply_run_response(mut st, root[0], resp, 1013)
+        let again = st.claim_due_runs(1015, 1)?
+        assert st.invoke_child_with_steps(id, again[0].claim_gen, again[0].steps_json, "invoke", "child", .Null, 0, 1020)?
+        let child = st.claim_due_runs(1021, 1)?
+        assert st.complete_run(child[0].id, child[0].claim_gen, "1", 1022)?
+        let resumed = st.claim_due_runs(1023, 1)?
+        assert st.retry_or_fail_run(resumed[0], "boom", true, 0, 1024)?
+        let handler = st.claim_due_runs(1025, 1)?
+        assert handler.len() == 1
+        let failed = st.get_run_json(handler[0].id)? ?? ""
+        assert failed.contains(r#""isFailureHandler":true,"runKind":"failure""#)
+        for child_id in [handler[0].id.clone(), child[0].id.clone()] {
+            assert (st.get_run_json(child_id)? ?? "").contains("\"parentRunId\":\"$id\"")
+        }
+        for body in [st.get_run_json(id)? ?? "", st.list_runs_json(10, 999, "", "", "", "prod", "", false)?, st.list_runs_json(10, 999, "", "", "", "prod", "", true)?] {
+            let _ = std.json.decode<std.json.Value>(body)?
+            assert body.contains(r#""runKind":"primary""#)
+            assert body.contains(r#""stepTelemetry":[{"id":"a","name":"First","op":"StepRun","startedAtMs":1000,"endedAtMs":1012,"durationMs":12,"attempt":0"#)
+            assert body.contains(r#""id":"b","name":"b","op":"Step""#)
+            assert !body.contains(r#""endedAtMs":1013"#)
+            assert body.contains(handler[0].id) && body.contains(child[0].id)
+        }
+    }
+}
+
+test "parity minimal containers use timezone rules without host files" {
+    provide { std.sys.Fs.Empty } {
+        let summer = parse_iso8601_ms("2026-07-01T00:00:00Z")?
+        let winter = parse_iso8601_ms("2026-01-01T00:00:00Z")?
+        assert next_cron_ms("TZ=America/New_York 0 0 * * *", summer) == .Some(summer + 4 * 3600000)
+        assert next_cron_ms("TZ=America/Los_Angeles 0 0 * * *", winter) == .Some(winter + 8 * 3600000)
+        assert next_cron_ms("TZ=Asia/Dubai 0 5 * * *", summer) == .Some(summer + 3600000)
+        assert next_cron_ms("TZ=Unknown/City 0 5 * * *", summer).is_none()
+    }
+}
+
+test "parity aliases and temporarily unavailable schedules keep their fire state" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        let summer = parse_iso8601_ms("2026-07-01T00:00:00Z")?
+        assert next_cron_ms("TZ=Europe/London 0 9 * * *", summer) == .Some(summer + 8 * 3600000)
+        assert next_cron_ms("TZ=Asia/Calcutta 0 6 * * *", summer) == .Some(summer + 1800000)
+        assert next_cron_ms("TZ=America/Montreal 0 9 * * *", summer) == .Some(summer + 13 * 3600000)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let _ = st.register_app(r#"{"functions":[{"id":"job","triggers":[{"cron":"* * * * *"}]}]}"#, 0)?
+        let _ = st.db.exec("INSERT INTO cron_state(env,fn_id,cron_expr,next_fire_ms) VALUES('prod','job','TZ=Unknown/City * * * * *',60000)")?
+        st.tick_timers(60000)?
+        assert st.db.query_params("SELECT fn_id FROM cron_state WHERE next_fire_ms=120000", [])?.rows.len() == 2
+        assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 1
+    }
+}
+
+test "parity rotation limits execution retries to SDK signature rejection" {
+    let branch = "signkey-branch-previous"
+    let candidates = signing_materials("signkey-prod-current", branch)
+    assert candidates.len() == 3 && candidates[0] == "current" && candidates[1] == "previous" && candidates[2] == branch
+    assert verify_rotating_signature("signkey-prod-current", branch, "body", sign_material(branch, "body", 1000), 1000)
+    assert verify_ownership(branch, "", "nonce", "url", ownership_digest(branch, "nonce", "url"))
+    let rejected = r#"{"error":"Invalid X-Inngest-Signature"}"#
+    assert signature_rejected(http.ClientResponse { status: 401u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(rejected) })
+    assert !signature_rejected(http.ClientResponse { status: 400u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(rejected) })
+    assert !signature_rejected(http.ClientResponse { status: 401u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("denied") })
+}

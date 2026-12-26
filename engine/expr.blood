@@ -201,6 +201,11 @@ priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async
         return out
     }
 
+    if (s.starts_with("lowercase(") || s.starts_with("uppercase(")) && s.ends_with(")") {
+        let inner = eval_expr_str_at(depth + 1, s[10..(s.len() - 1)].clone(), event_val, async_val, evaluate, key_context)?
+        return if s.starts_with("lowercase(") { std.text.lower(inner) } else { std.text.upper(inner) }
+    }
+
     // Quoted string literal
     if s.len() >= 2 {
         let bytes = std.bytes.of_str(s)
@@ -250,7 +255,9 @@ priv fn comparison_value(depth: u64, expr: str, event_val: std.json.Value, async
     }
     if valid_path(s, false) {
         if !evaluate { return .Str { value: "" } }
-        return resolve_path(s, event_val, async_val) ?? fail std.Malformed { at: 0 }
+        if resolve_path(s, event_val, async_val) is .Some(value) { return value }
+        if !ordered && (s.starts_with("event.") || s.starts_with("data.")) { return .Null }
+        fail std.Malformed { at: 0 }
     }
     if !s.is_empty() && (s.byte(0) == 45u8 || (s.byte(0) >= 48u8 && s.byte(0) <= 57u8)) {
         let num = std.json.decode<std.json.Value>(s) ?? fail std.Malformed { at: 0 }

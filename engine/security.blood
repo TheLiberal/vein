@@ -28,9 +28,11 @@ pub fn is_default_signing_key(signing_key: str) -> bool {
     signing_key.is_empty() || signing_key == "signkey-test-vein"
 }
 
-/// Strip `signkey-prod-` or `signkey-test-` prefix for HMAC key derivation.
+/// Strip the environment prefix for HMAC key derivation.
 pub fn clean_signing_key(signing_key: str) -> str {
-    if signing_key.starts_with("signkey-prod-") {
+    if signing_key.starts_with("signkey-branch-") {
+        signing_key[15..signing_key.len()].clone()
+    } else if signing_key.starts_with("signkey-prod-") {
         signing_key[13..signing_key.len()].clone()
     } else if signing_key.starts_with("signkey-test-") {
         signing_key[13..signing_key.len()].clone()
@@ -41,7 +43,10 @@ pub fn clean_signing_key(signing_key: str) -> str {
 
 /// Compute hex HMAC-SHA256 ownership proof over `"<challenge>:<app_url>"`.
 pub fn compute_ownership_proof(signing_key: str, challenge: str, app_url: str) -> str {
-    let key_clean = clean_signing_key(signing_key)
+    ownership_digest(clean_signing_key(signing_key), challenge, app_url)
+}
+
+priv fn ownership_digest(key_clean: str, challenge: str, app_url: str) -> str {
     let msg = "$challenge:$app_url"
     let key_bytes = std.bytes.of_str(key_clean)
     let msg_bytes = std.bytes.of_str(msg)
@@ -74,9 +79,11 @@ pub fn verify_hmac_signature(signing_key: str, raw_body: str, sig_header: str, n
     if ts_str.is_empty() || sig_hex.is_empty() { return false }
     let ts_secs = try { std.num.parse_i64(ts_str)? } catch { _ => return false }
     if ts_secs <= 0 || ts_secs < now_secs - 300 || ts_secs > now_secs + 300 { return false }
-    let expected = sign_request(signing_key, raw_body, ts_secs)
     let provided = "t=$ts_secs&s=${to_lower_ascii(sig_hex)}"
-    const_time_eq(expected, provided)
+    for secret in signing_materials(signing_key, "") {
+        if const_time_eq(sign_material(secret, raw_body, ts_secs), provided) { return true }
+    }
+    false
 }
 
 priv fn to_lower_ascii(s: str) -> str {
@@ -91,6 +98,34 @@ priv fn to_lower_ascii(s: str) -> str {
         }
     }
     try { out.to_str()? } catch { _ => s }
+}
+
+priv fn usable_fallback(key: str) -> bool {
+    !is_default_signing_key(key) && !clean_signing_key(key).is_empty() && clean_signing_key(key) != "vein"
+}
+
+// Older SDKs treated the entire branch key as HMAC material. Always send
+// the canonical signature first and only retry an explicit auth rejection.
+priv fn signing_materials(primary: str, fallback: str) -> Vec<str> {
+    let secrets: Vec<str> = [clean_signing_key(primary)]
+    if primary.starts_with("signkey-branch-") { secrets.push(primary.clone()) }
+    if usable_fallback(fallback) && fallback != primary {
+        secrets.push(clean_signing_key(fallback))
+        if fallback.starts_with("signkey-branch-") { secrets.push(fallback.clone()) }
+    }
+    secrets
+}
+
+priv fn verify_rotating_signature(primary: str, fallback: str, body: str, sig: str, now: i64) -> bool {
+    verify_hmac_signature(primary, body, sig, now) ||
+        (usable_fallback(fallback) && verify_hmac_signature(fallback, body, sig, now))
+}
+
+priv fn verify_ownership(primary: str, fallback: str, challenge: str, url: str, proof: str) -> bool {
+    for secret in signing_materials(primary, fallback) {
+        if const_time_eq(proof, ownership_digest(secret, challenge, url)) { return true }
+    }
+    false
 }
 
 /// Check admin authentication (`Authorization: Bearer <token>` or `X-Vein-Admin-Token: <token>`).
@@ -121,6 +156,7 @@ pub fn check_worker_auth(
     raw_body: str,
     admin_token: str,
     signing_key: str,
+    fallback: str,
     prod_mode: bool,
     ts_now_ms: i64,
     allow_hmac: bool,
@@ -136,20 +172,21 @@ pub fn check_worker_auth(
     if has_custom_key {
         if allow_hmac && !raw_body.is_empty() {
             if req_header_ci(req, "x-inngest-signature", "X-Inngest-Signature") is .Some(sig) {
-                if verify_hmac_signature(signing_key.clone(), raw_body, sig, ts_now_ms / 1_000) {
+                if verify_rotating_signature(signing_key, fallback, raw_body, sig, ts_now_ms / 1_000) {
                     return true
                 }
             }
         }
         let expected_bearer = "Bearer $signing_key"
+        let rotate = usable_fallback(fallback)
         if req_header_ci(req, "authorization", "Authorization") is .Some(h) {
-            if const_time_eq(h.trim(), expected_bearer) { return true }
+            if const_time_eq(h.trim(), expected_bearer) || (rotate && const_time_eq(h.trim(), "Bearer $fallback")) { return true }
         }
         if req_header_ci(req, "x-inngest-signing-key", "X-Inngest-Signing-Key") is .Some(h) {
-            if const_time_eq(h.trim(), signing_key.clone()) { return true }
+            if const_time_eq(h.trim(), signing_key) || (rotate && const_time_eq(h.trim(), fallback)) { return true }
         }
         if req_header_ci(req, "x-vein-signing-key", "X-Vein-Signing-Key") is .Some(h) {
-            if const_time_eq(h.trim(), signing_key.clone()) { return true }
+            if const_time_eq(h.trim(), signing_key) || (rotate && const_time_eq(h.trim(), fallback)) { return true }
         }
     }
 

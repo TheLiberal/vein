@@ -288,6 +288,7 @@ pub fn apply_run_response(
         let pending = run.clone()
         let ids: Vec<str> = []
         let results: Vec<str> = []
+        let telemetry = ""
         let control: Option<StepOpcode> = .None
         let failure: Option<str> = .None
         let reset_attempt = false
@@ -300,6 +301,22 @@ pub fn apply_run_response(
                 }
                 for i in 0..items.len() {
                     let op = parse_opcode(items[i], finish_ms)
+                    let accepted = match op {
+                        .Unknown(_) => false
+                        .Malformed(_) => false
+                        .Step { .. } => true
+                        .StepError(_) => true
+                        _ => control.is_none()
+                    }
+                    if accepted {
+                        let id = op_string(items[i], "id")
+                        let name = op_string(items[i], "name")
+                        let label = if name.is_empty() { id } else { name }
+                        let kind = op_string(items[i], "op")
+                        let start = std.num.min(run.claimed_at_ms, finish_ms)
+                        if !telemetry.is_empty() { telemetry.push(",") }
+                        telemetry.push("{\"id\":${json_quote(id)},\"name\":${json_quote(label)},\"op\":${json_quote(kind)},\"startedAtMs\":$start,\"endedAtMs\":$finish_ms,\"durationMs\":${finish_ms - start},\"attempt\":${run.attempt},\"replayCount\":${run.replay_count}}")
+                    }
                     match op {
                         .Step { id, data } => {
                             // Do not change retry accounting for older clients.
@@ -321,6 +338,7 @@ pub fn apply_run_response(
             }
             _ => invalid = .Some("Expected a JSON array of 206 opcodes")
         }
+        if !telemetry.is_empty() && (try st.record_steps(run, telemetry)).is_err() { return false }
         if ids.len() > 0 { pending.steps_json = merge_step_results(run.steps_json, ids, results) }
         if invalid is .Some(msg) {
             return (try st.retry_or_fail_run(pending, msg, true, 0, finish_ms)).is_ok()
@@ -417,7 +435,7 @@ priv fn build_run_request(
 ) -> Option<http.ClientRequest> {
     let invoke_url = build_invoke_url(run.app_url.clone(), run.fn_id.clone())
     let payload = build_execution_payload(run.clone(), prod_mode)
-    let sig = sign_request(signing_key, payload, ts_now / 1_000)
+    let sig = sign_material(signing_key, payload, ts_now / 1_000)
     let server_kind = if prod_mode { "cloud" } else { "dev" }
     let use_proxy = !outbound_proxy.is_empty()
     let target_dest = if use_proxy { outbound_proxy } else { invoke_url.clone() }
@@ -660,6 +678,17 @@ pub fn dns_resolver_worker(
     }
 }
 
+priv fn dispatch_expired(run: RunRecord, ts: i64, stale_ms: i64) -> bool {
+    ts - run.claimed_at_ms >= stale_ms || (run.finish_deadline_ms > 0 && ts >= run.finish_deadline_ms)
+}
+
+priv fn signature_rejected(resp: http.ClientResponse) -> bool {
+    if resp.status != 401u16 { return false }
+    let raw = std.text.from_utf8_slice(resp.body.view_of()) ?? return false
+    let result = std.json.decode<std.json.Value>(raw) ?? return false
+    op_string(result, "error") == "Invalid X-Inngest-Signature"
+}
+
 /// Continuous non-blocking event-driven dispatcher over `http.ClientReactorCore`.
 ///
 /// - Claims due runs up to `max_concurrency` and submits them immediately without blocking.
@@ -675,6 +704,7 @@ pub fn run_dispatcher(
     reactor_cfg: http.ClientReactorConfig,
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     signing_key: str,
+    fallback: str,
     poll_ms: u64,
     max_concurrency: u64,
     stale_lease_ms: i64,
@@ -694,6 +724,7 @@ pub fn run_dispatcher(
     dns_res_ch: view std.sync.Channel<DnsResult>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots } {
     let max_conc = std.num.max(max_concurrency, 1u64)
+    let secrets = signing_materials(signing_key, fallback)
     let in_flight: Map<u64, InFlightRun> = Map.new<u64, InFlightRun>()
     let handles: Vec<Option<http.BodyHandle>> = Vec.new_linear<Option<http.BodyHandle>>()
     let cached_roots: Option<std.sync.Shared<tls.TrustStore>> = Option.None
@@ -747,7 +778,7 @@ pub fn run_dispatcher(
                                 // Cell fenced while waiting for DNS; drop without dispatching or writing SQLite!
                             } else if draining {
                                 requeue_runs.push(w.run)
-                            } else if ts - w.run.claimed_at_ms > stale_lease_ms || (w.run.finish_deadline_ms > 0 && ts >= w.run.finish_deadline_ms) {
+                            } else if dispatch_expired(w.run, ts, stale_lease_ms) {
                                 // Lease or finish deadline already expired while waiting for DNS; drop without dispatching!
                             } else {
                                 let still_leased = std.sync.Shared.with_mutex(store_lock, { mut st =>
@@ -757,13 +788,15 @@ pub fn run_dispatcher(
                                         try { st.is_http_lease_active(w.run.id.clone(), w.run.claim_gen)? } catch { _ => false }
                                     }
                                 })
-                                if still_leased && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                                let resolved_at = now_ms()
+                                if still_leased && !dispatch_expired(w.run, resolved_at, stale_lease_ms) && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                                     match res.addrs.clone() {
                                         .Some(addrs) => {
                                             if check_outbound_addrs(addrs.view_of(), prod_mode) is .Some(reason) {
                                                 completed.push(CompletedRun.Error { run: w.run, msg: "Outbound URL blocked: $reason", no_retry: true })
                                             } else {
                                                 let connect_addrs = if !outbound_proxy.is_empty() { proxy_addrs.clone() } else { addrs }
+                                                let secret = secrets[w.run.signing_attempt].clone()
                                                 submit_resolved_run(
                                                     mut core,
                                                     reactor_cfg,
@@ -772,8 +805,8 @@ pub fn run_dispatcher(
                                                     mut completed,
                                                     move w.run,
                                                     connect_addrs,
-                                                    signing_key.clone(),
-                                                    ts,
+                                                    secret,
+                                                    resolved_at,
                                                     w.force_fresh,
                                                     w.retried_stale,
                                                     prod_mode,
@@ -1004,7 +1037,7 @@ pub fn run_dispatcher(
                     mut pending_dns_count,
                     dns_req_sink,
                     move run,
-                    signing_key.clone(),
+                    secrets[0].clone(),
                     ts,
                     false,
                     false,
@@ -1142,7 +1175,15 @@ pub fn run_dispatcher(
                                     headers: entry.headers,
                                     body,
                                 }
-                                completed.push(CompletedRun.Response { run: entry.run, resp })
+                                // Retry only the SDK's pre-execution authentication error.
+                                // A handler or proxy returning an arbitrary 401 must not replay work.
+                                if entry.run.signing_attempt + 1 < secrets.len() && signature_rejected(resp) {
+                                    let retry = entry.run
+                                    retry.signing_attempt += 1
+                                    retry_stale_runs.push(retry)
+                                } else {
+                                    completed.push(CompletedRun.Response { run: entry.run, resp })
+                                }
                             } else {
                                 let next_ok = if sidx < handles.len_linear() {
                                     match handles[sidx] {
@@ -1194,14 +1235,26 @@ pub fn run_dispatcher(
             }
         })
 
-        // Re-submit any stale keep-alive connection failures once on a fresh socket
+        // Re-submit stale connections and explicit signature rejections on a fresh socket.
         let retry_requeue: Vec<RunRecord> = []
         if retry_stale_runs.len() > 0u64 && cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-            let retry_ts = now_ms()
             for r in move retry_stale_runs {
                 if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                     break
                 }
+                if draining {
+                    retry_requeue.push(r)
+                    continue
+                }
+                // A rejected request can outlive its lease. Literal addresses
+                // and DNS cache hits otherwise bypass the resolver's checks.
+                let leased = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    try { st.is_http_lease_active(r.id, r.claim_gen)? } catch { _ => false }
+                })
+                let retry_ts = now_ms()
+                if !leased || dispatch_expired(r, retry_ts, stale_lease_ms) ||
+                    !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) { continue }
+                let secret = secrets[r.signing_attempt].clone()
                 dispatch_run_nonblocking(
                     mut core,
                     reactor_cfg,
@@ -1214,7 +1267,7 @@ pub fn run_dispatcher(
                     mut pending_dns_count,
                     dns_req_sink,
                     move r,
-                    signing_key.clone(),
+                    secret,
                     retry_ts,
                     true,
                     true,
@@ -1419,6 +1472,40 @@ pub fn run_dispatcher(
     std.sync.Shared.with(drain_done, { a => a.store(true, std.sync.Ordering.Release) })
 }
 
+priv fn pull_manifest(clean_url: str, challenge: str, signing_key: str, fallback: str, prod_mode: bool,
+    outbound_proxy: str, cell_epoch: u64, timeout: http.ClientTimeout) -> Option<http.ClientResponse>
+    needs { http.Client, std.sys.Clock }
+{
+    let server_kind = if prod_mode { "cloud" } else { "dev" }
+    let use_proxy = !outbound_proxy.is_empty()
+    let target_dest = if use_proxy { outbound_proxy.clone() } else { clean_url.clone() }
+    let secrets = signing_materials(signing_key, fallback)
+    for i in 0..secrets.len() {
+        let sig = sign_material(secrets[i], "", now_ms() / 1_000)
+        let req = try {
+            let r = http.ClientRequest.put(target_dest.clone())
+                .with_header("X-Inngest-Signature", sig)?
+                .with_header("X-Inngest-Server-Kind", server_kind)?
+                .with_header("X-Vein-Pull-Sync", "1")?
+                .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
+                .with_timeout(timeout)
+            let r2 = if use_proxy {
+                r.with_header("X-Vein-Target-Url", clean_url.clone())?
+            } else {
+                move r
+            }
+            if cell_epoch > 0u64 {
+                r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
+            } else {
+                move r2
+            }
+        } catch { _ => return .None }
+        let resp = try { http.Client.execute(req)? } catch { _ => return .None }
+        if resp.status != 401u16 || i + 1 == secrets.len() { return .Some(resp) }
+    }
+    .None
+}
+
 /// Verify app URL ownership in `--prod` mode by performing a signed `PUT <app_url>` challenge
 /// (routed through `outbound_proxy` when configured) and verifying:
 ///   1. HTTP 2xx valid JSON response containing a `"functions"` array
@@ -1429,6 +1516,7 @@ pub fn verify_app_url_ownership(
     app_url: str,
     expected_app_name: str,
     signing_key: str,
+    fallback: str,
     prod_mode: bool,
     outbound_proxy: str,
     cell_epoch: u64,
@@ -1440,44 +1528,14 @@ pub fn verify_app_url_ownership(
     if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
         return .Some(err_reason)
     }
-    let ts_now = now_ms()
-    let sig = sign_request(signing_key.clone(), "", ts_now / 1_000)
     let challenge = new_id()
-    let server_kind = if prod_mode { "cloud" } else { "dev" }
-    let use_proxy = !outbound_proxy.is_empty()
-    let target_dest = if use_proxy { outbound_proxy.clone() } else { clean_url.clone() }
-
-    let req = try {
-        let r = http.ClientRequest.put(target_dest)
-            .with_header("X-Inngest-Signature", sig)?
-            .with_header("X-Inngest-Server-Kind", server_kind)?
-            .with_header("X-Vein-Pull-Sync", "1")?
-            .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
-            .with_timeout(http.ClientTimeout { connect_ms: 1_500, headers_ms: 2_000, idle_ms: 2_000, total_ms: 3_000 })
-        let r2 = if use_proxy {
-            r.with_header("X-Vein-Target-Url", clean_url.clone())?
-        } else {
-            move r
-        }
-        if cell_epoch > 0u64 {
-            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
-        } else {
-            move r2
-        }
-    } catch {
-        _ => return .Some("Failed to construct ownership challenge request")
-    }
-
-    let resp = match (try http.Client.execute(req)) {
-        .Ok(r) => r
-        .Err(_) => return .Some("Ownership challenge PUT failed to reach app URL")
-    }
+    let timeout = http.ClientTimeout { connect_ms: 1_500, headers_ms: 2_000, idle_ms: 2_000, total_ms: 3_000 }
+    let resp = pull_manifest(clean_url, challenge, signing_key, fallback, prod_mode, outbound_proxy, cell_epoch, timeout) ?? return .Some("Ownership challenge PUT failed to reach app URL")
     if resp.status < 200u16 || resp.status >= 300u16 {
         return .Some("Ownership challenge PUT returned HTTP ${resp.status}")
     }
-    let expected_proof = compute_ownership_proof(signing_key, challenge, clean_url.clone())
     let provided_proof = resp.headers.get("x-vein-ownership-proof") ?? ""
-    if provided_proof.is_empty() || !const_time_eq(provided_proof.trim(), expected_proof) {
+    if provided_proof.is_empty() || !verify_ownership(signing_key, fallback, challenge, clean_url, provided_proof.trim()) {
         return .Some("Ownership challenge failed: missing or invalid X-Vein-Ownership-Proof")
     }
     let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
@@ -1520,6 +1578,7 @@ pub fn sync_app_url(
     store_lock: view std.sync.Shared<std.sync.Mutex<Store>>,
     app_url: str,
     signing_key: str,
+    fallback: str,
     prod_mode: bool,
     outbound_proxy: str,
     cell_epoch: u64,
@@ -1538,36 +1597,9 @@ pub fn sync_app_url(
     if validate_outbound_url(clean_url.clone(), prod_mode) is .Some(err_reason) {
         return .Err("policy:$err_reason")
     }
-    let ts_now = now_ms()
-    let sig = sign_request(signing_key.clone(), "", ts_now / 1_000)
     let challenge = new_id()
-    let server_kind = if prod_mode { "cloud" } else { "dev" }
-    let use_proxy = !outbound_proxy.is_empty()
-    let target_dest = if use_proxy { outbound_proxy.clone() } else { clean_url.clone() }
-    let req = try {
-        let r = http.ClientRequest.put(target_dest)
-            .with_header("X-Inngest-Signature", sig)?
-            .with_header("X-Inngest-Server-Kind", server_kind)?
-            .with_header("X-Vein-Pull-Sync", "1")?
-            .with_header("X-Vein-Ownership-Challenge", challenge.clone())?
-            .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 })
-        let r2 = if use_proxy {
-            r.with_header("X-Vein-Target-Url", clean_url.clone())?
-        } else {
-            move r
-        }
-        if cell_epoch > 0u64 {
-            r2.with_header("X-Vein-Cell-Epoch", "$cell_epoch")?
-        } else {
-            move r2
-        }
-    } catch {
-        _ => return .Err("upstream:failed to build sync request")
-    }
-    let resp = match (try http.Client.execute(req)) {
-        .Ok(r) => r
-        .Err(_) => return .Err("upstream:failed to reach app endpoint")
-    }
+    let timeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, idle_ms: 15_000, total_ms: 20_000 }
+    let resp = pull_manifest(clean_url, challenge, signing_key, fallback, prod_mode, outbound_proxy, cell_epoch, timeout) ?? return .Err("upstream:failed to reach app endpoint")
     if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
         return .Err("fenced")
     }
@@ -1577,9 +1609,8 @@ pub fn sync_app_url(
     let body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => return .Err("bad_json") }
     let parsed_manifest = try { std.json.decode<std.json.Value>(body.clone())? } catch { _ => return .Err("bad_json") }
     if prod_mode {
-        let expected_proof = compute_ownership_proof(signing_key, challenge, clean_url.clone())
         let provided_proof = resp.headers.get("x-vein-ownership-proof") ?? ""
-        if provided_proof.is_empty() || !const_time_eq(provided_proof.trim(), expected_proof) {
+        if provided_proof.is_empty() || !verify_ownership(signing_key, fallback, challenge, clean_url, provided_proof.trim()) {
             return .Err("policy:Ownership challenge failed: missing or invalid X-Vein-Ownership-Proof")
         }
         let resp_url = match parsed_manifest.get_view("url") {
@@ -1603,29 +1634,7 @@ pub fn sync_app_url(
                 false
             } else {
                 match parsed_manifest.get_view("functions") {
-                    .Some(v) => match v.to_owned() {
-                        .List { items } => {
-                            let all_ok = true
-                            for i in 0..items.len() {
-                                let fn_ok = match items[i] {
-                                    .Object { .. } => match items[i].get_view("id") {
-                                        .Some(idv) => match idv.as_str() {
-                                            .Some(s) => !s.trim().is_empty()
-                                            .None => false
-                                        }
-                                        .None => false
-                                    }
-                                    _ => false
-                                }
-                                if !fn_ok {
-                                    all_ok = false
-                                    break
-                                }
-                            }
-                            all_ok
-                        }
-                        _ => false
-                    }
+                    .Some(v) => v is .List { .. }
                     .None => false
                 }
             }
