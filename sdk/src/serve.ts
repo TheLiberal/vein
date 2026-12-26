@@ -397,6 +397,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
 
     if (resultBox.error !== undefined) {
       const err = resultBox.error;
+      const payload = describeError(err);
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         "X-Inngest-SDK": "vein:v0.4.0",
@@ -406,12 +407,11 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         status = 400;
         headers["X-Inngest-No-Retry"] = "true";
       } else {
-        const { seconds, deadlineMs } = readRetryAfter(err);
+        const { seconds, deadlineMs } = readRetryAfter(err, payload.name);
         const delay = retryHeader(seconds, deadlineMs);
         if (delay) headers["Retry-After"] = delay;
       }
 
-      const payload = describeError(err);
       return Response.json(payload, { status, headers });
     }
 

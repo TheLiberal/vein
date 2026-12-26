@@ -1755,3 +1755,55 @@ test("revoked proxy rejections preserve started writes and terminal sibling fail
     }
   }
 });
+
+test("changing error getters cannot corrupt a batch with a completed write", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task", retries: 0 }, { event: "go" }, ({ step }) =>
+    Promise.all([
+      step.run("write", () => 42),
+      step.run("fail", () => {
+        let names = 0, messages = 0, stacks = 0;
+        throw {
+          get name() { return names++ ? 1n : "ProviderError"; },
+          get message() { return messages++ ? 1n : "Oops"; },
+          get stack() { return stacks++ ? 1n : "trace"; },
+        };
+      }),
+    ]));
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  expect(res.status).toBe(206);
+  const ops = await res.json();
+  expect(ops[0].data).toBe(42);
+  expect(ops[1].error).toEqual({ name: "ProviderError", message: "Oops", stack: "trace" });
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.steps.write).toEqual({ data: 42 });
+  expect(out.error?.message).toBe("Oops");
+});
+
+test("blank step IDs fail before any parallel write starts", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  let calls = 0;
+  for (const id of ["", " \t", { id: " ", name: "named" }]) {
+    const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+      Promise.all([step.run("valid", () => ++calls), step.run(id, () => ++calls)]));
+    const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+    const out = await new TestEngine({ function: fn }).execute();
+    expect(out.error).toBeInstanceOf(NonRetriableError);
+    expect(calls).toBe(0);
+  }
+});
+
+test("HTTP asctime retry dates use GMT even without an explicit timezone", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, () => {
+    throw new RetryAfterError("later", "Sun Nov  6 08:49:37 2044");
+  });
+  const target = Date.UTC(2044, 10, 6, 8, 49, 37);
+  const before = Date.now();
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  const delay = Number(res.headers.get("retry-after"));
+  expect(delay).toBeGreaterThanOrEqual(Math.ceil((target - Date.now()) / 1000));
+  expect(delay).toBeLessThanOrEqual(Math.ceil((target - before) / 1000));
+});

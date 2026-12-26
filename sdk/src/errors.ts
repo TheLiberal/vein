@@ -90,9 +90,13 @@ export const internalEvents = {
 export function describeError(value: unknown): { name: string; message: string; stack?: string } {
   try {
     const err = value as { message?: unknown; name?: unknown; stack?: unknown } | null;
-    const name = typeof err?.name === "string" && err.name ? err.name : "Error";
-    const message = typeof err?.message === "string" ? err.message : String(value);
-    return { name, message: message || name, stack: typeof err?.stack === "string" ? err.stack : undefined };
+    // Validate the same values we serialize, even for stateful getters.
+    const rawName = err?.name;
+    const rawMessage = err?.message;
+    const stack = err?.stack;
+    const name = typeof rawName === "string" && rawName ? rawName : "Error";
+    const message = typeof rawMessage === "string" ? rawMessage : String(value);
+    return { name, message: message || name, stack: typeof stack === "string" ? stack : undefined };
   } catch {
     return { name: "Error", message: "Unknown error" };
   }
@@ -118,9 +122,9 @@ export function retryHeader(seconds?: string, deadlineMs?: number): string | und
 
 // Keep absolute dates intact until the response is sent. Provider errors can
 // have incompatible fields or throwing getters, even when their name matches.
-export function readRetryAfter(error: unknown): { seconds?: string; deadlineMs?: number } {
+export function readRetryAfter(error: unknown, name: string): { seconds?: string; deadlineMs?: number } {
   try {
-    if (!(error instanceof RetryAfterError) && !(error instanceof Error && error.name === "RetryAfterError")) {
+    if (!(error instanceof RetryAfterError) && !(error instanceof Error && name === "RetryAfterError")) {
       return {};
     }
   } catch { return {}; }
@@ -138,7 +142,9 @@ export function readRetryAfter(error: unknown): { seconds?: string; deadlineMs?:
       // Accept HTTP dates and ISO timestamps, without treating arbitrary
       // provider strings as dates through Date.parse's numeric heuristics.
       if (/^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]{0,6}[, ]|\d{4}-\d{2}-\d{2}T)/i.test(text)) {
-        const deadlineMs = Date.parse(text);
+        // HTTP's obsolete asctime form omits the zone but always uses GMT.
+        const asctime = /^[a-z]{3} [a-z]{3} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/i.test(text);
+        const deadlineMs = Date.parse(asctime ? text + " GMT" : text);
         if (Number.isFinite(deadlineMs)) return { deadlineMs };
       }
       // Unitless retry headers are seconds, unlike numeric SDK inputs.

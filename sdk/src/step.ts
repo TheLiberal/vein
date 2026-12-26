@@ -110,10 +110,9 @@ const registry = globalThis as typeof globalThis & { [storageKey]?: AsyncLocalSt
 const activeStep = registry[storageKey] ??= new AsyncLocalStorage<StepRunnerContext>();
 
 function normalizeStepId(idOrOptions: StepIdOrOptions): { id: string; name: string } {
-  if (typeof idOrOptions === "string") {
-    return { id: idOrOptions, name: idOrOptions };
-  }
-  return { id: idOrOptions.id, name: idOrOptions.name ?? idOrOptions.id };
+  const id = typeof idOrOptions === "string" ? idOrOptions : idOrOptions?.id;
+  if (typeof id !== "string" || !id.trim()) throw new NonRetriableError("Step ID must be a non-blank string");
+  return { id, name: typeof idOrOptions === "string" ? id : idOrOptions.name ?? id };
 }
 
 function deadlineString(date: Date): string {
@@ -309,10 +308,10 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     if (isTerminalError(err)) {
       terminalFailures.add(id);
     }
-    const { seconds, deadlineMs } = readRetryAfter(err);
+    const error = describeError(err);
+    const { seconds, deadlineMs } = readRetryAfter(err, error.name);
     if (deadlineMs !== undefined) retryDeadline = Math.max(retryDeadline ?? deadlineMs, deadlineMs);
     if (seconds && Number(seconds) > Number(retryAfter ?? 0)) retryAfter = seconds;
-    const error = describeError(err);
     return { op: "StepError", id, name, error };
   }
 
