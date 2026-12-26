@@ -1,10 +1,13 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { Database } from "bun:sqlite";
 import { beforeAll, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { local } from "../control-plane/db";
 import { Service, uuid } from "../control-plane/service";
 import { Environments } from "../control-plane/envs";
 import { Sources, transform } from "../control-plane/webhooks";
-import { ceiling } from "../host-agent/agent";
+import { ceiling, stopIdleEngine } from "../host-agent/agent";
 import { Limits, syncHeaders } from "../host-agent/egress";
 import { digest, verify } from "../route";
 let env: Environments, id: string;
@@ -596,3 +599,125 @@ test("Vercel auto-creates within budget, ignores production and retries a stale 
     )[0].retry_at,
   ).toBeNull();
 });
+
+const engine =
+  process.env.VEIN_DR_ENGINE ?? import.meta.dir + "/../../bin/vein";
+test.if(existsSync(engine))(
+  "ceiling change waits for a callback longer than the engine lease before stopping",
+  async () => {
+    const dir = mkdtempSync(tmpdir() + "/env-drain-");
+    const file = dir + "/vein.db";
+    let polls = 0,
+      started = false,
+      finished = false;
+    const app = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/lease") {
+          polls++;
+          return new Response("ok", { headers: { "X-Vein-Cell-Epoch": "1" } });
+        }
+        if (req.method !== "POST") return new Response("");
+        started = true;
+        await Bun.sleep(4200);
+        finished = true;
+        return Response.json({ done: true });
+      },
+    });
+    const temp = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response(),
+    });
+    const port = temp.port!;
+    temp.stop(true);
+    const origin = "http://127.0.0.1:" + port;
+    const launch = (ceiling: number) =>
+      Bun.spawn(
+        [engine, "--port", String(port), "--db", file, "--cell-epoch", "1"],
+        {
+          env: {
+            PATH: process.env.PATH,
+            VEIN_MAX_CONCURRENCY: String(ceiling),
+            VEIN_LEASE_URL: String(app.url) + "lease",
+            VEIN_LEASE_TTL_MS: "3000",
+            VEIN_EXIT_ON_FENCE: "1",
+            VEIN_SHUTDOWN_DRAIN_MS: "500",
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+    let child = launch(10);
+    async function until(fn: () => boolean | Promise<boolean>) {
+      for (let i = 0; i < 200; i++) {
+        if (child.exitCode !== null)
+          throw Error(await new Response(child.stderr).text());
+        if (await fn()) return;
+        await Bun.sleep(40);
+      }
+      throw Error("engine condition timed out");
+    }
+    try {
+      await until(async () =>
+        fetch(origin + "/readyz")
+          .then((r) => r.ok)
+          .catch(() => false),
+      );
+      for (const [path, method, body] of [
+        [
+          "/fn/register",
+          "PUT",
+          {
+            appName: "drain",
+            url: String(app.url) + "fn",
+            functions: [{ id: "long", triggers: [{ event: "test/go" }] }],
+          },
+        ],
+        ["/e/test-key", "POST", { name: "test/go", data: {} }],
+      ] as const) {
+        const r = await fetch(origin + path, {
+          method,
+          headers: {
+            "content-type": "application/json",
+            "x-vein-cell-epoch": "1",
+          },
+          body: JSON.stringify(body),
+        });
+        if (!r.ok) throw Error(r.status + " " + (await r.text()));
+      }
+      await until(() => started);
+      const count = polls;
+      const signal = async () => {
+        child.kill("SIGTERM");
+        return true;
+      };
+      expect(await stopIdleEngine(file, signal, child.exited)).toBe(false);
+      await until(() => finished);
+      expect(polls).toBeGreaterThan(count);
+      await until(() => stopIdleEngine(file, signal, child.exited));
+      expect(await child.exited).toBe(0);
+      child = launch(2);
+      await until(async () =>
+        fetch(origin + "/readyz")
+          .then((r) => r.ok)
+          .catch(() => false),
+      );
+      const db = new Database(file, { readonly: true });
+      try {
+        expect(db.query("select status from runs").all()).toEqual([
+          { status: "COMPLETED" },
+        ]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+      app.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  20000,
+);

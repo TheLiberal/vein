@@ -171,6 +171,30 @@ export async function assignSlot(dir: string, uid: number, assign = lchown) {
   }
   await assign(dir, uid, uid);
 }
+// v0.5.0 stops polling its local lease on SIGTERM. Let callbacks finish while
+// polls are still live. Exclude new claims between the idle check and shutdown.
+export async function stopIdleEngine(
+  file: string,
+  signal: () => Promise<boolean>,
+  exited: Promise<number>,
+) {
+  const db = new Database(file, { readwrite: true, create: false });
+  try {
+    db.run("pragma busy_timeout=0");
+    try {
+      db.run("begin immediate");
+    } catch {
+      return false;
+    }
+    if (db.query("select 1 from runs where status='RUNNING' limit 1").get())
+      return false;
+    if (!(await signal())) return false;
+    await Promise.race([exited, Bun.sleep(750)]);
+    return true;
+  } finally {
+    db.close();
+  }
+}
 async function run(
   id: string,
   epoch: number,
@@ -274,7 +298,7 @@ async function run(
   const hasSystemd = existsSync("/run/systemd/system");
   const secrets = {
     VEIN_MAX_CONCURRENCY: String(ceiling(policies.get(id))),
-    VEIN_SHUTDOWN_DRAIN_MS: "560000",
+    VEIN_SHUTDOWN_DRAIN_MS: "500",
     VEIN_SIGNING_KEY: grant.signing,
     VEIN_EVENT_KEY: grant.event,
     VEIN_ADMIN_TOKEN: grant.admin,
@@ -411,16 +435,33 @@ async function run(
         // the same lease and running the replica throughout the restart.
         const cell = cells.get(id)!;
         const desired = ceiling(policies.get(id));
-        if (captured && ready && !draining && desired !== cell.ceiling) {
-          if (hasSystemd) {
-            const signal = Bun.spawn(
-              ["systemctl", "kill", "--kill-whom=main", "--signal=TERM", unit],
-              { stdout: "ignore", stderr: "ignore" },
-            );
-            if ((await signal.exited) !== 0) break;
-          } else child.kill("SIGTERM");
-          draining = true;
-          cell.serving = false;
+        if (captured && ready && !draining) {
+          cell.serving = desired === cell.ceiling;
+          if (!cell.serving) {
+            const running = child;
+            draining = await stopIdleEngine(
+              file,
+              async () => {
+                if (!lease.active() || expired(id)) return false;
+                if (!hasSystemd) {
+                  running.kill("SIGTERM");
+                  return true;
+                }
+                const signal = Bun.spawn(
+                  [
+                    "systemctl",
+                    "kill",
+                    "--kill-whom=main",
+                    "--signal=TERM",
+                    unit,
+                  ],
+                  { stdout: "ignore", stderr: "ignore", timeout: 1000 },
+                );
+                return (await signal.exited) === 0;
+              },
+              running.exited,
+            ).catch(() => false);
+          }
         }
         if (draining && child.exitCode === 0 && lease.active()) {
           secrets.VEIN_MAX_CONCURRENCY = String(desired);
