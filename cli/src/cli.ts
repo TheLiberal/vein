@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseAsset, installBinary } from "./binary.js";
 import { apiJson, listPage, queryString } from "./http.js";
-import { functionPage } from "./functions.js";
+import { functionPage, registry } from "./functions.js";
 import { runMcpStdioServer } from "./mcp.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -107,8 +107,8 @@ function printHelp() {
     vein mcp [--url http://127.0.0.1:8288]         Start MCP stdio server for AI agents
     vein status [--url URL]                         Show engine health & run metrics
     vein sync <appUrl> [--url URL]                  Pull-sync an app endpoint
-    vein send <eventName> [jsonData] [--id ID]      Emit an event
-    vein functions [--limit N] [--cursor ID]        Page through registered functions
+    vein send <eventName> [jsonData] [--id ID] [--env ENV]  Emit an event
+    vein functions [--limit N] [--cursor ID]        List functions, optionally paged
     vein runs [--status STATUS] [--fn ID]           List recent runs
     vein inspect <runId>                            Show full step trace for a run
     vein replay <runId | --failed [--fn ID]>        Replay a run or bulk-replay DLQ
@@ -180,9 +180,9 @@ async function main() {
   }
 
   const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
-  const post = (path: string, body?: unknown) => apiJson(baseUrl + path, {
+  const post = (path: string, body?: unknown, env?: string) => apiJson(baseUrl + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(env && { "X-Inngest-Env": env }) },
     body: JSON.stringify(body),
   });
   const positional = () => {
@@ -203,13 +203,19 @@ async function main() {
   if (cmd === "send") {
     const data = args[2] && !args[2].startsWith("--") ? JSON.parse(args[2]) : {};
     const key = process.env.VEIN_EVENT_KEY || process.env.INNGEST_EVENT_KEY || "cli";
-    print(await post(`/e/${encodeURIComponent(key)}`, { name: positional(), data, id: getFlag(args, "--id") }));
+    const env = getFlag(args, "--env");
+    if (env && (!/^[!-~](?:[ -~]*[!-~])?$/.test(env) || env === "." || env === "..")) {
+      throw new Error("Invalid environment");
+    }
+    print(await post(`/e/${encodeURIComponent(key)}`, { name: positional(), data, id: getFlag(args, "--id") }, env));
     return;
   }
   if (cmd === "functions") {
-    const res = await functionPage(baseUrl, {
-      limit: Number(getFlag(args, "--limit", "25")), cursor: getFlag(args, "--cursor"),
-    });
+    const limit = getFlag(args, "--limit");
+    const cursor = getFlag(args, "--cursor");
+    const res = limit || cursor
+      ? await functionPage(baseUrl, { limit: Number(limit ?? 25), cursor })
+      : { data: await registry(baseUrl), nextCursor: null };
     for (const f of res.data ?? []) {
       console.log(`${f.id.padEnd(42)} retries=${f.retries} triggers=${JSON.stringify(f.triggers)}${metadata(f)}`);
     }

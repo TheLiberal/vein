@@ -71,7 +71,7 @@ Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 19 tools 
 
 Read `vein://status`, `vein://functions` and `vein://runs/failed` for health, registered functions and recent failures.
 
-`vein://functions` shows 25 compact registrations. Continue with `vein_list_functions` using `compact: true` and the returned `nextCursor` as `cursor` (default limit 25, maximum 100). Omit `compact` for scheduling details. Run lists and inspection include available step telemetry, parent and child IDs and failure-handler markers. Both event tools accept `env`. After delivery, `vein_trigger_and_wait` reports unmatched event names early. See the [CLI and MCP reference](docs-site/content/docs/cli-and-mcp.mdx).
+`vein://functions` shows 25 compact registrations. Continue with `vein_list_functions` using `compact: true` and the returned `nextCursor` as `cursor` (default limit 25, maximum 100). Omit `compact` for full registrations. Extended scheduling, step telemetry, lineage and failure-handler markers require engine support and are absent from v0.4.2 at `e1f831c`. Both event tools accept `env`. After delivery, `vein_trigger_and_wait` reports unmatched event names early. See the [CLI and MCP reference](docs-site/content/docs/cli-and-mcp.mdx).
 
 ## Monorepo Layout
 

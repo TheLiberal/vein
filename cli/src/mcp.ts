@@ -57,7 +57,7 @@ const TOOLS = [
   },
   {
     name: "vein_list_functions",
-    description: "Page through registrations with scheduling metadata. Use compact for identity and trigger summaries.",
+    description: "Page through registrations with scheduling fields supplied by the engine (limited in v0.4.2). Use compact for identity and trigger summaries.",
     inputSchema: {
       type: "object",
       properties: {
@@ -107,7 +107,7 @@ const TOOLS = [
   },
   {
     name: "vein_list_runs",
-    description: "List runs with available step telemetry, parent/child IDs and failure-handler markers.",
+    description: "List runs with engine-provided step telemetry, parent/child IDs and failure-handler markers when present (absent in v0.4.2).",
     inputSchema: {
       type: "object",
       properties: {
@@ -122,7 +122,7 @@ const TOOLS = [
   },
   {
     name: "vein_inspect_run",
-    description: "Inspect a run's memoized trace, input, output, error and available step telemetry, lineage and failure-handler markers.",
+    description: "Inspect a run's memoized trace, input, output, error and available step telemetry, lineage and failure-handler markers (extended fields absent in v0.4.2).",
     inputSchema: {
       type: "object",
       required: ["runId"],
@@ -377,7 +377,7 @@ async function waitForRuns(api: string, args: Record<string, any>, parent?: Abor
         signal.throwIfAborted();
         if (unmatched) return {
           eventId, acknowledged, runs: [], timedOut: false, matchedFunctions: 0,
-          guidance: `No registered functions match event "${args.name}" in environment "${env}". Check the event name and sync the app.`,
+          guidance: `No registered functions match event "${args.name}" in environment "${env}". Event accepted. It may have resumed or cancelled runs. Check the name and app registration before resending.`,
         };
       }
       if (matched.length && matched.every(run => TERMINAL_STATUSES.has(run.status))) {

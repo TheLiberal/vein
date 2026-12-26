@@ -40,8 +40,8 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | `vein mcp [--url http://127.0.0.1:8288]` | Start the 19-tool MCP JSON-RPC 2.0 stdio server |
 | `vein status [--url URL]` | Print live `/health` JSON counters (`apps`, `functions`, `events`, `runs`) |
 | `vein sync <appUrl> [--url URL]` | Pull-sync an app's `/api/inngest` endpoint (`POST /api/v1/apps/sync`) |
-| `vein send <eventName> [jsonData] [--id ID]` | Emit an event to `POST /e/{eventKey}` |
-| `vein functions [--limit 25] [--cursor ID] [--url URL]` | Page through functions, retry counts, triggers and scheduling settings |
+| `vein send <eventName> [jsonData] [--id ID] [--env ENV]` | Emit an event to `POST /e/{eventKey}` |
+| `vein functions [--limit 25] [--cursor ID] [--url URL]` | List all functions by default. Supply a limit or cursor to page through registrations |
 | `vein runs [--status STATUS] [--fn ID] [--limit 25] [--cursor ID] [--env ENV]` | List recent runs with optional status/function filters |
 | `vein inspect <runId>` | Print full JSON step-by-step memoized trace, input event, output, and error |
 | `vein replay <runId \| --failed [--fn ID]>` | Replay a single run or bulk-replay all `FAILED` runs in the DLQ |
@@ -114,9 +114,9 @@ Set `VEIN_ADMIN_TOKEN` for protected endpoints and `VEIN_EVENT_KEY` for event de
 
 For `vein_delete_env`, `vein_replay_failed`, and either form of bulk cancellation, use `dryRun: true` to preview affected runs. Send a separate call with `confirm: true` to execute. The scope defaults to prod for replay and cancellation. Omitting `functionId` replays every failed run in that environment. Deleting prod is blocked.
 
-`vein_list_functions` returns `data`, `total` and `nextCursor`. Use `limit` from 1 to 100 (default 25). Repeat the same search with `cursor` set to the last `nextCursor` until it is null. The CLI and MCP server page the live registry locally, so restart if registrations change. With `compact: true`, each summary includes identity, environment and event or cron triggers. Full results and `vein functions` expose available `throttle`, `rateLimit`, `batchEvents`, `singleton`, `idempotency`, `cancelOn`, `priority`, `timeouts`, `hasOnFailure` and `env` settings.
+`vein_list_functions` returns `data`, `total` and `nextCursor`. Use `limit` from 1 to 100 (default 25). Repeat the same search with `cursor` set to the last `nextCursor` until it is null. The CLI and MCP server page the live registry locally, so restart after changes or a re-sync. With `compact: true`, each summary includes identity, environment when available, and event or cron triggers. Full results and `vein functions` expose available `throttle`, `rateLimit`, `batchEvents`, `singleton`, `idempotency`, `cancelOn`, `priority`, `timeouts`, `hasOnFailure` and `env` settings.
 
-`vein runs`, `vein_list_runs` and `vein_inspect_run` show `stepTelemetry`, `parentRunId`, `childRunIds`, `env`, `isFailureHandler` and `runKind` (including `onFailure`) when supplied by the engine. Older engines may omit these fields.
+`vein runs`, `vein_list_runs` and `vein_inspect_run` show `stepTelemetry`, `parentRunId`, `childRunIds`, `env`, `isFailureHandler` and `runKind` (including `onFailure`) when supplied by the engine. The v0.4.2 engine at commit `e1f831c` includes the run environment, retries, concurrency and debounce, but omits function environments, extended scheduling fields, step telemetry, lineage and failure-handler markers. These require an engine that returns them on the corresponding list or inspection endpoint. The CLI does not infer missing values.
 
 Run lists, run searches and event lists accept `env`, `limit` (1–100, default 25) and `cursor`. Pass the returned `nextCursor` with the same filters until it is null. CLI users can pass `--cursor` to `runs` and `events`. Use `vein_inspect_run` for full payloads and traces. Wait timeouts default to 15 seconds and accept 1–300000 milliseconds.
 

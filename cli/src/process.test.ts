@@ -109,3 +109,12 @@ test("functions CLI prints the requested page with scheduling fields and a conti
     expect(await new Response(proc.stderr).text()).toContain("--cursor 2");
   } finally { server.stop(true); }
 });
+
+test("send passes the requested branch environment to ingest", async () => {
+  const server = Bun.serve({ port: 0, fetch: req => Response.json({ env: req.headers.get("x-inngest-env") }) });
+  try {
+    const proc = Bun.spawn([...cli, "send", "go", "--env", "preview", "--url", server.url.href], { stdout: "pipe" });
+    expect(await new Response(proc.stdout).json()).toEqual({ env: "preview" });
+    expect(await proc.exited).toBe(0);
+  } finally { server.stop(true); }
+});

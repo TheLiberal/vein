@@ -9,7 +9,7 @@ type Registration = {
   triggers?: { event?: string; cron?: string }[];
 };
 
-async function registry(api: string, signal?: AbortSignal): Promise<Registration[]> {
+export async function registry(api: string, signal?: AbortSignal): Promise<Registration[]> {
   const result = await apiJson(api + "/v1/functions", { signal });
   if (!Array.isArray(result?.data) || result.nextCursor != null) {
     throw new Error("Expected a complete function registry");
@@ -30,6 +30,9 @@ export async function functionPage(api: string, options: {
   const q = search.toLowerCase();
   const functions = (await registry(api, signal)).filter(f =>
     !q || f.id.toLowerCase().includes(q) || f.name?.toLowerCase().includes(q));
+  // The engine orders by ID only. Break ties across environments after a re-sync.
+  const compare = (a = "", b = "") => a < b ? -1 : a > b ? 1 : 0;
+  functions.sort((a, b) => compare(a.id, b.id) || compare(a.env, b.env) || compare(a.appId, b.appId));
   const rows = functions.slice(offset, offset + limit);
   return {
     data: compact ? rows.map<Registration>(({ id, name, appId, env, triggers }) => ({

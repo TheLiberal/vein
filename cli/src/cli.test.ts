@@ -234,6 +234,18 @@ test("secondary batch events find their original run", async () => {
     const data = await result("vein_trigger_and_wait", { name: "batch/start", id: "secondary", timeoutMs: 2000 });
     expect(data.timedOut).toBe(false);
     expect(data.runs[0].eventId).toBe("primary");
+    const registrations = await fetch(URL + "/v1/functions").then(r => r.json());
+    const batch = registrations.data.find((f: any) => f.id === "batch-test-fn");
+    expect((await result("vein_list_functions", { search: "batch-test-fn" })).data[0]).toEqual(batch);
+    if (batch.batchEvents !== undefined) expect(batch.batchEvents.maxSize).toBe(2);
+    const runs = await fetch(URL + "/v1/runs?functionId=batch-test-fn&limit=25&compact=true").then(r => r.json());
+    expect(await result("vein_list_runs", { functionId: "batch-test-fn" })).toEqual(runs);
+    const detail = await fetch(URL + "/v1/runs/" + data.runs[0].id).then(r => r.json());
+    expect(await result("vein_inspect_run", { runId: data.runs[0].id })).toEqual(detail);
+    if (detail.stepTelemetry !== undefined) {
+      expect(runs.data[0].stepTelemetry).toEqual(detail.stepTelemetry);
+      expect(runs.data[0].runKind).toBe(detail.runKind);
+    }
     expect(data.runs[0].status).toBe("COMPLETED");
   } finally { app.stop(true); }
 });
@@ -674,7 +686,7 @@ test("function resource and tool page a large registry and filter before slicing
     hasOnFailure: true, env: "preview",
   };
   const data = Array.from({ length: 641 }, (_, i) => ({
-    ...scheduling, id: String(i), name: i > 638 ? "Special" : "Job", triggers: [{ event: "go", if: "x".repeat(500) }],
+    ...scheduling, id: String(i).padStart(3, "0"), name: i > 638 ? "Special" : "Job", triggers: [{ event: "go", if: "x".repeat(500) }],
   }));
   const server = Bun.serve({ port: 0, fetch: () => Response.json({ data }) });
   try {
@@ -684,9 +696,9 @@ test("function resource and tool page a large registry and filter before slicing
     const first = JSON.parse(resource?.result.contents[0].text);
     expect(first.total).toBe(641);
     expect(first.data).toHaveLength(25);
-    expect(first.data[0]).toEqual({ id: "0", name: "Job", env: "preview", triggers: [{ event: "go" }] });
+    expect(first.data[0]).toEqual({ id: "000", name: "Job", env: "preview", triggers: [{ event: "go" }] });
     const second = await result(first.next.name, first.next.arguments, url);
-    expect(second.data[0].id).toBe("25");
+    expect(second.data[0].id).toBe("025");
     expect(second.data[0]).not.toHaveProperty("throttle");
     const page = await result("vein_list_functions", { search: "SPECIAL", limit: 1 }, url);
     expect(page.data[0]).toMatchObject({ ...scheduling, id: "639" });
@@ -792,4 +804,14 @@ test("a prod-only listener cannot produce a preview run, even on engines omittin
   expect(reply).toMatchObject({ acknowledged: true, runs: [] });
   if (registry.data[0].env === "prod") expect(reply.matchedFunctions).toBe(0);
   else expect(reply.timedOut).toBe(true);
+});
+
+test("function pages break ID ties across environments even if re-sync reverses registry order", async () => {
+  const data = [{ id: "job", env: "prod" }, { id: "job", env: "preview" }];
+  const server = Bun.serve({ port: 0, fetch: () => Response.json({ data: data.reverse() }) });
+  try {
+    const first = await result("vein_list_functions", { limit: 1 }, server.url.href);
+    const last = await result("vein_list_functions", { cursor: first.nextCursor }, server.url.href);
+    expect([first.data[0].env, last.data[0].env]).toEqual(["preview", "prod"]);
+  } finally { server.stop(true); }
 });
