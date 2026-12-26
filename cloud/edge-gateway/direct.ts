@@ -278,6 +278,7 @@ if (import.meta.main) {
           for (const name of [
             "authorization",
             "x-vein-cell-epoch",
+            "x-vein-revision",
             "x-vein-credential-version",
             "x-vein-journal-seq",
             "x-vein-journal-previous",
