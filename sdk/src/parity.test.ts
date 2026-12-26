@@ -1281,3 +1281,37 @@ test("event-level redaction and date subclasses survive direct and durable sends
   expect([sent[0].data, out.sentEvents[0].data]).toEqual(
     Array(2).fill({ value: "safe", date: "2024-01-01T08:00:00.000+08:00" }));
 });
+
+test("durable fetch captures separate proxy headers per request", async () => {
+  const proxy = Bun.serve({ port: 0, fetch(req) {
+    return new Response(req.headers.get("proxy-authorization"));
+  } });
+  try {
+    const client = new Inngest({ id: "app" });
+    const fn = client.createFunction({ id: "task", retries: 0 }, { event: "start" }, ({ step }) => {
+      const headers = new Headers();
+      const init = { method: "GET", proxy: { url: proxy.url.href, headers } };
+      return Promise.all([0, 1, 2].map(n => {
+        headers.set("proxy-authorization", "Bearer " + n);
+        return step.fetch("http://example.invalid/path", init).then(r => r.text());
+      }));
+    });
+    const out = await new TestEngine({ function: fn }).execute();
+    expect(out.result).toEqual(["Bearer 0", "Bearer 1", "Bearer 2"]);
+  } finally { proxy.stop(true); }
+});
+
+test("inference prepares options only on fresh execution", async () => {
+  const client = new Inngest({ id: "app" });
+  let copies = 0;
+  const fn = client.createFunction({ id: "task", retries: 0 }, { event: "start" }, ({ step }) =>
+    step.ai.infer("infer", new Proxy({ value: 42, run() { return this.value; } }, {
+      ownKeys(target) {
+        if (++copies > 1) throw new Error("copied on replay");
+        return Reflect.ownKeys(target);
+      },
+    })));
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.result).toBe(42);
+  expect(copies).toBe(1);
+});

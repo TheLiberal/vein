@@ -19,6 +19,7 @@ export function isRecord(value: unknown): value is Record<string, any> {
 // Callback options may carry symbol brands, hidden metadata and lazy getters.
 // Copy data properties without evaluating accessors or losing descriptors.
 export function copyInput<T>(value: T, seen = new WeakMap<object, any>()): T {
+  if (value instanceof Headers && Object.getPrototypeOf(value) === Headers.prototype) return new Headers(value) as T;
   if (value instanceof Date && Object.getPrototypeOf(value) === Date.prototype &&
       !Object.hasOwn(value, "toJSON") && !Object.hasOwn(value, "toISOString")) return new Date(value.getTime()) as T;
   if (value instanceof URL && Object.getPrototypeOf(value) === URL.prototype &&

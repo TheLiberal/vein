@@ -547,7 +547,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
     ai: {
       infer(id, opts) {
-        return stepTools.run(id, opts.run.bind(copyInput(opts)));
+        return stepTools.run(id, (bound: typeof opts) => bound.run(), opts);
       },
       async wrap<T>(
         id: string,
