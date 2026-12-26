@@ -48,6 +48,51 @@ function snapshot<T>(prepare: () => T): () => T {
     return () => { throw error; };
   }
 }
+
+// Copy mutable containers without stripping class prototypes or rejecting
+// properties that JSON serialization would omit. Middleware still sees Dates.
+function copyInput<T>(value: T, seen = new WeakMap<object, any>()): T {
+  if (value instanceof Date) return new Date(value.getTime()) as T;
+  if (value instanceof URL) return new URL(value.href) as T;
+  if (!Array.isArray(value) && !isRecord(value)) return value;
+  if (seen.has(value)) return seen.get(value);
+  const copy = Array.isArray(value) ? new Array(value.length) : Object.create(Object.getPrototypeOf(value));
+  seen.set(value, copy);
+  for (const [key, item] of Object.entries(value)) {
+    Object.defineProperty(copy, key, {
+      value: copyInput(item, seen), enumerable: true, writable: true, configurable: true,
+    });
+  }
+  return copy;
+}
+
+// Keep runtime options such as Bun proxy, Node dispatcher and Next cache
+// settings on the fetch call. Request alone does not retain those options.
+function captureFetch(input: string | URL | Request, init?: RequestInit): [string | URL | Request, RequestInit?] {
+  const target = input instanceof Request ? new Request(input) : copyInput(input);
+  if (!init) return [target];
+  const options: RequestInit & Record<string, unknown> = { ...init };
+  // Copy mutable option bags but retain opaque handles such as dispatchers,
+  // signals, sockets and streams by identity.
+  for (const key of ["next", "proxy", "tls", "cf"]) {
+    if (Object.hasOwn(options, key)) options[key] = copyInput(options[key]);
+  }
+  if (init.headers) options.headers = new Headers(init.headers);
+  const body = init.body;
+  if (ArrayBuffer.isView(body)) {
+    options.body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+  } else if (body instanceof ArrayBuffer) {
+    options.body = body.slice(0);
+  } else if (body instanceof URLSearchParams) {
+    options.body = new URLSearchParams(body);
+  } else if (body instanceof FormData) {
+    const form = new FormData();
+    body.forEach((value, key) => form.append(key, value));
+    options.body = form;
+  }
+  return [target, options];
+}
+
 // Both module loaders must observe the same async scope.
 const storageKey = Symbol.for("@vein-dev/sdk/step/v1");
 const registry = globalThis as typeof globalThis & { [storageKey]?: AsyncLocalStorage<StepRunnerContext> };
@@ -425,7 +470,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       }
 
       if (batchClosed) return neverResolve<never>();
-      const captured = snapshot(() => structuredClone(Array.isArray(payload) ? payload : [payload]));
+      const captured = snapshot(() => copyInput(Array.isArray(payload) ? payload : [payload]));
       const send = () => {
         const rawPayloads = captured();
         const payloads = rawPayloads.map((p, idx) => {
@@ -478,11 +523,11 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         name,
         opts: {
           function_id: fnId,
-          payload: {
+          payload: copyInput({
             data: opts.data ?? {},
             ...(opts.user ? { user: opts.user } : {}),
             ...(opts.v ? { v: opts.v } : {}),
-          },
+          }),
           ...(opts.timeout ? { timeout: durationToString(opts.timeout) } : {}),
         },
       });
@@ -496,9 +541,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const id = `__vein:fetch:${fetchCount++}`;
       const memoized = hasMemoized(id);
       if (!memoized && batchClosed) return neverResolve<Response>();
-      const request = memoized ? undefined : snapshot(() => new Request(input, init));
+      const request = memoized ? undefined : snapshot(() => captureFetch(input, init));
       const saved = !request ? await replayData(id) : await executeRun(id, "fetch", async () => {
-        const response = await globalThis.fetch(request());
+        const response = await globalThis.fetch(...request());
         const body = response.body === null ? null : Array.from(new Uint8Array(await response.arrayBuffer()));
         return { status: response.status, statusText: response.statusText,
           headers: Array.from(response.headers.entries()), body, url: response.url,

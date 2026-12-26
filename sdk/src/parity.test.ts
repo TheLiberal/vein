@@ -1075,3 +1075,52 @@ test("durable I/O snapshots reused event data, URLs, headers and bodies at regis
     expect(received.sort()).toEqual(["/0:0:0", "/1:1:1", "/2:2:2"]);
   } finally { server.stop(true); }
 });
+
+test("sendEvent and invoke keep JSON serialization and capture mutable payloads", async () => {
+  class Money {
+    #amount = 5;
+    toJSON() { return "USD " + this.#amount; }
+  }
+  const client = new Inngest({ id: "app" });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+    await step.sendEvent("send", { name: "done", data: {
+      amount: new Money(), url: new URL("https://example.org/path"), ignored() {},
+      nested: new Proxy({ key: 1 }, {}),
+    } });
+    const data = { n: 0 };
+    const user = { id: "" };
+    const calls = [];
+    for (let n = 0; n < 3; n++) {
+      data.n = n;
+      user.id = String(n);
+      calls.push(step.invoke("child-" + n, { function: "child", data, user }));
+    }
+    await Promise.all(calls);
+  });
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.error).toBeUndefined();
+  expect(out.sentEvents[0].data).toEqual({ amount: "USD 5", url: "https://example.org/path", nested: { key: 1 } });
+  expect(out.opcodes.filter(op => op.op === "InvokeFunction").map(op => op.opts?.payload))
+    .toEqual([0, 1, 2].map(n => ({ data: { n }, user: { id: String(n) } })));
+});
+
+test("durable fetch keeps Bun proxy routing with captured headers and body", async () => {
+  const requests: string[] = [];
+  const proxy = Bun.serve({ port: 0, async fetch(req) {
+    requests.push([req.method, req.headers.get("x-value"), await req.text()].join(":"));
+    return new Response("proxied");
+  } });
+  try {
+    const client = new Inngest({ id: "app" });
+    const fn = client.createFunction({ id: "task", retries: 0 }, { event: "start" }, async ({ step }) => {
+      const init = { proxy: proxy.url.href, method: "POST", headers: { "x-value": "original" }, body: "payload" };
+      const response = step.fetch("http://example.invalid/path", init);
+      init.headers["x-value"] = "changed";
+      init.proxy = "";
+      return (await response).text();
+    });
+    const out = await new TestEngine({ function: fn }).execute();
+    expect(out.result).toBe("proxied");
+    expect(requests).toEqual(["POST:original:payload"]);
+  } finally { proxy.stop(true); }
+});
