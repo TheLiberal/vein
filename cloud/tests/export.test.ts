@@ -1,0 +1,166 @@
+import { test, expect } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { managementRequest, type ManagementGrant } from "../host-agent/export";
+import { digest } from "../route";
+
+const tenant = crypto.randomUUID();
+const key = await digest("owner-token");
+const request = (path: string, method = "GET", token = "owner-token") =>
+  new Request("https://api.vein.run" + path, {
+    method,
+    headers: { authorization: "Bearer " + token, "X-Vein-Tenant-Id": tenant },
+  });
+const grant: ManagementGrant = {
+  tenant,
+  scope: "owner",
+  file: "unused",
+  lineage: "original",
+  active: () => true,
+  dispatch: async (path, init) => {
+    expect(new Headers(init.headers).has("authorization")).toBeFalse();
+    return Response.json({ path });
+  },
+};
+function send(req: Request, overrides: Partial<ManagementGrant> = {}) {
+  return managementRequest(req, async (hash, id) =>
+    hash === key && id === tenant ? { ...grant, ...overrides } : undefined,
+  );
+}
+
+test("owner snapshot includes committed WAL data and checks tenant lineage", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vein-test-"));
+  const file = join(dir, "source.db");
+  const db = new Database(file);
+  try {
+    db.run("pragma journal_mode=WAL");
+    db.run("create table cloud_identity(tenant text,lineage text)");
+    db.run("insert into cloud_identity values(?,?)", [tenant, grant.lineage]);
+    db.run("create table runs(id text)");
+    db.run("insert into runs values('committed')");
+    db.run("begin immediate");
+    db.run("insert into runs values('uncommitted')");
+    const r = await send(request("/v1/snapshot"), { file });
+    expect(r.status).toBe(200);
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    expect(r.headers.get("x-vein-sha256")).toBe(
+      new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+    );
+    const copy = Database.deserialize(bytes);
+    try {
+      expect(copy.query("select * from runs").values()).toEqual([
+        ["committed"],
+      ]);
+    } finally {
+      copy.close();
+    }
+    expect(
+      (await send(request("/v1/snapshot"), { file, lineage: "other" })).status,
+    ).toBe(503);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true });
+  }
+});
+
+test("rejects foreign, inactive and underprivileged grants and unknown operations", async () => {
+  const req = request("/v1/snapshot");
+  expect((await send(request("/v1/snapshot", "GET", "wrong"))).status).toBe(
+    403,
+  );
+  expect((await send(req, { tenant: crypto.randomUUID() })).status).toBe(403);
+  expect((await send(req, { active: () => false })).status).toBe(503);
+  for (const scope of ["read", "write"] as const)
+    expect((await send(req, { scope })).status).toBe(403);
+  expect(
+    (await send(request("/v1/runs/x/cancel", "POST"), { scope: "read" }))
+      .status,
+  ).toBe(403);
+  expect(
+    (await send(request("/v1/preview/cancel-fn", "POST"), { scope: "read" }))
+      .status,
+  ).toBe(200);
+  expect(
+    (await send(request("/v1/runs/x/cancel", "POST"), { scope: "write" }))
+      .status,
+  ).toBe(200);
+  expect((await send(request("/v1/secret"))).status).toBe(403);
+});
+
+test("a busy tenant cannot monopolize export slots or open multiple copies", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vein-export-concurrent-"));
+  const ids = [tenant, crypto.randomUUID()];
+  const serve = (id: string) =>
+    managementRequest(
+      new Request("https://api.vein.run/v1/snapshot", {
+        headers: {
+          authorization: "Bearer owner-token",
+          "X-Vein-Tenant-Id": id,
+        },
+      }),
+      async () => ({ ...grant, tenant: id, file: join(dir, id) }),
+    );
+  try {
+    for (const id of ids) {
+      const db = new Database(join(dir, id));
+      db.run("create table cloud_identity(tenant text,lineage text)");
+      db.run("insert into cloud_identity values(?,?)", [id, grant.lineage]);
+      db.run("create table payload as select zeroblob(2097152) as data");
+      db.close();
+    }
+    const a = await serve(ids[0]);
+    expect(a.status).toBe(200);
+    expect((await serve(ids[0])).status).toBe(429);
+    const b = await serve(ids[1]);
+    expect(b.status).toBe(200);
+    await a.body!.cancel();
+    await b.body!.cancel();
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
+test("every mutation is denied to readers and dispatch is fenced after reading the body", async () => {
+  for (const path of [
+    "/api/v1/apps/sync",
+    "/e/cloud",
+    "/v1/runs/run-1/replay",
+    "/v1/runs/run-1/cancel",
+    "/v1/bulk/cancel-fn",
+    "/v1/bulk/delete-env",
+    "/v1/bulk/replay-failed",
+    "/v1/realtime/publish",
+  ]) {
+    expect((await send(request(path, "POST"), { scope: "read" })).status).toBe(
+      403,
+    );
+    expect((await send(request(path, "POST"), { scope: "write" })).status).toBe(
+      200,
+    );
+  }
+  let checks = 0;
+  expect(
+    (await send(request("/e/cloud", "POST"), { active: () => ++checks === 1 }))
+      .status,
+  ).toBe(503);
+  expect((await send(new Request("https://api.vein.run/health"))).status).toBe(
+    401,
+  );
+  for (const path of [
+    "/metrics",
+    "/health",
+    "/v1/apps",
+    "/v1/functions",
+    "/v1/events",
+    "/v1/runs",
+    "/v1/runs/run-1",
+  ]) {
+    const response = await send(request(path + "?cursor=123"), {
+      scope: "read",
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ path: path + "?cursor=123" });
+  }
+});
