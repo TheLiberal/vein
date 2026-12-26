@@ -156,6 +156,7 @@ export interface StepRunnerContext {
   appId: string;
   runId?: string;
   replayCount?: number;
+  legacyStepIds?: boolean;
 }
 
 export interface StepCodec {
@@ -320,9 +321,26 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   }
 
   let fetchCount = 0;
+  const legacyIds = ctx.legacyStepIds ? new Set<string>() : undefined;
+  function legacyKey(rawId: string, count: number) {
+    const old = count === 0 ? rawId : `${rawId}:${count}`;
+    return old.startsWith("__vein:") ? "__vein:legacy:" + old : old;
+  }
+
   function nextId(rawId: string): string {
     const count = seenCounts.get(rawId) ?? 0;
     seenCounts.set(rawId, count + 1);
+    if (legacyIds) {
+      // Only results saved before the upgrade get v0.4.2 ordering. New work
+      // uses the current scheduler, even in a partially replayed function.
+      const id = legacyKey(rawId, count);
+      if (hasMemoized(id)) {
+        if (legacyIds.has(id)) throw new NonRetriableError(`Ambiguous legacy step ID: ${id}`);
+        legacyIds.add(id);
+        return id;
+      }
+      return `__vein:step:${count}:${rawId}`;
+    }
     // Escape the reserved namespace too, so no user ID aliases a generated key.
     if (count === 0 && !rawId.startsWith("__vein:")) return rawId;
     return `__vein:step:${count}:${rawId}`;
@@ -373,20 +391,31 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     const entry = ctx.memoizedSteps[id];
     if (!validEnvelope(entry)) throw new NonRetriableError(`Invalid step envelope for ${id}`);
     if (Object.hasOwn(entry, "data")) return entry.data;
-    throw new StepError(entry.error.message, id, entry.error);
+    // Keep storage namespaces out of the step IDs handlers use for recovery.
+    const stepId = legacyIds ? id.replace(/^__vein:(?:legacy:|step:\d+:)/, "") : id;
+    if (legacyIds?.has(id) && Object.hasOwn(entry.error, "__veinLegacyCause")) {
+      const cause = entry.error.__veinLegacyCause;
+      throw new StepError(cause?.message ?? "Step failed", stepId, cause);
+    }
+    throw new StepError(entry.error.message, stepId, entry.error);
   }
 
+  // v0.4.2 returned saved results directly from async step methods. Adding a
+  // promise turn here can swap occurrence numbers across parallel branches.
   function replayData(id: string) {
-    return replay(() => {
+    if (legacyIds?.has(id) && !codec) return unwrapMemoized(id);
+    const read = () => {
       const data = unwrapMemoized(id);
       return codec ? codec.decode(id, data) : data;
-    });
+    };
+    return replay(read);
   }
 
   function replaySleep(id: string) {
     const validate = () => {
       if (unwrapMemoized(id) !== null) throw new NonRetriableError("Invalid sleep result");
     };
+    if (legacyIds?.has(id) && !codec) return validate();
     return resumeControl(() => replay(validate));
   }
 
@@ -470,6 +499,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const expectedEvent = opts?.event;
       requireNonBlank(expectedEvent, "Wait event name");
       if (hasMemoized(id)) {
+        if (legacyIds?.has(id) && !codec) return unwrapMemoized(id);
         return resumeControl(() => replay(async () => {
           const event = unwrapMemoized(id);
           if (!codec || event === null) return event;
@@ -555,7 +585,10 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
             ? resolveId.call(targetFn, ctx.appId)
             : targetFn?.opts?.id;
       requireNonBlank(fnId, "Invoked function ID");
-      if (hasMemoized(id)) return resumeControl(() => replayData(id));
+      if (hasMemoized(id)) {
+        if (legacyIds?.has(id)) return unwrapMemoized(id);
+        return resumeControl(() => replayData(id));
+      }
 
       // Validate before deferring to a sibling control. Only serialize the
       // payload when this invocation is actually going to be dispatched.
@@ -581,6 +614,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       // A nested durable step would wait for its own parent to flush.
       if (activeStep.getStore() === ctx) return globalThis.fetch(input, init);
       if (disposed) return neverResolve<Response>();
+      // v0.4.2 fetched on every replay. Caching would resume parallel
+      // requests in registration order and could reassign saved step IDs.
+      if (legacyIds) return globalThis.fetch(input, init);
       const id = `__vein:fetch:${fetchCount++}`;
       const memoized = hasMemoized(id);
       if (!memoized && batchClosed) return neverResolve<Response>();
@@ -600,7 +636,10 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
     ai: {
       infer<T>(id: string, opts: { run: () => T | Promise<T> }) {
-        return stepTools.run(id, (bound: typeof opts) => bound.run(), opts);
+        const saved = legacyIds && hasMemoized(legacyKey(id, seenCounts.get(id) ?? 0));
+        const result = stepTools.run(id, (bound: typeof opts) => bound.run(), opts);
+        // v0.4.2 wrapped infer in an async method, adding a promise adoption turn.
+        return saved ? (async () => result)() : result;
       },
       async wrap<T>(
         id: string,

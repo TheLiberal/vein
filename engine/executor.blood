@@ -44,7 +44,7 @@ pub fn build_execution_payload(run: RunRecord, prod_mode: bool) -> str {
     } else {
         "dev"
     }
-    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"replay_count\":${run.replay_count},\"env\":${json_quote(ctx_env)},\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
+    "{\"event\":${run.event_json},\"events\":${run.events_json},\"steps\":$steps_str,\"ctx\":{\"fn_id\":${json_quote(run.fn_id)},\"run_id\":${json_quote(run.id)},\"attempt\":${run.attempt},\"max_attempts\":${run.max_attempts},\"replay_count\":${run.replay_count},\"legacy_step_ids\":${run.legacy_step_ids},\"env\":${json_quote(ctx_env)},\"disable_immediate_execution\":false,\"stack\":{\"stack\":[],\"current\":0}}}"
 }
 
 /// Append `?fnId=...&stepId=step` (or `&fnId=...` if query exists) to `app_url`.

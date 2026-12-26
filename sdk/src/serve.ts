@@ -318,6 +318,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         attempt?: number;
         max_attempts?: number;
         replay_count?: number;
+        legacy_step_ids?: boolean;
       };
     };
     try {
@@ -367,6 +368,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       appId: client.id,
       runId,
       replayCount,
+      legacyStepIds: body.ctx?.legacy_step_ids === true,
     });
     const step = stepTurn.step;
 
