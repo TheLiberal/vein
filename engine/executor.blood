@@ -161,7 +161,7 @@ priv enum StepOpcode {
     Step { id: str, data: str },
     Sleep { id: str, wake: i64 },
     Wait { id: str, event: str, condition: str, expires: i64 },
-    Invoke { id: str, target: str, data: str },
+    Invoke { id: str, target: str, payload: std.json.Value },
     StepError(str),
     Unknown(str),
     Malformed(str),
@@ -219,11 +219,7 @@ priv fn parse_opcode(obj: std.json.Value, now: i64) -> StepOpcode {
             let target = op_string(opts, "function_id")
             if target.is_empty() { return .Malformed("missing function_id") }
             let payload = opts.get("payload") ?? std.json.Value.Null
-            let data = match payload.get_view("data") {
-                .Some(v) => { let value = v.to_owned(); "$value" }
-                .None => "{}"
-            }
-            .Invoke { id, target, data }
+            .Invoke { id, target, payload }
         }
         _ => .Unknown(kind)
     }
@@ -299,7 +295,7 @@ pub fn apply_run_response(
         return match control {
             .Some(.Sleep { id, wake }) => (try st.sleep_run_with_steps(run.id, run.claim_gen, steps, id, wake)).is_ok()
             .Some(.Wait { id, event, condition, expires }) => (try st.wait_for_event_with_steps(run.id, run.claim_gen, steps, id, event, condition, expires, finish_ms)).is_ok()
-            .Some(.Invoke { id, target, data }) => (try st.invoke_child_with_steps(run.id, run.claim_gen, steps, id, target, data, finish_ms)).is_ok()
+            .Some(.Invoke { id, target, payload }) => (try st.invoke_child_with_steps(run.id, run.claim_gen, steps, id, target, payload, finish_ms)).is_ok()
             _ => (try st.save_steps_and_requeue(run.id, run.claim_gen, steps, finish_ms)).is_ok()
         }
     }

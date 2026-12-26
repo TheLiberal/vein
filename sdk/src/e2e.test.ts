@@ -100,6 +100,7 @@ const childFn = vein.createFunction(
   async ({ event, step }) => {
     const res = await step.run("compute", async () => ({
       greeting: `hello ${event.data.who}`,
+      user: event.user, version: event.v,
     }));
     return res;
   }
@@ -112,8 +113,9 @@ const parentInvokeFn = vein.createFunction(
     const childResult = await step.invoke("call-child", {
       function: childFn,
       data: { who: event.data.who },
+      user: { id: "operator" }, v: "v2",
     });
-    return { parentSaw: childResult.greeting };
+    return { parentSaw: childResult.greeting, user: childResult.user, version: childResult.version };
   }
 );
 
@@ -341,7 +343,7 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
       );
     });
 
-    expect(parentRun.output).toEqual({ parentSaw: "hello Blood" });
+    expect(parentRun.output).toEqual({ parentSaw: "hello Blood", user: { id: "operator" }, version: "v2" });
   });
 
   test("step.waitForEvent suspends and wakes on matching CEL event", async () => {

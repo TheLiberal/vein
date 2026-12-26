@@ -2610,7 +2610,7 @@ pub fn Store.wait_for_event_with_steps(mut s: Store, run_id: str, claim_gen: i64
 }
 
 /// Enqueue a child function run for `step.invoke` (within the parent's env) and suspend the parent until completion, guarded by `claim_gen`.
-pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen: i64, cur_steps_json: str, step_id: str, target_fn_id: str, data_json: str, ts_now: i64) -> bool
+pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen: i64, cur_steps_json: str, step_id: str, target_fn_id: str, payload: std.json.Value, ts_now: i64) -> bool
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { bsqlite.Error }
 {
@@ -2645,7 +2645,10 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
 
     let (start_ms, finish_ms) = run_timeouts(cell_str(frs, 0, 5))
     let ev_id = new_id()
-    let ev_json = "{\"id\":${json_quote(ev_id.clone())},\"name\":\"inngest/function.invoked\",\"data\":$data_json,\"ts\":$ts_now}"
+    let data_json = match payload.get_view("data") { .Some(v) => { let data = v.to_owned(); "$data" }, .None => "{}" }
+    let user_json = match payload.get_view("user") { .Some(v) => { let user = v.to_owned(); ",\"user\":$user" }, .None => "" }
+    let version_json = match payload.get_view("v") { .Some(v) => { let version = v.to_owned(); ",\"v\":$version" }, .None => "" }
+    let ev_json = "{\"id\":${json_quote(ev_id.clone())},\"name\":\"inngest/function.invoked\",\"data\":$data_json$user_json$version_json,\"ts\":$ts_now}"
     let ev_val = try { std.json.decode<std.json.Value>(ev_json.clone())? } catch { _ => std.json.Value.Null }
     let child_conc_key = compute_concurrency_key(child_conc_json, ev_val)
     let rp: Vec<bsqlite.OwnedVal> = [

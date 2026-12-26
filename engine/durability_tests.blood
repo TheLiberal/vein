@@ -109,7 +109,7 @@ test "child result, cancellation and finish timeout preserve parent steps and cl
             let root = st.claim_due_runs(1000, 1)?
             assert root.len() == 1
             let id = root[0].id.clone()
-            assert st.invoke_child_with_steps(id, root[0].claim_gen, r#"{"saved":42}"#, "call", "child", "{}", 1010)?
+            assert st.invoke_child_with_steps(id, root[0].claim_gen, r#"{"saved":42}"#, "call", "child", std.json.Value.Null, 1010)?
             let child = st.claim_due_runs(1020, 1)?
             assert child.len() == 1
             let run = child[0].clone()
