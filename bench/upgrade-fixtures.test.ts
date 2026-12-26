@@ -11,7 +11,7 @@ test("v0.4.2 migration preserves history and resumes pending runs", async () => 
   const calls: string[] = [];
   let repeated = 0;
   let requests = 0;
-  let fetches = 0;
+  const sends: string[] = [];
   let fetchUrl = "";
   const fresh: string[] = [];
   const client = new Inngest({ id: "app", isDev: true });
@@ -60,22 +60,17 @@ test("v0.4.2 migration preserves history and resumes pending runs", async () => 
           });
         })(),
       ]);
-      // v0.4.2 HTTP fetch was live I/O. Its cached response must not overtake
-      // an arbitrarily long chain of already completed steps.
-      await step.fetch(fetchUrl);
-      const sent = await Promise.all([
-        (async () => {
-          for (let i = 0; i < 12; i++) await step.run("prior-" + i, () => ++repeated);
-          return step.run("send", () => ++repeated);
-        })(),
-        (async () => {
-          await step.fetch(fetchUrl);
-          return step.run("send", () => {
-            fresh.push(id + "-send");
-            return "B";
-          });
-        })(),
-      ]);
+      // A saved "send" first. Register B first, but finish its HTTP request
+      // last. Replaying both responses in registration order would resend A.
+      const sent = await Promise.all(["B", "A"].map(async branch => {
+        if (branch === "B") await step.fetch(fetchUrl + "?slow");
+        else if (id === "running") await step.fetch(fetchUrl);
+        else for (let i = 0; i < 12; i++) await step.run("prior-" + i, () => ++repeated);
+        return step.run("send", () => {
+          sends.push(id + branch);
+          return branch;
+        });
+      }));
       // v0.4.2 resumed memoized controls and ordinary steps in registration order.
       const amounts = await Promise.all([
         (async () => {
@@ -128,9 +123,9 @@ test("v0.4.2 migration preserves history and resumes pending runs", async () => 
   const handler = serve({ client, functions: [job] });
   const app = Bun.serve({
     hostname: "127.0.0.1", port: 0,
-    fetch(req) {
+    async fetch(req) {
       if (new URL(req.url).pathname !== "/probe") return handler.fetch(req);
-      fetches++;
+      if (new URL(req.url).searchParams.has("slow")) await Bun.sleep(60);
       return new Response("OK");
     },
   });
@@ -209,9 +204,9 @@ test("v0.4.2 migration preserves history and resumes pending runs", async () => 
     expect(approval.ok).toBe(true);
     await until(() => db!.query("SELECT id FROM runs WHERE status='COMPLETED'").all().length === 6);
     expect(repeated).toBe(0);
-    expect(fetches).toBe(5);
+    expect(sends).toEqual(["runningB"]);
     expect(requests).toBe(1);
-    expect(fresh.sort()).toEqual(["failedA", "literal", "queuedA", "queuedB", "running", "running-deliver", "running-send"]);
+    expect(fresh.sort()).toEqual(["failedA", "literal", "queuedA", "queuedB", "running", "running-deliver"]);
     expect([...new Set(calls)].sort()).toEqual(["failed", "queued", "running", "sleeping", "waiting"]);
     expect(db.query("SELECT * FROM event_waiters").all()).toEqual([]);
     const rows = db.query("SELECT id, output_json, error_json FROM runs ORDER BY id").values();
@@ -220,8 +215,8 @@ test("v0.4.2 migration preserves history and resumes pending runs", async () => 
       "original",
       { id: "failed", saved: 17, literal: 91, status: 200, results: ["A", "B"] },
       { id: "queued", saved: 42, results: ["A", "B"] },
-      { id: "running", amounts: [10, 25, 30], sent: ["A", "B"], delivered: ["A", "B"] },
-      { id: "sleeping", amounts: [10, 20, 30], sent: ["A", "B"], delivered: ["A", "B"] },
+      { id: "running", amounts: [10, 25, 30], sent: ["B", "A"], delivered: ["A", "B"] },
+      { id: "sleeping", amounts: [10, 20, 30], sent: ["B", "A"], delivered: ["A", "B"] },
       { id: "waiting", failedStep: "charge", approved: true, prior: 7, reserved: 33, child: "preserved", check: { error: null }, value: 42,
         failures: [["Step failed", "boom"], ["legacy", { message: "legacy" }], ["Step failed", { code: "DUPLICATE" }], ["404", { message: 404 }]] },
     ]);

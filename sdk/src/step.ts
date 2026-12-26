@@ -402,15 +402,12 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
   // v0.4.2 returned saved results directly from async step methods. Adding a
   // promise turn here can swap occurrence numbers across parallel branches.
-  function replayData(id: string, fromFetch = false) {
+  function replayData(id: string) {
     if (legacyIds?.has(id) && !codec) return unwrapMemoized(id);
     const read = () => {
       const data = unwrapMemoized(id);
       return codec ? codec.decode(id, data) : data;
     };
-    // v0.4.2 HTTP fetch awaited real I/O. Let inline legacy continuations claim
-    // their saved IDs first, even when this response is now cached.
-    if (legacyIds && fromFetch) return replay(() => yieldToEventLoop().then(read));
     return replay(read);
   }
 
@@ -617,17 +614,14 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       // A nested durable step would wait for its own parent to flush.
       if (activeStep.getStore() === ctx) return globalThis.fetch(input, init);
       if (disposed) return neverResolve<Response>();
-      // Inline data is self-contained and can resolve before sibling steps.
-      // Keep the original runtime's timing for migrated functions.
-      if (legacyIds) {
-        const url = input instanceof Request ? input.url : String(input);
-        if (/^data:/i.test(url.trimStart())) return globalThis.fetch(input, init);
-      }
+      // v0.4.2 fetched on every replay. Caching would resume parallel
+      // requests in registration order and could reassign saved step IDs.
+      if (legacyIds) return globalThis.fetch(input, init);
       const id = `__vein:fetch:${fetchCount++}`;
       const memoized = hasMemoized(id);
       if (!memoized && batchClosed) return neverResolve<Response>();
       const request = memoized ? undefined : snapshot(() => captureFetch(input, init));
-      const saved = !request ? await replayData(id, true) : await executeRun(id, "fetch", async () => {
+      const saved = !request ? await replayData(id) : await executeRun(id, "fetch", async () => {
         const response = await globalThis.fetch(...request());
         const body = response.body === null ? null : Array.from(new Uint8Array(await response.arrayBuffer()));
         return { status: response.status, statusText: response.statusText,
