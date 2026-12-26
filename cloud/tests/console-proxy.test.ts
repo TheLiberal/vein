@@ -15,7 +15,7 @@ const session = uuid();
 let leased = true;
 beforeAll(async () => {
   const db = await local();
-  await db.query("insert into accounts values('one',2900),('two',0)");
+  await db.query("insert into accounts values('one',5800),('two',0)");
   teams = new Teams(
     new Auth(db, uuid(), { origin: "https://app.vein.run" }),
     new Map([
@@ -529,4 +529,25 @@ test("tenant console enforces live workspace roles, IP policy and actor-bound pr
   }
   await auth.handle("/auth/logout", {}, token);
   await expect(call("runs")).rejects.toMatchObject({ status: 401 });
+});
+
+test("expired and archived environments stop console traffic before host policy refresh", async () => {
+  const db = service.db;
+  const { tenant: workspace } = await service.provision("one", "workspace", uuid());
+  const send = (async () => Response.json({})) as unknown as typeof fetch;
+  await db.query(
+    `insert into environments(cell,workspace,kind,branch,concurrency,per_minute,revision,expires)
+     values($1,$2,'preview','test',1,1,$3,now()-interval '1 minute')`,
+    [tenant, workspace, uuid()],
+  );
+  try {
+    await expect(proxy("runs", {}, send)).rejects.toMatchObject({ status: 404 });
+    await db.query(
+      "update environments set archived=now(),expires=now()+interval '1 day' where cell=$1",
+      [tenant],
+    );
+    await expect(proxy("runs", {}, send)).rejects.toMatchObject({ status: 404 });
+  } finally {
+    await db.query("delete from environments where cell=$1", [tenant]);
+  }
 });

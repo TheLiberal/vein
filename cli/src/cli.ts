@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { cloudOrigin, isCloud, login, pinCloudSession, pull } from "./cloud.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
@@ -104,6 +105,9 @@ function printHelp() {
   Usage:
     vein dev [--port 8288] [--db vein.db] [--app http://localhost:3000/api/inngest]
     vein start [--port 8288] [--db /data/vein.db] (requires VEIN_SIGNING_KEY)
+    vein runs|inspect|mcp --snapshot FILE           Inspect an offline copy (Node 22.13+)
+    vein login                                      Save Cloud token and tenant from environment
+    vein pull --out FILE                            Download an owner snapshot
     vein mcp [--url http://127.0.0.1:8288]         Start MCP stdio server for AI agents
     vein status [--url URL]                         Show engine health & run metrics
     vein sync <appUrl> [--url URL]                  Pull-sync an app endpoint
@@ -129,7 +133,31 @@ async function main() {
     return;
   }
 
+  if (args.some(arg => arg.startsWith("--snapshot=")) ||
+      (args.includes("--snapshot") && !["runs", "inspect", "mcp"].includes(cmd!)))
+    throw Error("Use --snapshot FILE only with runs, inspect or mcp");
+  if (cmd === "login" || cmd === "pull") {
+    const target = getFlag(args, "--url", cloudOrigin())!;
+    if (cmd === "login") return login(target);
+    const out = getFlag(args, "--out");
+    if (!out) throw Error("Expected --out FILE");
+    return pull(target, out);
+  }
+
+  const snapshot = ["runs", "inspect", "mcp"].includes(cmd) && getFlag(args, "--snapshot");
+  if (snapshot) {
+    if (args.includes("--url")) throw Error("Choose either --snapshot or --url");
+    if (cmd === "mcp") return runMcpStdioServer("snapshot:", snapshot);
+    const { inspectSnapshot } = await import("./snapshot.js");
+    if (cmd === "inspect" && (!args[1] || args[1].startsWith("--"))) throw Error("Missing run ID");
+    console.log(JSON.stringify(inspectSnapshot(snapshot, {
+      runId: cmd === "inspect" ? args[1] : undefined, limit: getFlag(args, "--limit"), cursor: getFlag(args, "--cursor"),
+      functionId: getFlag(args, "--fn"), status: getFlag(args, "--status"), env: getFlag(args, "--env"),
+    }), null, 2));
+    return;
+  }
   if (cmd === "mcp") {
+    pinCloudSession(baseUrl);
     await runMcpStdioServer(baseUrl);
     return;
   }
@@ -211,7 +239,7 @@ async function main() {
   }
   if (cmd === "send") {
     const data = args[2] && !args[2].startsWith("--") ? JSON.parse(args[2]) : {};
-    const key = process.env.VEIN_EVENT_KEY || process.env.INNGEST_EVENT_KEY || "cli";
+    const key = isCloud(baseUrl) ? "cloud" : process.env.VEIN_EVENT_KEY || process.env.INNGEST_EVENT_KEY || "cli";
     const env = getFlag(args, "--env");
     if (env && (!/^[!-~](?:[ -~]*[!-~])?$/.test(env) || env === "." || env === "..")) {
       throw new Error("Invalid environment");

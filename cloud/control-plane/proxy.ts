@@ -124,6 +124,8 @@ export async function tenantProxy(
     `select e.host,p.epoch,l.session,l.ready from tenants t
  join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch)
  left join leases l using(tenant,epoch) where t.owner=$1 and t.id=$2 and t.reservation='captured'
+ and not exists(select 1 from environments v where v.cell=t.id
+   and (v.archived is not null or v.expires<=clock_timestamp()))
  and not exists(select 1 from recovery r where r.tenant=t.id and r.epoch=p.epoch)`,
     [owner, id],
   );

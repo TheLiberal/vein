@@ -7,7 +7,7 @@ description: Complete reference for @vein-dev/cli commands, SHA-256 auto-binary 
 
 ## Installing & Auto-Binary Verification
 
-This reference describes the repository CLI (0.4.2). The npm 0.4.0 CLI needs an existing engine via `VEIN_BIN` and has a smaller tool set. For all 19 tools and automatic binary verification, build from the repository root with Bun:
+This reference describes the repository CLI (0.5.0). The npm 0.4.0 CLI needs an existing engine via `VEIN_BIN` and has a smaller tool set. For all 19 tools and automatic binary verification, build from the repository root with Bun:
 
 ```bash
 (cd cli && bun install --frozen-lockfile && bun run build)
@@ -37,6 +37,9 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 |---|---|
 | `vein dev [--port 8288] [--db .vein-dev.db] [--app URL]` | Start local dev Blood engine (`--sync-mode normal`) and Inspector UI |
 | `vein start [--port 8288] [--db vein.db]` | Start production Blood engine with `--prod --sync-mode full`. Set `VEIN_SIGNING_KEY` or `INNGEST_SIGNING_KEY` in the environment. Configure `VEIN_ADMIN_TOKEN` and `VEIN_EVENT_KEY` for admin and event access. |
+| `vein login` | Save the Cloud token and tenant from the environment |
+| `vein pull --out FILE` | Download a verified SQLite snapshot as a tenant owner |
+| `vein runs --snapshot FILE`, `vein inspect RUN_ID --snapshot FILE`, `vein mcp --snapshot FILE` | Inspect a local snapshot without starting workers |
 | `vein mcp [--url http://127.0.0.1:8288]` | Start the 19-tool MCP JSON-RPC 2.0 stdio server |
 | `vein status [--url URL]` | Print live `/health` JSON counters (`apps`, `functions`, `events`, `runs`) |
 | `vein sync <appUrl> [--url URL]` | Pull-sync an app's `/api/inngest` endpoint (`POST /api/v1/apps/sync`) |
@@ -53,6 +56,29 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 ---
 
 Before running `vein start` in production, point `VEIN_BIN` at the source-built engine. GitHub v0.4.2 can leave routes open if credentials are missing. Set `VEIN_PROD=true` and supply distinct random values for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY` and `VEIN_ADMIN_TOKEN` through your secret manager. Full synchronization alone leaves the default admin and event routes unauthenticated. Use the environment for the signing key. An explicit `--signing-key` is visible in the CLI process arguments.
+
+## Cloud targets and SQLite snapshots
+
+The following commands require a deployment with the Cloud management route enabled. Public routing at `api.vein.run` is pending integration.
+
+Set `VEIN_CLOUD_TOKEN` and `VEIN_TENANT_ID` together through your secret manager. Both environment variables take precedence over a saved login. To persist them on a private POSIX machine, run `vein login`. It saves the token, tenant ID and origin in `~/.config/vein/credentials.json` with mode `0600`. It does not validate the token remotely. Delete the file to remove the saved login. Restart MCP to change tenants.
+
+```bash
+vein status --url https://api.vein.run
+vein mcp --url https://api.vein.run
+vein pull --out ./vein-prod.db
+vein runs --snapshot ./vein-prod.db
+vein inspect RUN_ID --snapshot ./vein-prod.db
+vein mcp --snapshot ./vein-prod.db
+```
+
+Local commands keep their normal target. For a private Cloud deployment, set `VEIN_CLOUD_URL` to its trusted HTTPS origin and pass the same origin to `--url`. Only loopback development servers may use HTTP. Login and pull default to the configured Cloud origin. Requests use a bearer token and `X-Vein-Tenant-Id`.
+
+The live Cloud server exposes all 19 tools and three resources. Read tokens permit inspection and bulk previews. Write tokens additionally permit mutations. For every Cloud MCP mutation supply either `dryRun: true` or `confirm: true`. Single-operation previews echo validated arguments locally. Bulk previews query the engine for affected runs. Confirmation never overrides server permissions. The tool table below describes the local schemas.
+
+Only owners can download a snapshot. The host checks database identity and integrity after copying committed SQLite state, including WAL changes. The portable copy excludes Cloud recovery metadata, journal receipts, cell fences and live worker claims. Pull verifies SHA-256 before publishing a private file and refuses existing destinations or SQLite sidecars. Keep the copy out of source control. It contains production payloads and handler registrations.
+
+Offline mode requires Node 22.13+ with `node:sqlite`. It exposes **list, search, inspect and diagnose runs** with no network or workers. Starting an engine directly on a production copy can dispatch pending jobs. Use `--snapshot` for inspection.
 
 ## Connecting AI Agents (`vein mcp`)
 
@@ -108,7 +134,7 @@ Before running `vein start` in production, point `VEIN_BIN` at the source-built 
 | 16 | `vein_wait_for_run` | `runId: string`, `timeoutMs?: number` | Wait for a terminal state and read the trace (default timeout 15 seconds). |
 | 17 | `vein_trigger_and_wait` | `name: string`, `data?: object`, `id?: string`, `env?: string`, `timeoutMs?: number` | Send an event and wait for matching runs. |
 | 18 | `vein_cancel_function` | `functionId: string`, `env?: string` | Cancel active runs for one function in the selected environment (default `prod`). |
-| 19 | `vein_diagnose_run` | `runId: string` | Summarize failure, attempts, output, step metadata, and replay guidance. |
+| 19 | `vein_diagnose_run` | `runId: string` | Report root cause, failing step when identifiable, queue or wait blockers, and next steps. Unknown blockers remain explicit. |
 
 Set `VEIN_ADMIN_TOKEN` for protected endpoints and `VEIN_EVENT_KEY` for event delivery. Bulk execution uses `/v1/bulk/*` and previews use `/v1/preview/*`. These routes and filtered pagination require a matching engine build. When testing from source, set `VEIN_BIN` to the freshly built engine. Older releases such as v0.4.2 lack these routes and will return an error.
 

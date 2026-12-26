@@ -261,7 +261,7 @@ import { serve } from "inngest/next";</pre>
       <div class="split">
         <div>
           <h2>Run it from your terminal, or let your agent</h2>
-          <p class="quiet">The <a href="https://github.com/TheLiberal/vein#quick-start-zero-blood-install-required">repository CLI (0.4.2)</a> auto-downloads the verified engine binary, traces runs and replays failures. <code>vein mcp</code> gives Claude Code, Cursor or Codex 19 tools. Bulk replay and cancellation require a source-built engine.</p>
+          <p class="quiet">The <a href="https://github.com/TheLiberal/vein#quick-start-zero-blood-install-required">repository CLI (0.5.0)</a> auto-downloads the verified engine binary, traces runs and replays failures. <code>vein mcp</code> gives Claude Code, Cursor or Codex 19 tools. Bulk replay and cancellation require a source-built engine.</p>
         </div>
         <div class="code glass" tabindex="0" role="region" aria-label="Vein CLI commands">
 <pre><span class="quiet"># from the Vein checkout after building the CLI</span>
@@ -280,6 +280,7 @@ node cli/dist/cli.js mcp --url http://127.0.0.1:8288</pre>
         </div>
       </div>
       <p class="quiet">The <a href="https://github.com/TheLiberal/vein/blob/main/docs-site/content/docs/cli-and-mcp.mdx">MCP reference</a> covers all 19 tools and the three JSON resources for engine status, registered functions and recent failures. Browse 25 compact functions at a time and send events to a specific environment. Trigger-and-wait reports unmatched event names early.</p>
+      <p class="quiet">On Cloud deployments with management routing enabled, use <code>vein mcp --url https://api.vein.run</code> with a scoped token and tenant ID. Public routing is pending integration. Owners can download a SQLite copy with <code>vein pull --out ./vein-prod.db</code> and inspect runs offline with <code>vein mcp --snapshot ./vein-prod.db</code>.</p>
       <h3 class="apps-title">Example apps</h3>
       <ul class="apps">
         <li><a href="https://github.com/TheLiberal/vein/tree/main/examples/ai-research-pipeline">AI research pipeline</a><span class="quiet">Fans out research steps and saves each result, so a retry never repeats a finished LLM call.</span></li>

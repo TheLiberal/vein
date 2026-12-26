@@ -8,6 +8,8 @@ import type { Query } from "./db";
 
 const routes = {
   owner: [
+    "/environments",
+    "/sources",
     "/signing-key",
     "/sync",
     "/team/role",

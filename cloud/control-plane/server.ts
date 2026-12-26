@@ -1,4 +1,6 @@
 import { tenantProxy } from "./proxy";
+import { Environments } from "./envs";
+import { Sources } from "./webhooks";
 import { Auth, config, cleanup } from "./auth";
 import { Teams, clientIP } from "./teams";
 import { audit } from "./audit";
@@ -103,6 +105,27 @@ function billing() {
   }));
 }
 if (dev) await db.query("insert into accounts values('studio',5800)");
+async function invalidate(tenant: string, version: number) {
+  if (dev) return;
+  const res = await fetch("https://api.vein.run/invalidate", {
+    method: "POST",
+    headers: { authorization: "Bearer " + edge },
+    body: JSON.stringify({ tenant, version }),
+    signal: AbortSignal.timeout(3000),
+    redirect: "error",
+  });
+  requireThat(res.ok, 503);
+}
+const environments = new Environments(service, fetch, invalidate);
+const sources = new Sources(environments);
+if (!dev)
+  setInterval(
+    () =>
+      environments
+        .tick()
+        .catch(() => console.error("Environment reconciliation failed")),
+    15000,
+  );
 const projecting = new Set<string>();
 const json = Response.json;
 async function api(req: Request, ip?: string) {
@@ -130,6 +153,14 @@ async function api(req: Request, ip?: string) {
   if (req.method === "GET" && path === "/healthz") return json({});
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
   requireThat(req.method === "POST", 405);
+  if (!dev && path.startsWith("/wh/")) {
+    await sources.receive(path.slice(4), req);
+    return json({}, { status: 202 });
+  }
+  if (!dev && path.startsWith("/deploy/")) {
+    await environments.deploy(path.slice(8), req);
+    return json({}, { status: 202 });
+  }
   if (path === "/stripe" && !dev) {
     await (
       await billing()
@@ -164,10 +195,12 @@ async function api(req: Request, ip?: string) {
     path === "/grant-check" &&
     hash === (await digest(retirementToken))
   ) {
+    requireThat(!environments.draining.has(b.id), 409);
     await quorum.verify(b.id, b.epoch, b.host, b.session);
     return json({});
   }
   if (quorum && path === "/renew" && machines.has(hash)) {
+    requireThat(!environments.draining.has(b.id), 409);
     await quorum.renew(b.id, b.epoch, machines.get(hash)!, b.session);
     if (!projecting.has(b.id)) {
       projecting.add(b.id);
@@ -266,12 +299,7 @@ async function api(req: Request, ip?: string) {
     return json({});
   }
   if (host && path === "/assignments")
-    return json(
-      await db.query(
-        "select p.tenant,p.epoch,r.staged_digest,t.credential_version from cell_placement p join tenants t on t.id=p.tenant join epochs e using(tenant,epoch) left join recovery r on r.tenant=p.tenant and r.epoch=p.epoch-1 where e.host=$1 and not exists(select 1 from recovery old where old.tenant=p.tenant and old.epoch=p.epoch)",
-        [host],
-      ),
-    );
+    return json(await environments.assignments(host));
   if (host && path === "/bootstrap") {
     await service.bootstrap(b.id, b.session, host);
     return json({});
@@ -295,6 +323,10 @@ async function api(req: Request, ip?: string) {
     ip,
   );
   switch (path) {
+    case "/environments":
+      return json(await environments.manage(owner, b, actor));
+    case "/sources":
+      return json(await sources.manage(owner, b, actor));
     case "/ingest": {
       requireThat(!dev && Array.isArray(b.events) && b.events.length > 0, 400);
       const [key] = await db.query(
@@ -396,18 +428,7 @@ async function api(req: Request, ip?: string) {
         owner,
         b.id,
         b.keyId,
-        async (version) => {
-          if (!dev) {
-            const res = await fetch("https://api.vein.run/invalidate", {
-              method: "POST",
-              headers: { authorization: "Bearer " + edge },
-              body: JSON.stringify({ tenant: b.id, version }),
-              signal: AbortSignal.timeout(3000),
-              redirect: "error",
-            });
-            requireThat(res.ok, 503);
-          }
-        },
+        (version) => invalidate(b.id, version),
         actor,
       );
       return json(result);
