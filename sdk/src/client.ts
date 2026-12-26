@@ -1,4 +1,4 @@
-import { _currentAsyncCtx, outsideHandler } from "./experimental.js";
+import { _currentAsyncCtx, outsideHandler } from "./async-scope.js";
 import { wireEvents } from "./inputs.js";
 import { initializeMiddleware } from "./middleware.js";
 import { SDK_HEADER } from "./version.js";

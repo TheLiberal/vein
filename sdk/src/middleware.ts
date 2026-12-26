@@ -1,4 +1,4 @@
-import { outsideHandler } from "./experimental.js";
+import { outsideHandler } from "./async-scope.js";
 import type { Logger, MiddlewareInitArgs, MiddlewareOptions, MiddlewareRegisterReturn } from "./types.js";
 
 export class InngestMiddleware<
