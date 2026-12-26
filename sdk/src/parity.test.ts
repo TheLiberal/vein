@@ -1834,3 +1834,48 @@ test("invalid wait and invoke targets fail before writes, pending controls or re
     }
   }
 });
+
+test("invalid invocation timeouts fail before a pending sleep or parallel write", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  let writes = 0;
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+    Promise.all([
+      step.run("write", () => ++writes),
+      step.sleep("pending", "7d"),
+      step.invoke("child", { function: "child", timeout: "oops" as any }),
+    ]));
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  expect(res.status).toBe(400);
+  expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+  const out = await new TestEngine({ function: fn }).execute();
+  expect(out.error).toBeInstanceOf(NonRetriableError);
+  expect(out.turns).toBe(1);
+  expect(out.sleeps).toHaveLength(0);
+  expect(writes).toBe(0);
+});
+
+test("invocation options and target method are read once before dispatch", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  let targets = 0, methods = 0, orders = 0, users = 0, versions = 0, delays = 0;
+  const target = {
+    suffix: "child",
+    get id() {
+      methods++;
+      return function(this: { suffix: string }, app: string) { return app + "-" + this.suffix; };
+    },
+  };
+  const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+    step.invoke("child", {
+      get function() { targets++; return target; },
+      get data() { return { order: ++orders }; },
+      get user() { return { id: ++users }; },
+      get v() { return String(++versions); },
+      get timeout() { return ++delays === 1 ? "15m" as const : "0s" as const; },
+    }));
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+  expect(res.status).toBe(206);
+  expect((await res.json())[0].opts).toEqual({
+    function_id: "app-child", timeout: "15m", payload: { data: { order: 1 }, user: { id: 1 }, v: "1" },
+  });
+  expect([targets, methods, orders, users, versions, delays]).toEqual([1, 1, 1, 1, 1, 1]);
+});

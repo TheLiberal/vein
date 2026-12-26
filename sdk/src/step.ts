@@ -546,28 +546,31 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const id = nextId(rawId);
       if (codec) throw new NonRetriableError("Encrypted step.invoke is unsupported");
       const targetFn = opts?.function as any;
+      const resolveId = targetFn?.id;
       const fnId =
         typeof targetFn === "string"
           ? targetFn
-          : typeof targetFn?.id === "function"
-            ? targetFn.id(ctx.appId)
+          : typeof resolveId === "function"
+            ? resolveId.call(targetFn, ctx.appId)
             : targetFn?.opts?.id;
       requireNonBlank(fnId, "Invoked function ID");
       if (hasMemoized(id)) return resumeControl(() => replayData(id));
 
+      // Validate before deferring to a sibling control. Only serialize the
+      // payload when this invocation is actually going to be dispatched.
+      const timeoutValue = opts.timeout;
+      if (timeoutValue !== undefined && typeof timeoutValue !== "string" && typeof timeoutValue !== "number") throw new NonRetriableError("Invocation timeout must be a duration");
+      const timeout = timeoutValue === undefined ? undefined : durationToString(timeoutValue);
       if (managed && (batchClosed || pendingControl)) return neverResolve<never>();
+      const { data = {}, user, v } = opts;
       control({
         op: "InvokeFunction",
         id,
         name,
         opts: {
           function_id: fnId,
-          payload: JSON.parse(JSON.stringify({
-            data: opts.data === undefined ? {} : opts.data,
-            ...(opts.user ? { user: opts.user } : {}),
-            ...(opts.v ? { v: opts.v } : {}),
-          })),
-          ...(opts.timeout !== undefined ? { timeout: durationToString(opts.timeout) } : {}),
+          payload: JSON.parse(JSON.stringify({ data, user, v })),
+          ...(timeout !== undefined ? { timeout } : {}),
         },
       });
       return neverResolve<any>();
