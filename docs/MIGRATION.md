@@ -42,7 +42,7 @@ test -x "$VEIN_BIN" || exit 1
 export VEIN_PROD=true
 export VEIN_SIGNING_KEY="${INNGEST_SIGNING_KEY:?Set the signing key}"
 export VEIN_EVENT_KEY="${INNGEST_EVENT_KEY:?Set the event key}"
-export VEIN_ADMIN_TOKEN="${VEIN_ADMIN_TOKEN:?Set the admin token}"
+export VEIN_ADMIN_TOKEN="${VEIN_ADMIN_TOKEN:?Set a separate admin bearer token}"
 node cli/dist/cli.js start --port 8288 --db /var/lib/vein/vein.db
 ```
 

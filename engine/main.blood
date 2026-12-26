@@ -3,6 +3,12 @@ namespace vein
 // Vein Durable Execution Engine — HTTP API + Background Scheduler & Worker Pool.
 // Zero-GC native Blood binary with embedded WAL SQLite (`bsqlite`).
 
+priv const R_PREVIEW_CANCEL: u32 = 28
+priv const R_PREVIEW_REPLAY: u32 = 29
+priv const R_PREVIEW_DELETE: u32 = 30
+priv const R_SCOPED_CANCEL: u32 = 31
+priv const R_SCOPED_REPLAY: u32 = 32
+priv const R_SCOPED_DELETE: u32 = 33
 priv const R_UI: u32 = 1
 priv const R_HEALTH: u32 = 2
 priv const R_HEALTHZ: u32 = 16
@@ -21,8 +27,8 @@ priv const R_CANCEL_RUN: u32 = 11
 priv const R_REPLAY_RUN: u32 = 12
 priv const R_REPLAY_FAILED: u32 = 20
 priv const R_BULK_CANCEL: u32 = 21
-priv const R_SCOPED_REPLAY_FAILED: u32 = 28
-priv const R_SCOPED_BULK_CANCEL: u32 = 29
+priv const R_SCOPED_REPLAY_FAILED: u32 = 34
+priv const R_SCOPED_BULK_CANCEL: u32 = 35
 priv const R_DELETE_ENV: u32 = 22
 priv const R_SEARCH_RUNS: u32 = 23
 priv const R_CONNECT_POLL: u32 = 24
@@ -384,6 +390,13 @@ priv layer VeinApp(
         b.add(.Post, "/v1/runs/{id}/replay", R_REPLAY_RUN)?
         b.add(.Post, "/v1/runs/replay-failed", R_REPLAY_FAILED)?
         b.add(.Post, "/v1/runs/cancel-fn", R_BULK_CANCEL)?
+        // New clients only execute bulk actions on routes that support env scoping.
+        b.add(.Post, "/v1/bulk/cancel-fn", R_SCOPED_CANCEL)?
+        b.add(.Post, "/v1/bulk/replay-failed", R_SCOPED_REPLAY)?
+        b.add(.Post, "/v1/bulk/delete-env", R_SCOPED_DELETE)?
+        b.add(.Post, "/v1/preview/cancel-fn", R_PREVIEW_CANCEL)?
+        b.add(.Post, "/v1/preview/replay-failed", R_PREVIEW_REPLAY)?
+        b.add(.Post, "/v1/preview/delete-env", R_PREVIEW_DELETE)?
         // Distinct paths let clients fail closed on releases that ignore the environment.
         b.add(.Post, "/v1/scoped/runs/replay-failed", R_SCOPED_REPLAY_FAILED)?
         b.add(.Post, "/v1/scoped/runs/cancel-fn", R_SCOPED_BULK_CANCEL)?
@@ -399,6 +412,11 @@ priv layer VeinApp(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        let route_id = match req.route_id {
+            R_SCOPED_CANCEL | R_SCOPED_BULK_CANCEL => R_BULK_CANCEL
+            R_SCOPED_REPLAY | R_SCOPED_REPLAY_FAILED => R_REPLAY_FAILED
+            _ => req.route_id
+        }
         // Enforce monotonic lease TTL deadline immediately on ingress too
         let _ = cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant)
         let cur_state = std.sync.Shared.with(cell_state, { a => a.load(std.sync.Ordering.Acquire) })
@@ -407,7 +425,7 @@ priv layer VeinApp(
                 fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, 0u64, "Retrying persisted fence write")
             }
             let obs = std.sync.Shared.with(observed_epoch, { a => a.load(std.sync.Ordering.Acquire) })
-            if req.route_id == R_HEALTHZ {
+            if route_id == R_HEALTHZ {
                 return with_epoch_header(
                     move json_response(200u16, "{\"status\":\"fenced\",\"fenced\":true,\"localEpoch\":$cell_epoch,\"observedEpoch\":$obs}"),
                     cell_epoch,
@@ -416,13 +434,13 @@ priv layer VeinApp(
             return fenced_response(cell_epoch, observed_epoch)
         }
 
-        let is_probe_or_cors = match req.route_id {
+        let is_probe_or_cors = match route_id {
             R_HEALTH | R_HEALTHZ | R_READYZ | R_CORS_1 | R_CORS_2 | R_CORS_3 => true
             _ => false
         }
-        let is_epoch_exempt = is_probe_or_cors || req.route_id == R_METRICS
-        let is_admin_route = match req.route_id {
-            R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_SCOPED_REPLAY_FAILED | R_SCOPED_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+        let is_epoch_exempt = is_probe_or_cors || route_id == R_METRICS
+        let is_admin_route = match route_id {
+            R_PREVIEW_CANCEL | R_PREVIEW_REPLAY | R_PREVIEW_DELETE | R_SCOPED_DELETE | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
 
@@ -435,7 +453,7 @@ priv layer VeinApp(
                 cell_epoch,
             )
         }
-        if !is_unmatched && req.route_id == R_EVENT_INGEST {
+        if !is_unmatched && route_id == R_EVENT_INGEST {
             if event_key.is_empty() {
                 if prod_mode {
                     return with_epoch_header(move json_response(401u16, "{\"error\":\"Unauthorized: VEIN_EVENT_KEY must be set in --prod mode\",\"status\":401}"), cell_epoch)
@@ -456,7 +474,7 @@ priv layer VeinApp(
                             if req_epoch > cell_epoch {
                                 let auth_configured = !admin_token.is_empty() || !event_key.is_empty() || prod_mode
                                 let auth_verified = (!admin_token.is_empty() && check_admin_auth(req, admin_token.clone(), signing_key.clone(), prod_mode))
-                                    || (req.route_id == R_EVENT_INGEST && !event_key.is_empty() && const_time_eq(req.param(0) ?? "", event_key.clone()))
+                                    || (route_id == R_EVENT_INGEST && !event_key.is_empty() && const_time_eq(req.param(0) ?? "", event_key.clone()))
                                 if !is_probe_or_cors && !is_unmatched && (!auth_configured || auth_verified) {
                                     fence_cell(store_lock, cell_state, observed_epoch, fence_persisted, cell_epoch, req_epoch, "Observed higher epoch $req_epoch > local epoch $cell_epoch")
                                     waker.wake()
@@ -492,13 +510,13 @@ priv layer VeinApp(
             }
         }
         if cur_state == CELL_STATE_STANDBY {
-            if req.route_id == R_HEALTHZ {
+            if route_id == R_HEALTHZ {
                 return with_epoch_header(
                     move json_response(200u16, "{\"status\":\"standby\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
                     cell_epoch,
                 )
             }
-            if req.route_id == R_HEALTH || req.route_id == R_READYZ {
+            if route_id == R_HEALTH || route_id == R_READYZ {
                 return with_epoch_header(
                     move json_response(503u16, "{\"status\":\"standby\",\"fenced\":true,\"localEpoch\":$cell_epoch}"),
                     cell_epoch,
@@ -512,9 +530,16 @@ priv layer VeinApp(
         if http.unmatched_response(req) is .Some(answer) {
             return with_epoch_header(move answer, cell_epoch)
         }
+        // A malformed header also decodes to None. Only a genuinely absent
+        // environment header may fall back to the default scope.
+        if (try http.header(req.rx.view_of(), req.head, "x-inngest-env")) is .Ok(_) {
+            if is_blank_unicode(req.header("x-inngest-env") ?? "") {
+                return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid X-Inngest-Env header\"}"), cell_epoch)
+            }
+        }
         let ts_now = now_ms()
 
-        let resp = match req.route_id {
+        let resp = match route_id {
             R_CORS_1 | R_CORS_2 | R_CORS_3 => {
                 http.Response.text(204u16, "")
                     .with_header("Access-Control-Allow-Origin", "*")
@@ -871,18 +896,47 @@ priv layer VeinApp(
                     .Err(e) => storage_unavailable_response(e)
                 }
             }
-            R_LIST_EVENTS => {
-                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_events_json(100)? }
-                })
-                match res {
-                    .Ok(body) => json_response(200u16, body)
-                    .Err(e) => storage_unavailable_response(e)
+            R_LIST_EVENTS | R_LIST_RUNS | R_SEARCH_RUNS => {
+                let raw = std.text.from_utf8_slice(req.query()) ?? ""
+                let pairs = try { http.parse_query_pairs(raw)? } catch {
+                    _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid query\"}"), cell_epoch)
                 }
-            }
-            R_LIST_RUNS => {
+                let limit: i64 = 100
+                let cursor: i64 = 9223372036854775807
+                let status = ""
+                let function_id = ""
+                let event_id = ""
+                let env = ""
+                let name = ""
+                let search = ""
+                let compact = false
+                for (key, val) in pairs.view_of() {
+                    if key == "limit" { limit = std.num.parse_i64(val.clone()) ?? 0 }
+                    if key == "cursor" { cursor = std.num.parse_i64(val.clone()) ?? 0 }
+                    if key == "status" { status = val.clone() }
+                    if key == "functionId" { function_id = val.clone() }
+                    if key == "eventId" { event_id = val.clone() }
+                    if key == "env" { env = val.clone() }
+                    if key == "name" { name = val.clone() }
+                    if key == "query" { search = val.clone() }
+                    if key == "compact" { compact = val == "true" }
+                }
+                if route_id == R_SEARCH_RUNS {
+                    search = ""
+                    try { std.url.decode_segment(req.param(0) ?? "", mut search)? } catch {
+                        _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid search\"}"), cell_epoch)
+                    }
+                }
+                if limit < 1 || limit > 100 || cursor < 1 {
+                    return with_epoch_header(move json_response(400u16, "{\"error\":\"Expected limit 1-100 and positive cursor\"}"), cell_epoch)
+                }
+                let events = route_id == R_LIST_EVENTS
                 let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_runs_json(100)? }
+                    if events {
+                        try { st.list_events_json(limit, cursor, name.clone(), env.clone(), compact)? }
+                    } else {
+                        try { st.list_runs_json(limit, cursor, status.clone(), function_id.clone(), event_id.clone(), env.clone(), search.clone(), compact)? }
+                    }
                 })
                 match res {
                     .Ok(body) => json_response(200u16, body)
@@ -958,34 +1012,6 @@ priv layer VeinApp(
                         json_response(200u16, "{\"status\":\"replayed\"}")
                     }
                     .Ok(false) => json_response(404u16, "{\"error\":\"Run not found\",\"status\":404}")
-                    .Err(e) => storage_unavailable_response(e)
-                }
-            }
-            R_DELETE_ENV => {
-                let env_name = req.param(0) ?? ""
-                let (fenced, res): (bool, Result<i64, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                        (true, .Ok(0))
-                    } else {
-                        (false, try { st.delete_env(env_name.clone(), ts_now)? })
-                    }
-                })
-                if fenced { return fenced_response(cell_epoch, observed_epoch) }
-                match res {
-                    .Ok(removed) => {
-                        waker.wake()
-                        json_response(200u16, "{\"status\":\"deleted\",\"env\":${json_quote(env_name)},\"functionsRemoved\":$removed}")
-                    }
-                    .Err(e) => storage_unavailable_response(e)
-                }
-            }
-            R_SEARCH_RUNS => {
-                let q = req.param(0) ?? ""
-                let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.search_runs_json(q.clone(), 50)? }
-                })
-                match res {
-                    .Ok(body) => json_response(200u16, body)
                     .Err(e) => storage_unavailable_response(e)
                 }
             }
@@ -1180,72 +1206,85 @@ priv layer VeinApp(
                     json_response(409u16, "{\"ok\":false,\"error\":\"Stale or invalid lease token\",\"status\":409}")
                 }
             }
-            R_REPLAY_FAILED | R_SCOPED_REPLAY_FAILED => {
-                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
-                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
-                if req.route_id == R_SCOPED_REPLAY_FAILED {
-                    let scope = match parsed.get_view("env") { .Some(v) => v.as_str() ?? "", .None => "" }
-                    let valid_fn = match parsed.get_view("functionId") { .Some(v) => v.as_str().is_some(), .None => false }
-                    if scope.is_empty() || !valid_fn {
-                        return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid bulk operation scope\"}"), cell_epoch)
+            R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_PREVIEW_REPLAY | R_PREVIEW_CANCEL | R_PREVIEW_DELETE | R_SCOPED_DELETE => {
+                let preview = route_id == R_PREVIEW_REPLAY || route_id == R_PREVIEW_CANCEL || route_id == R_PREVIEW_DELETE
+                let action = match route_id {
+                    R_REPLAY_FAILED | R_PREVIEW_REPLAY => "replay"
+                    R_BULK_CANCEL | R_PREVIEW_CANCEL => "cancel"
+                    _ => "delete"
+                }
+                let env = if action == "delete" { "" } else { req.header("x-inngest-env") ?? "prod" }
+                let fn_id = ""
+                let strict_scoped = req.route_id == R_SCOPED_REPLAY_FAILED || req.route_id == R_SCOPED_BULK_CANCEL
+                let has_env = false
+                let has_fn = false
+                if route_id == R_DELETE_ENV {
+                    env = ""
+                    try { std.url.decode_segment(req.param(0) ?? "", mut env)? } catch {
+                        _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid environment\"}"), cell_epoch)
+                    }
+                } else {
+                    // Released clients encode unscoped replay as an empty functionId.
+                    // Check the original route before aliases are normalized.
+                    let legacy_replay = req.route_id == R_REPLAY_FAILED || req.route_id == R_SCOPED_REPLAY_FAILED
+                    let raw = if req.route_id == R_REPLAY_FAILED && req.body_bytes().len() == 0 {
+                        "{}"
+                    } else {
+                        std.text.from_utf8_slice(req.body_bytes()) ?? ""
+                    }
+                    let parsed = std.json.decode<std.json.Value>(raw) ?? std.json.Value.Null
+                    match parsed {
+                        .Object { keys, values } => {
+                            for i in 0..keys.len() {
+                                let key = keys[i].clone()
+                                let .Some(value) = values[i].as_str() else {
+                                    return with_epoch_header(move json_response(400u16, "{\"error\":\"Expected string scope\"}"), cell_epoch)
+                                }
+                                if legacy_replay && key == "functionId" && value.is_empty() {
+                                    has_fn = true
+                                    continue
+                                }
+                                if is_blank_unicode(value.clone()) || (key != "functionId" && key != "env") || (action == "delete" && key != "env") {
+                                    return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid bulk scope\"}"), cell_epoch)
+                                }
+                                if key == "env" {
+                                    env = value
+                                    has_env = true
+                                } else {
+                                    fn_id = value
+                                    has_fn = true
+                                }
+                            }
+                        }
+                        _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Expected JSON object\"}"), cell_epoch)
                     }
                 }
-                let fn_filter = match parsed.get_view("functionId") {
-                    .Some(v) => v.as_str() ?? ""
-                    .None => ""
+                if (strict_scoped && (!has_env || !has_fn)) || env.trim().is_empty() || (action == "cancel" && fn_id.is_empty()) || (action == "delete" && env == "prod") {
+                    return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid target or protected production environment\"}"), cell_epoch)
                 }
-                let env_raw = match parsed.get_view("env") {
-                    .Some(v) => v.as_str() ?? ""
-                    .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
-                }
-                let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
                 let (fenced, res): (bool, Result<i64, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                         (true, .Ok(0))
                     } else {
-                        (false, try { st.replay_failed_runs(env_filter.clone(), fn_filter.clone(), ts_now)? })
+                        (false, try { st.bulk_action(env.clone(), fn_id.clone(), action.clone(), preview, ts_now)? })
                     }
                 })
                 if fenced { return fenced_response(cell_epoch, observed_epoch) }
                 match res {
                     .Ok(count) => {
-                        if count > 0 { waker.wake() }
-                        json_response(200u16, "{\"status\":\"replayed\",\"count\":$count}")
-                    }
-                    .Err(e) => storage_unavailable_response(e)
-                }
-            }
-            R_BULK_CANCEL | R_SCOPED_BULK_CANCEL => {
-                let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
-                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => std.json.Value.Null }
-                if req.route_id == R_SCOPED_BULK_CANCEL {
-                    let scope = match parsed.get_view("env") { .Some(v) => v.as_str() ?? "", .None => "" }
-                    let valid_fn = match parsed.get_view("functionId") { .Some(v) => !(v.as_str() ?? "").is_empty(), .None => false }
-                    if scope.is_empty() || !valid_fn {
-                        return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid bulk operation scope\"}"), cell_epoch)
-                    }
-                }
-                let fn_id = match parsed.get_view("functionId") {
-                    .Some(v) => v.as_str() ?? ""
-                    .None => ""
-                }
-                let env_raw = match parsed.get_view("env") {
-                    .Some(v) => v.as_str() ?? ""
-                    .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
-                }
-                let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
-                let (fenced, res): (bool, Result<i64, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                        (true, .Ok(0))
-                    } else {
-                        (false, try { st.cancel_fn_runs(env_filter.clone(), fn_id.clone(), ts_now)? })
-                    }
-                })
-                if fenced { return fenced_response(cell_epoch, observed_epoch) }
-                match res {
-                    .Ok(count) => {
-                        if count > 0 { waker.wake() }
-                        json_response(200u16, "{\"status\":\"cancelled\",\"count\":$count}")
+                        if count < 0 {
+                            json_response(404u16, "{\"error\":\"Function or environment not found\",\"notFound\":true,\"status\":404}")
+                        } else if preview {
+                            json_response(200u16, "{\"dryRun\":true,\"action\":\"$action\",\"env\":${json_quote(env)},\"functionId\":${json_quote(fn_id)},\"affectedRuns\":$count}")
+                        } else {
+                            waker.wake()
+                            if action == "delete" {
+                                json_response(200u16, "{\"status\":\"deleted\",\"env\":${json_quote(env)},\"functionsRemoved\":$count}")
+                            } else {
+                                let state = if action == "cancel" { "cancelled" } else { "replayed" }
+                                json_response(200u16, "{\"status\":\"$state\",\"count\":$count}")
+                            }
+                        }
                     }
                     .Err(e) => storage_unavailable_response(e)
                 }
