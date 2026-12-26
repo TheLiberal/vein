@@ -1,3 +1,4 @@
+import { gateway } from "./connect";
 import { alarms, retentionSeconds } from "./retention";
 import type {
   DurableObjectNamespace,
@@ -31,6 +32,8 @@ export async function bounded(req: Request) {
 }
 export default {
   async fetch(req: Request, env: Env) {
+    const session = await gateway(req, env, bounded);
+    if (session) return session;
     if (req.method !== "POST") return fail(405);
     const path = new URL(req.url).pathname;
     let data;
@@ -45,7 +48,9 @@ export default {
       "/status",
       "/watermark",
     ].includes(path);
-    const match = path.match(
+    const prefixed = path.match(/^\/t\/([a-f0-9-]{36})(\/e\/.*)$/);
+    const eventPath = prefixed?.[2] ?? path;
+    const match = eventPath.match(
       /^\/e\/([a-f0-9-]{36})\.([a-f0-9]{64})\.([a-f0-9]{64})$/,
     );
     const credential =
@@ -55,9 +60,13 @@ export default {
         ? !credential ||
           (await digest(req.headers.get("authorization") ?? "")) !==
             (await digest("Bearer " + credential))
-        : !match
+        : !match || (prefixed && prefixed[1] !== match[1])
     )
       return fail(401);
+    // Journal receipts and replay currently carry no environment. Never
+    // acknowledge a preview event that would later be delivered to prod.
+    if (!internal && (req.headers.get("x-inngest-env") ?? "prod") !== "prod")
+      return fail(400);
     const tenant = internal ? data?.tenant : match![1];
     if (
       typeof tenant !== "string" ||
@@ -77,7 +86,7 @@ export default {
       ? data
       : {
           tenant,
-          key: await digest(path.slice(3)),
+          key: await digest(eventPath.slice(3)),
           events: Array.isArray(data) ? data : [data],
           token: req.headers.get("x-vein-route"),
         };
