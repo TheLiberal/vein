@@ -287,7 +287,7 @@ test("handler and step retry delays use milliseconds for numbers and accept week
   });
   const { POST } = serve({ client, functions: [fn] });
   for (const step of [true, false]) {
-    for (const [delay, expected] of [[1500, "2"], ["1500ms", "2"], ["1w", "604800"], ["120", "120"]]) {
+    for (const [delay, expected] of [[1500, "2"], ["1500ms", "2"], ["1w", "604800"], ["120", "120"], ["1h30m", "5400"]]) {
       const response = await POST(post({ name: "start", data: { step, delay } }));
       expect(response.headers.get("retry-after")).toBe(expected);
     }
@@ -1714,10 +1714,10 @@ test("absolute retry deadlines account for sibling execution and cleanup before 
         beforeResponse() { clock += 10000; },
       }) }) }),
     ] });
-    for (const relative of [5, 45]) {
+    for (const relative of [5, 45, 10]) {
       const deadline = new Date(clock + 120000);
       const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) => Promise.all([
-        step.run("absolute", () => { throw new RetryAfterError("later", deadline); }),
+        step.run("absolute", () => { throw new RetryAfterError("later", relative === 10 ? deadline.toUTCString() : deadline); }),
         step.run("relative", () => { throw new RetryAfterError("later", relative * 1000); }),
         step.run("slow", async () => { await Bun.sleep(5); clock += 80000; }),
       ]));
@@ -1726,4 +1726,32 @@ test("absolute retry deadlines account for sibling execution and cleanup before 
       expect(res.headers.get("retry-after")).toBe(String(Math.max(30, relative)));
     }
   } finally { Date.now = now; }
+});
+
+test("revoked proxy rejections preserve started writes and terminal sibling failures", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  for (const started of [false, true]) {
+    let writes = 0;
+    const fn = client.createFunction({ id: "task", retries: 1 }, { event: "go" }, ({ step }) => {
+      if (!started) throw proxy;
+      let written!: () => void;
+      const signal = new Promise<void>(resolve => { written = resolve; });
+      return Promise.all([
+        step.run("write", () => { written(); return ++writes; }),
+        step.run("terminal", async () => { await Bun.sleep(10); throw new NonRetriableError("stop"); }),
+        signal.then(() => { throw proxy; }),
+      ]);
+    });
+    const res = await serve({ client, functions: [fn] }).POST(post({ name: "go" }));
+    expect(res.status).toBe(started ? 206 : 500);
+    const out = await new TestEngine({ function: fn }).execute();
+    expect(out.error?.message).toBe(started ? "stop" : "Unknown error");
+    if (started) {
+      expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+      expect(out.steps.write).toEqual({ data: 2 });
+      expect(writes).toBe(2);
+    }
+  }
 });

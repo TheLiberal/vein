@@ -2,7 +2,7 @@
 // Designed for fast human & AI-agent TDD loops (<1ms per multi-step workflow).
 
 import { executeTurn, validEventBatch } from "./execution.js";
-import { internalEvents, describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
+import { internalEvents, safeInstanceOf, describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { isRecord } from "./inputs.js";
 import { createStepTurn, handlerFailureId, validStepMap } from "./step.js";
@@ -155,7 +155,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         if (error !== undefined && !isTerminalError(error) && ++attempt < maxAttempts) continue;
         return {
           result: result.json === undefined ? undefined : JSON.parse(result.json),
-          error: error === undefined || error instanceof Error ? error : Object.assign(new Error(), describeError(error)),
+          error: error === undefined || safeInstanceOf(error, Error) ? error : Object.assign(new Error(), describeError(error)),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };
       }
@@ -170,7 +170,7 @@ export class TestEngine<TFn extends InngestFunction<any, any> = InngestFunction<
         return {
           result: undefined,
           error: failure.id === handlerFailureId
-            ? (result.error instanceof Error ? result.error : Object.assign(new Error(), failure.error))
+            ? (safeInstanceOf(result.error, Error) ? result.error : Object.assign(new Error(), failure.error))
             : new StepError(failure.error?.message ?? "Step failed", failure.id, failure.error),
           steps: memoized, opcodes, sentEvents, sleeps, turns: turn,
         };

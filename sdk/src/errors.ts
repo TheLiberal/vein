@@ -1,3 +1,4 @@
+import { durationMs } from "./duration.js";
 export interface NonRetriableErrorOptions {
   cause?: unknown;
 }
@@ -105,9 +106,10 @@ export function isTerminalError(error: unknown): boolean {
   }
 }
 
-const secondsPerUnit: Record<string, number> = {
-  ms: 0.001, s: 1, m: 60, h: 3600, d: 86400, w: 604800,
-};
+// A revoked Proxy can throw even during a prototype check.
+export function safeInstanceOf<T>(value: unknown, type: new (...args: any[]) => T): value is T {
+  try { return value instanceof type; } catch { return false; }
+}
 
 export function retryHeader(seconds?: string, deadlineMs?: number): string | undefined {
   if (deadlineMs === undefined) return seconds;
@@ -132,10 +134,15 @@ export function readRetryAfter(error: unknown): { seconds?: string; deadlineMs?:
     if (typeof value === "number") {
       seconds = value / 1000;
     } else if (typeof value === "string") {
-      // Unitless strings come from upstream HTTP Retry-After headers (seconds).
-      const match = value.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d|w)?$/);
-      if (!match) return { seconds: "60" };
-      seconds = Number(match[1]) * secondsPerUnit[match[2] ?? "s"];
+      const text = value.trim();
+      // Accept HTTP dates and ISO timestamps, without treating arbitrary
+      // provider strings as dates through Date.parse's numeric heuristics.
+      if (/^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]{0,6}[, ]|\d{4}-\d{2}-\d{2}T)/i.test(text)) {
+        const deadlineMs = Date.parse(text);
+        if (Number.isFinite(deadlineMs)) return { deadlineMs };
+      }
+      // Unitless retry headers are seconds, unlike numeric SDK inputs.
+      seconds = /^\d+(?:\.\d+)?$/.test(text) ? Number(text) : (durationMs(text) ?? NaN) / 1000;
     } else return { seconds: "60" };
     return { seconds: Number.isSafeInteger(Math.ceil(seconds)) ? String(Math.max(1, Math.ceil(seconds))) : "60" };
   } catch { return { seconds: "60" }; }

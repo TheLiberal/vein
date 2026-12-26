@@ -1,4 +1,4 @@
-import { internalEvents, StepInterrupt } from "./errors.js";
+import { internalEvents, safeInstanceOf, StepInterrupt } from "./errors.js";
 import { _setCurrentAsyncCtx } from "./experimental.js";
 import { initializeMiddleware } from "./middleware.js";
 import type { InngestFunction } from "./function.js";
@@ -75,7 +75,7 @@ export async function executeTurn(
         if (outcome instanceof StepInterrupt) interrupt = outcome;
         else result = outcome;
       } catch (error) {
-        if (error instanceof StepInterrupt) interrupt = error;
+        if (safeInstanceOf(error, StepInterrupt)) interrupt = error;
         else result = { error: error ?? new Error("Handler failed without an error") };
       }
       // Close the turn before async cleanup can let abandoned sibling writes start.
