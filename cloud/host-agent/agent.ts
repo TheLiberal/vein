@@ -7,6 +7,13 @@ import {
   networkBytes,
   sample,
 } from "./upgrade";
+import { connectLimit, operations } from "../edge-gateway/connect";
+import {
+  scope,
+  streamMessages,
+  validName,
+  type Subscription,
+} from "../edge-gateway/realtime";
 import { receipt } from "./receipts";
 import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
@@ -75,6 +82,7 @@ type Cell = {
   epoch: number;
   slot: number;
   serving: boolean;
+  generation: number;
   last: number;
   suspended: boolean;
   hobby: boolean;
@@ -84,6 +92,7 @@ type Cell = {
   lease: Lease;
   event: string;
   admin: string;
+  signing: string;
   ingress: string;
   version: number;
   file: string;
@@ -331,6 +340,8 @@ async function run(
       lease,
       event: grant.event,
       admin: grant.admin,
+      signing: grant.signing,
+      generation: 0,
       ingress: grant.ingress,
       version: latest.version,
       serving: false,
@@ -471,6 +482,7 @@ async function run(
       lastIdleCheck = 0;
     const transitionTo = async () => {
       lastIdleCheck = Date.now();
+      cell.generation++;
       cell.serving = false;
       while (cell.busy && lease.active()) await Bun.sleep(50);
       if (!lease.active()) throw Error("fenced");
@@ -692,6 +704,250 @@ async function run(
 function leaseStillHeld(cell: Cell) {
   return cells.get(cell.id) === cell && cell.lease.active();
 }
+type Session = {
+  active: () => boolean;
+  call: (path: string, data?: unknown) => Promise<Response>;
+  grant?: Subscription & { after: number };
+  busy?: boolean;
+  timer?: ReturnType<typeof setInterval>;
+};
+export const sockets: Bun.WebSocketHandler<Session> = {
+  maxPayloadLength: connectLimit + 1024,
+  backpressureLimit: 1048576,
+  closeOnBackpressureLimit: true,
+  open(ws) {
+    const { active, grant, call } = ws.data;
+    const close = () => ws.close(1012, "Reconnect");
+    ws.data.timer = setInterval(() => {
+      if (!active()) close();
+    }, 500);
+    if (grant)
+      void streamMessages(
+        grant,
+        grant.after,
+        () => ws.readyState === 1 && active(),
+        call,
+        (row) => {
+          if (ws.send(JSON.stringify(row)) === 0) throw Error();
+        },
+      ).then(close, close);
+  },
+  close(ws) {
+    clearInterval(ws.data.timer);
+  },
+  async message(ws, raw) {
+    const session = ws.data;
+    if (session.grant || session.busy || typeof raw !== "string")
+      return ws.close(1008);
+    session.busy = true;
+    try {
+      const { op, body } = JSON.parse(raw);
+      if (
+        !["poll", "ack", "register"].includes(op) ||
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body) ||
+        (op === "register" && body.url !== "connect://")
+      )
+        return ws.close(1008);
+      const response = await session.call(
+        op === "register" ? "/fn/register" : "/v1/connect/" + op,
+        body,
+      );
+      const result = await response.json();
+      if (!session.active() || response.status >= 500)
+        return ws.close(1012, "Reconnect");
+      if (
+        ws.send(
+          JSON.stringify({ op, status: response.status, body: result }),
+        ) === 0
+      )
+        ws.close(1013);
+    } catch {
+      ws.close(1012, "Reconnect");
+    } finally {
+      session.busy = false;
+    }
+  },
+};
+
+export async function sessionRequest(
+  req: Request,
+  server: Pick<Bun.Server<Session>, "upgrade">,
+  cell: Pick<Cell, "id" | "epoch" | "version" | "ingress" | "signing">,
+  held: () => boolean,
+  origin: string,
+) {
+  const path = new URL(req.url).pathname.slice(0, -cell.id.length - 1);
+  const subscribe = path === "/realtime/subscribe",
+    mint = path === "/realtime/token",
+    connect = path === "/v1/connect";
+  const ws = req.headers.get("upgrade")?.toLowerCase() === "websocket";
+  const fail = (status: number) => new Response(null, { status });
+  if (
+    !(subscribe || mint || connect || Object.hasOwn(operations, path)) ||
+    req.method !==
+      (subscribe || connect
+        ? "GET"
+        : mint
+          ? "POST"
+          : operations[path as keyof typeof operations]) ||
+    (ws && !subscribe && !connect) ||
+    (connect && !ws)
+  )
+    return fail(403);
+  const { epoch, version } = cell;
+  if (
+    (await digest(req.headers.get("authorization") ?? "")) !==
+    (await digest("Bearer " + cell.ingress))
+  )
+    return fail(403);
+  if (
+    req.headers.get("x-vein-cell-epoch") !== String(epoch) ||
+    req.headers.get("x-vein-credential-version") !== String(version)
+  )
+    return fail(412);
+  const env = req.headers.get("x-inngest-env") ?? "prod";
+  if (!validName(env)) return fail(400);
+  let grant: Session["grant"];
+  if (subscribe) {
+    const value = JSON.parse(req.headers.get("x-vein-subscription") ?? "null");
+    if (
+      !value ||
+      value.tenant !== cell.id ||
+      value.epoch !== epoch ||
+      value.version !== version ||
+      value.env !== env ||
+      !Number.isSafeInteger(value.after) ||
+      value.after < 0 ||
+      // Allow 5s of positive edge clock skew without extending signed expiry.
+      !Number.isSafeInteger(value.expires) ||
+      !(value.expires > Date.now() && value.expires <= Date.now() + 65000)
+    )
+      return fail(403);
+    grant = { ...value, ...scope(value) };
+  } else if (
+    req.headers.get("x-vein-signing-digest") !== (await digest(cell.signing))
+  )
+    return fail(401);
+  const active = () =>
+    held() &&
+    cell.version === version &&
+    (!grant || grant.expires > Date.now());
+  if (!active()) return fail(503);
+  if (mint) return fail(204);
+  const call: Session["call"] = async (endpoint, data) => {
+    if (!active()) throw Error();
+    const tooLarge = () =>
+      Response.json({ error: "Request body exceeds 1 MiB" }, { status: 413 });
+    const body = data === undefined ? undefined : JSON.stringify(data);
+    if (body && Buffer.byteLength(body) > connectLimit) return tooLarge();
+    const response = await fetch(origin + endpoint, {
+      method:
+        data === undefined
+          ? "GET"
+          : operations[endpoint as keyof typeof operations],
+      headers: {
+        authorization: "Bearer " + cell.signing,
+        "x-inngest-env": env,
+        "x-vein-cell-epoch": String(epoch),
+        "content-type": "application/json",
+      },
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(8000),
+    });
+    // Blood's HTTP parser can reject the body before the epoch middleware.
+    // Forward only the status, never an unfenced response body.
+    const observed = response.headers.get("x-vein-cell-epoch");
+    if (active() && response.status === 413 && observed === null) {
+      await response.body?.cancel();
+      return tooLarge();
+    }
+    if (!active() || observed !== String(epoch)) {
+      await response.body?.cancel();
+      throw Error();
+    }
+    return response;
+  };
+  if (ws) {
+    const headers =
+      req.headers.get("sec-websocket-protocol") === "vein"
+        ? { "sec-websocket-protocol": "vein" }
+        : undefined;
+    if (server.upgrade(req, { data: { call, active, grant }, headers })) return;
+    return fail(400);
+  }
+  if (grant) {
+    const subscription = grant;
+    let cancelled = false;
+    let heartbeat: ReturnType<typeof setInterval>;
+    const cancel = () => {
+      cancelled = true;
+      clearInterval(heartbeat);
+    };
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          const send = (s: string) => {
+            if ((controller.desiredSize ?? 0) <= 0) throw Error();
+            controller.enqueue(encoder.encode(s));
+          };
+          send("retry: 1000\n\n");
+          const finish = () => {
+            if (cancelled) return;
+            cancel();
+            if (controller.desiredSize !== null) controller.close();
+          };
+          heartbeat = setInterval(() => {
+            if (cancelled) return;
+            if (!active()) return finish();
+            try {
+              send(": keepalive\n\n");
+            } catch {
+              finish();
+            }
+          }, 10000);
+          void streamMessages(
+            subscription,
+            subscription.after,
+            () => !cancelled && active(),
+            call,
+            (row) =>
+              send("id: " + row.id + "\ndata: " + JSON.stringify(row) + "\n\n"),
+          ).then(finish, finish);
+        },
+        cancel,
+      },
+      { highWaterMark: 1048576, size: (chunk) => chunk?.byteLength ?? 0 },
+    );
+    return new Response(body, {
+      headers: {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+      },
+    });
+  }
+  try {
+    const data = (await req.json().catch(() => null)) as any;
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      (path === "/fn/register" && data.url !== "connect://")
+    )
+      return fail(400);
+    const response = await call(path, data);
+    const body = await response.arrayBuffer();
+    return active()
+      ? new Response(body, { status: response.status })
+      : fail(503);
+  } catch {
+    return fail(503);
+  }
+}
+
 if (import.meta.main && process.argv[2] === "stage") {
   const id = env("TENANT"),
     epoch = Number(env("EPOCH")),
@@ -715,10 +971,12 @@ if (import.meta.main && process.argv[2] === "stage") {
 } else if (import.meta.main) {
   const slots = Number(env("SLOTS"));
   if (!Number.isInteger(slots) || slots < 1 || slots > 254) throw Error();
-  Bun.serve({
+  Bun.serve<Session>({
+    websocket: sockets,
+    idleTimeout: 30,
     port: 9092,
     hostname: "0.0.0.0",
-    maxRequestBodySize: 131072,
+    maxRequestBodySize: connectLimit,
     async fetch(req, server) {
       const path = new URL(req.url).pathname;
       const cell = cells.get(path.split("/").at(-1)!);
@@ -737,6 +995,29 @@ if (import.meta.main && process.argv[2] === "stage") {
       const inspect = path === "/inspect/" + id,
         replay = path === "/replay/" + id;
       const sync = path === "/sync/" + id || inspect || replay;
+      if (!sync && path !== "/ingest/" + id) {
+        const generation = cell.generation;
+        return sessionRequest(
+          req,
+          server,
+          cell,
+          () => {
+            if (
+              !leaseStillHeld(cell) ||
+              cell.suspended ||
+              generation !== cell.generation
+            )
+              return false;
+            cell.last = Date.now();
+            if (!cell.serving || slot !== cell.slot) {
+              cell.wake = true;
+              return false;
+            }
+            return true;
+          },
+          "http://" + ip + ":8288",
+        );
+      }
       if (
         req.method !== "POST" ||
         (!sync && path !== "/ingest/" + id) ||
@@ -756,6 +1037,8 @@ if (import.meta.main && process.argv[2] === "stage") {
       cell.busy++;
       try {
         const data = await req.arrayBuffer();
+        if (data.byteLength > 131072)
+          return new Response(null, { status: 413 });
         if (inspect || replay) {
           const { run } = JSON.parse(new TextDecoder().decode(data));
           if (

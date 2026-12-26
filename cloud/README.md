@@ -10,7 +10,7 @@ From this directory, install with `bun install --frozen-lockfile`. Run `bun run 
 
 ## Management and trust boundaries
 
-Apply `control-plane/001.sql`, `control-plane/002.sql` and `control-plane/005_billing_alerts.sql` in order once to an empty Vein Cloud Postgres database in Ohio. Create one accounts row per approved organization with zero initial balance. Run `bun control-plane/server.ts` behind TLS on port 8080. Management requests are JSON POSTs with a high-entropy organization bearer token. Registration is private. Existing accounts keep their prepaid terms until an owner selects a plan.
+Apply `control-plane/001.sql`, `control-plane/002.sql`, `control-plane/003_auth_teams.sql` and `control-plane/005_billing_alerts.sql` in order, once per catalog. For upgrades, run only the missing migrations before starting the new control plane. Existing accounts become approved organizations. Run `bun control-plane/server.ts` behind TLS on port 8080. Management requests are JSON POSTs with a signed session, scoped key or bootstrap bearer token. See [identity and workspace setup](AUTH.md) for provider configuration, trusted ingress, permissions and audit export. Self-service organizations start with zero balance and require operator approval for test checkout and provisioning.
 
 | Route | Request and behavior |
 | --- | --- |
@@ -29,6 +29,8 @@ Inject credentials through a secret manager. Do not put keys in URLs, shell hist
 * Send up to 64 events and 96 KiB per POST to /e/{eventKey}. Supply unique stable IDs, especially on retries. The optional X-Vein-Route carries the short-lived provisioning token. On directory failure, a previously verified cached route can authorize journal writes for up to 120 seconds after its normal 30-second lifetime, subject to the durable revocation floor. Delivery requires a fresh route. The journal is per tenant, keeps accepted events for replay and returns 202 after durable storage. A failed delivery stays pending. Monitor storage and replay backlog before raising traffic. Configure verified retention below.
 
 ## Plans, alerts and exports
+
+Organization owners manage plans, alerts and replica destinations and can inspect or replay runs. Metrics accept team sessions or readonly and admin keys. Provisioning follows the existing approved-organization and admin checks.
 
 Keep Stripe in the existing sandbox. Register additional events `checkout.session.expired`, `invoice.paid`, `invoice.payment_failed`, `customer.subscription.updated`, `customer.subscription.deleted`, `payment_intent.succeeded` and `payment_intent.canceled`. Configure the Customer Portal for payment methods and cancellation only. Subscription seats set an organization limit. Provisioning also checks physical capacity.
 

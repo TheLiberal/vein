@@ -8,7 +8,8 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ajv } from "ajv";
 import { setTimeout as delay } from "node:timers/promises";
-import { functionPage, noMatchingTrigger } from "./functions.js";
+import { functionPage, noMatchingTrigger, registry } from "./functions.js";
+import { isCloud } from "./cloud.js";
 import { HttpError, adminHeaders, apiJson as requestJson, listPage, queryString } from "./http.js";
 
 function readMcpVersion(): string {
@@ -250,7 +251,7 @@ const TOOLS = [
   },
   {
     name: "vein_diagnose_run",
-    description: "One-shot failure diagnosis for a run: returns status, error, attempts, output, step metadata and replay guidance.",
+    description: "Summarize root cause, failed step, queue or wait blockers and next steps from run evidence.",
     inputSchema: {
       type: "object",
       required: ["runId"],
@@ -269,6 +270,12 @@ const TOOLS = [
     )),
   },
 }));
+
+const guarded = new Set(["vein_sync_app", "vein_send_event", "vein_trigger_and_wait", "vein_replay_run", "vein_cancel_run", "vein_realtime_publish"]);
+const cloudTools = TOOLS.map(tool => guarded.has(tool.name) ? {
+  ...tool, description: tool.description + " Cloud requires dryRun:true for a preview or confirm:true to execute.",
+  inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, ...guard } },
+} : tool);
 
 const ajv = new Ajv({ ownProperties: true });
 const validators = new Map(TOOLS.map(tool => [tool.name, ajv.compile<Record<string, any>>(tool.inputSchema)]));
@@ -317,7 +324,8 @@ const RESOURCES = [
   },
 ];
 
-function mcpEventKey(): string {
+function mcpEventKey(api: string): string {
+  if (isCloud(api)) return "cloud";
   const env = (globalThis as any).process?.env ?? {};
   return env.VEIN_EVENT_KEY || env.INNGEST_EVENT_KEY || "mcp";
 }
@@ -347,7 +355,7 @@ async function waitForRuns(api: string, args: Record<string, any>, parent?: Abor
     await listPage(`${api}/v1/runs?limit=1&compact=true`, signal);
     signal.throwIfAborted();
     acknowledged = "unknown";
-    const sent = await requestJson(`${api}/e/${encodeURIComponent(mcpEventKey())}`, {
+    const sent = await requestJson(`${api}/e/${encodeURIComponent(mcpEventKey(api))}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Inngest-Env": env },
       body: JSON.stringify({ name: args.name, data: args.data ?? {}, id: eventId }),
@@ -418,10 +426,68 @@ async function waitForRuns(api: string, args: Record<string, any>, parent?: Abor
   }
 }
 
+async function checkConcurrency(api: string, run: Record<string, any>, parent?: AbortSignal) {
+  const signal = AbortSignal.any([AbortSignal.timeout(1500), ...(parent ? [parent] : [])]);
+  const fn = (await registry(api, signal)).find(row => row.id === run.functionId && row.env === run.env);
+  if (!fn || !("concurrency" in fn)) return;
+  const rules = Array.isArray(fn.concurrency) ? fn.concurrency : [fn.concurrency];
+  const limits = rules.map(rule => typeof rule === "number" ? rule : !rule?.key && rule?.limit)
+    .filter(limit => Number.isInteger(limit) && limit > 0);
+  if (!limits.length) return;
+  const limit = Math.min(...limits);
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let count = 0;
+  do {
+    const query = queryString({ status: "RUNNING", functionId: run.functionId, env: run.env, compact: "true", limit: 100, cursor });
+    const page = await listPage(api + "/v1/runs?" + query, signal);
+    count += page.data.filter((row: any) => row.functionId === run.functionId && row.env === run.env && row.status === "RUNNING").length;
+    if (count >= limit) {
+      run.blockingReason = "function concurrency limit reached (" + limit + ")";
+      return;
+    }
+    cursor = page.nextCursor;
+    if (!cursor || seen.has(cursor)) return;
+    seen.add(cursor);
+  } while (!signal.aborted);
+}
+
+function diagnose(run: Record<string, any>, failures: { id: string; error: any }[]) {
+  const last = Array.isArray(run.stepTelemetry) ? run.stepTelemetry.at(-1) : undefined;
+  const failed = run.status === "FAILED";
+  // Memoized errors may have been caught before a later handler failure.
+  const matches = failures.filter(({ error }) => run.error == null ||
+    (typeof error?.message === "string" && error.message === run.error.message && error.name === run.error.name) ||
+    (typeof error === "string" && error === run.error));
+  const failingStep = failed ? run.error?.stepId ?? (matches.length === 1 ? matches[0].id : null) : null;
+  const stepError = failures.find(f => f.id === failingStep)?.error;
+  const cause = run.error?.cause ?? stepError?.cause ?? run.error?.message ?? run.error ?? stepError?.message ?? stepError ?? null;
+  let blockingReason = run.blockingReason ?? null;
+  let nextStep = "Inspect the run trace and worker logs.";
+  if (failed) nextStep = "Fix the failing handler and verify side effects before replay.";
+  if (run.status === "WAITING") {
+    blockingReason ??= run.waitForEvent ?? (last?.op === "WaitForEvent" ? "waitForEvent" :
+      last?.op === "InvokeFunction" ? "child invocation" : "waiting for an event or child run");
+    nextStep = "Check the matching event, environment and timeout or inspect child run IDs.";
+  }
+  if (run.status === "QUEUED") {
+    blockingReason ??= run.concurrencyBlocked ? "concurrency limit" : run.runAfterMs > Date.now()
+      ? "scheduled until " + run.runAfterMs : "queued, dispatch blocker unknown";
+    nextStep = "Check worker availability, active runs and the function concurrency limit.";
+  }
+  const summary = failed ? "Failed" + (failingStep ? " at step " + failingStep : "") +
+    ": " + (typeof cause === "string" ? cause : cause?.message ?? "inspect error details")
+    : typeof blockingReason === "string" ? blockingReason : run.status;
+  return { summary, cause, failingStep, blockingReason, nextStep };
+}
+
+const offlineTools = TOOLS.filter(t => ["vein_list_runs", "vein_search_runs", "vein_inspect_run", "vein_diagnose_run"].includes(t.name));
+
 export async function handleMcpRequest(
   req: JsonRpcRequest,
   baseUrl: string,
   signal?: AbortSignal,
+  snapshot?: string,
 ): Promise<Record<string, any> | null> {
   const apiJson = (url: string, init?: RequestInit) => requestJson(url, { ...init, signal });
   const api = baseUrl.replace(/\/$/, "");
@@ -454,9 +520,11 @@ export async function handleMcpRequest(
   }
 
   if (req.method === "tools/list") {
-    return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+    return { jsonrpc: "2.0", id, result: { tools: snapshot ? offlineTools : isCloud(api) ? cloudTools : TOOLS } };
   }
 
+  if (snapshot && req.method === "resources/list") return { jsonrpc: "2.0", id, result: { resources: [] } };
+  if (snapshot && req.method === "resources/read") return { jsonrpc: "2.0", id, error: { code: -32602, message: "Offline snapshot" } };
   if (req.method === "resources/list") {
     return { jsonrpc: "2.0", id, result: { resources: RESOURCES } };
   }
@@ -500,17 +568,32 @@ export async function handleMcpRequest(
 
   if (req.method === "tools/call") {
     const toolName = req.params?.name as string;
-    const args = req.params?.arguments === undefined ? {} : req.params.arguments;
+    let args = req.params?.arguments === undefined ? {} : req.params.arguments;
+    if (snapshot && !offlineTools.some(t => t.name === toolName))
+      return { jsonrpc: "2.0", id, error: { code: -32602, message: "Unsupported offline operation" } };
+    const single = !snapshot && isCloud(api) && guarded.has(toolName) && (toolName !== "vein_cancel_run" || args?.runId);
+    let preview = false;
+    if (single && args && typeof args === "object" && !Array.isArray(args)) {
+      const { dryRun, confirm, ...rest } = args;
+      if ((dryRun !== undefined && typeof dryRun !== "boolean") || (confirm !== undefined && typeof confirm !== "boolean") ||
+          (dryRun === true) === (confirm === true))
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Set dryRun: true to preview or confirm: true to execute" } };
+      preview = dryRun === true;
+      args = rest;
+    }
     const invalid = validateCall(toolName, args);
     if (invalid) return { jsonrpc: "2.0", id, error: { code: -32602, message: invalid } };
     try {
       let result: unknown;
-      switch (toolName) {
+      const offline = snapshot ? (await import("./snapshot.js")).inspectSnapshot(snapshot, args) : undefined;
+      if (offline && toolName !== "vein_diagnose_run") result = offline;
+      else if (preview) result = { dryRun: true, tool: toolName, arguments: args };
+      else switch (toolName) {
         case "vein_status":
           result = await apiJson(`${api}/health`);
           break;
         case "vein_metrics": {
-          const res = await fetch(`${api}/metrics`, { headers: adminHeaders(), signal });
+          const res = await fetch(`${api}/metrics`, { headers: adminHeaders(api), redirect: "error", signal });
           const raw = await res.text();
           if (!res.ok) throw new Error(`HTTP ${res.status} from ${api}/metrics: ${raw.slice(0, 200)}`);
           const parsed: Record<string, number> = {};
@@ -544,7 +627,7 @@ export async function handleMcpRequest(
           });
           break;
         case "vein_send_event":
-          result = await apiJson(`${api}/e/${encodeURIComponent(mcpEventKey())}`, {
+          result = await apiJson(`${api}/e/${encodeURIComponent(mcpEventKey(api))}`, {
             method: "POST",
             headers: { "Content-Type": "application/json", ...(args.env && { "X-Inngest-Env": args.env }) },
             body: JSON.stringify({
@@ -593,7 +676,9 @@ export async function handleMcpRequest(
           result = await waitForRuns(api, args, signal);
           break;
         case "vein_diagnose_run": {
-          const run = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
+          const run = offline ?? await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
+          if (!offline && run.status === "QUEUED" && run.functionId && run.env && !run.blockingReason && !(run.runAfterMs > Date.now()))
+            await checkConcurrency(api, run, signal).catch(() => undefined);
           const completedSteps = [];
           const failedSteps = [];
           for (const [id, value] of Object.entries(run.steps ?? {})) {
@@ -617,10 +702,12 @@ export async function handleMcpRequest(
             maxAttempts: run.maxAttempts,
             error: run.error ?? null,
             output: run.output ?? null,
+            ...diagnose(run, failedSteps),
             completedSteps,
             failedSteps,
             replayable: run.status === "FAILED" || run.status === "CANCELLED",
-            replayHint: `Call vein_replay_run({ runId: "${run.id ?? args.runId}" }) after fixing the handler.`,
+            replayHint: snapshot || !["FAILED", "CANCELLED"].includes(run.status) ? null :
+              `After fixing the handler, call vein_replay_run({ runId: ${JSON.stringify(run.id ?? args.runId)}${isCloud(api) ? ", confirm: true" : ""} }).`,
           };
           break;
         }
@@ -668,7 +755,7 @@ export async function handleMcpRequest(
   };
 }
 
-export async function runMcpStdioServer(baseUrl: string): Promise<void> {
+export async function runMcpStdioServer(baseUrl: string, snapshot?: string): Promise<void> {
   const proc = process;
   const active = new Map<string | number, AbortController>();
   async function dispatch(req: JsonRpcRequest) {
@@ -685,7 +772,7 @@ export async function runMcpStdioServer(baseUrl: string): Promise<void> {
     const controller = new AbortController();
     active.set(id, controller);
     try {
-      const resp = await handleMcpRequest(req, baseUrl, controller.signal);
+      const resp = await handleMcpRequest(req, baseUrl, controller.signal, snapshot);
       if (resp && !controller.signal.aborted) proc.stdout.write(JSON.stringify(resp) + "\n");
     } finally {
       active.delete(id);

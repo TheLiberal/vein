@@ -1,3 +1,4 @@
+import { allowed } from "../control-plane/teams";
 import { beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm, symlink, link, writeFile } from "node:fs/promises";
@@ -58,13 +59,21 @@ test("plan quantities, region aliases, one free cell and no phantom release cred
   await plans.configure("free", { free: true, hard: 0 });
   const real = new Service(service.db, uuid(), uuid(), service.hosts, 1);
   const op = uuid();
-  const { tenant } = await real.provision("free", "a", op, "eu-central");
-  expect((await real.provision("free", "a", op, "fra")).tenant).toBe(tenant);
+  const { tenant } = await real.provision(
+    "free",
+    "a",
+    op,
+    undefined,
+    "eu-central",
+  );
+  expect((await real.provision("free", "a", op, undefined, "fra")).tenant).toBe(
+    tenant,
+  );
   await expect(real.provision("free", "b", uuid())).rejects.toMatchObject({
     status: 402,
   });
   await expect(
-    real.provision("other", "full", uuid(), "fra"),
+    real.provision("other", "full", uuid(), undefined, "fra"),
   ).rejects.toMatchObject({ status: 503 });
   await service.db.query(
     "update tenants set reserved_at=now()-interval '16 minutes' where id=$1",
@@ -285,6 +294,7 @@ test("signed provider payloads, per-env thresholds, dedupe and isolated OTLP/Pro
     "other",
     "alerts",
     uuid(),
+    undefined,
     "sin",
   );
   const targets = {
@@ -520,9 +530,10 @@ test("recovery and provisioning share the same regional capacity lock", async ()
     "recovery",
     "source",
     uuid(),
+    undefined,
     "fra",
   );
-  await single.provision("recovery", "occupied", uuid(), "sin");
+  await single.provision("recovery", "occupied", uuid(), undefined, "sin");
   await single.retire(tenant, 1, "sin");
   await single.staged(
     tenant,
@@ -813,3 +824,25 @@ if (process.platform === "linux" && process.getuid?.() === 0)
       await rm(root, { recursive: true, force: true });
     }
   });
+
+test("plan, secret and replay routes require owners and metrics use read scopes", () => {
+  for (const route of [
+    "/plans",
+    "/subscribe",
+    "/portal",
+    "/alerts",
+    "/replica",
+    "/inspect",
+    "/replay",
+  ]) {
+    expect(allowed(route, "owner")).toBeTrue();
+    expect(allowed(route, "admin")).toBeFalse();
+    for (const scope of ["admin", "ingest", "mcp", "readonly"])
+      expect(allowed(route, "owner", scope)).toBeFalse();
+  }
+  for (const route of ["/metrics", "/otlp"]) {
+    expect(allowed(route, "readonly")).toBeTrue();
+    expect(allowed(route, "owner", "readonly")).toBeTrue();
+    expect(allowed(route, "owner", "ingest")).toBeFalse();
+  }
+});

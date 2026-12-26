@@ -1,5 +1,9 @@
 import { Plans, replica, seal, open, region } from "./plans";
 import { Alerts } from "./alerts";
+import { Auth, config, cleanup } from "./auth";
+import { Teams, clientIP } from "./teams";
+import { audit } from "./audit";
+import { sealEventKey } from "../route";
 import { Quorum } from "./quorum";
 import { local, catalog } from "./db";
 import { Service, isId, requireThat, uuid } from "./service";
@@ -45,8 +49,25 @@ if (!dev)
     60000,
   );
 const orgs = new Map<string, string>(
-  dev ? [] : Object.entries(JSON.parse(env("ORG_DIGESTS"))),
+  dev ? [] : Object.entries(JSON.parse(process.env.ORG_DIGESTS ?? "{}")),
 );
+if (dev) orgs.set(await digest(""), "studio");
+const auth = new Auth(
+  db,
+  service.derive("cloud:sessions:v1"),
+  dev ? { origin: "http://127.0.0.1:4317" } : config(process.env),
+);
+const teams = new Teams(auth, orgs);
+const ingress = dev
+  ? undefined
+  : process.env.FLY_APP_NAME
+    ? env("TRUSTED_PROXY_CIDRS")
+    : process.env.TRUSTED_PROXY_CIDRS;
+if (!dev)
+  setInterval(
+    () => cleanup(db.query).catch(() => console.error("Auth cleanup failed")),
+    60000,
+  );
 const machines = new Map<string, string>(
   dev ? [] : Object.entries(JSON.parse(env("HOST_DIGESTS"))),
 );
@@ -95,12 +116,12 @@ if (!dev)
   );
 const projecting = new Set<string>();
 const json = Response.json;
-async function api(req: Request) {
+async function api(req: Request, ip?: string) {
   const path = new URL(req.url).pathname;
   if (
     dev &&
     req.method === "GET" &&
-    ["/", "/style.css", "/app.js", "/favicon.svg"].includes(path)
+    ["/", "/login.js", "/style.css", "/app.js", "/favicon.svg"].includes(path)
   )
     return new Response(
       Bun.file(
@@ -123,17 +144,21 @@ async function api(req: Request) {
     requireThat(req.headers.get("content-type") === "application/json", 415);
   const bearer = req.headers.get("authorization") ?? "";
   const token = bearer.startsWith("Bearer ") ? bearer.slice(7) : "";
-  if (!dev && token.length < 32) throw new Response(null, { status: 401 });
+
   const hash = await digest(token);
-  const owner = dev ? "studio" : orgs.get(hash);
-  if (metrics) {
-    const id = new URL(req.url).searchParams.get("id") ?? "";
-    requireThat(owner, 401);
-    requireThat(isId(id), 400);
-    return alerts.metrics(owner, id, path === "/otlp");
-  }
-  const b = (await req.json()) as any;
+  const params = new URL(req.url).searchParams;
+  const b = metrics
+    ? { id: params.get("id"), org: params.get("org") ?? undefined }
+    : ((await req.json().catch(() => null)) as any);
   requireThat(b && typeof b === "object", 400);
+  if (path.startsWith("/auth/")) return auth.handle(path, b, token, ip);
+  requireThat(dev || token.length >= 32, 401);
+  if (
+    path.startsWith("/team/") ||
+    path.startsWith("/keys/") ||
+    ["/audit", "/audit.csv", "/mcp/tenants"].includes(path)
+  )
+    return teams.handle(path, b, token, ip);
   if (
     ![
       "/overview",
@@ -314,7 +339,22 @@ async function api(req: Request) {
       row ? open(service.derive("replicas"), b.id, row.ciphertext) : null,
     );
   }
-  requireThat(owner, 401);
+  const { org: owner, actor } = await teams.authorize(
+    db.query,
+    path,
+    token,
+    b.org,
+    ip,
+  );
+  if (metrics) return alerts.metrics(owner, b.id, path === "/otlp");
+  if (["/plans", "/subscribe", "/portal", "/alerts", "/replica"].includes(path))
+    await audit(
+      db.query,
+      owner,
+      actor,
+      path.slice(1) + ".request",
+      b.id ?? owner,
+    );
   switch (path) {
     case "/plans":
       return json(await plans.configure(owner, b));
@@ -348,6 +388,28 @@ async function api(req: Request) {
           [b.id, seal(service.derive("replicas"), b.id, replica(b))],
         );
       return json({});
+    }
+    case "/ingest": {
+      requireThat(!dev && Array.isArray(b.events) && b.events.length > 0, 400);
+      const [key] = await db.query(
+        "select k.id from api_keys k join tenants t on t.id=k.tenant where t.owner=$1 and t.id=$2 and k.revoked_at is null order by k.credential_version desc limit 1",
+        [owner, b.id],
+      );
+      requireThat(key, 404);
+      const eventKey = await sealEventKey(
+        b.id + "." + service.derive("api:" + key.id),
+        service.signer,
+      );
+      const result = await fetch("https://api.vein.run/e/" + eventKey, {
+        method: "POST",
+        body: JSON.stringify(b.events),
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+      });
+      return new Response(result.body, {
+        status: result.status,
+        headers: { "content-type": "application/json" },
+      });
     }
     case "/overview": {
       const [account] = await db.query(
@@ -398,7 +460,7 @@ async function api(req: Request) {
         await plans.refill((await billing()).stripe, owner, b.operation);
       }
       return json(
-        await service.provision(owner, b.name, b.operation, b.region),
+        await service.provision(owner, b.name, b.operation, actor, b.region),
       );
     case "/signing-key":
     case "/inspect":
@@ -410,9 +472,12 @@ async function api(req: Request) {
         [owner, b.id],
       );
       requireThat(cell, 404);
-      await db.query(
-        "insert into audit_log(owner,action,subject) values($1,$2,$3)",
-        [owner, path, b.id],
+      await audit(
+        db.query,
+        owner,
+        actor,
+        path === "/sync" ? "sync.request" : path.slice(1),
+        b.id,
       );
       if (path === "/signing-key")
         return json({ signingKey: service.derive("signing:" + b.id) });
@@ -463,10 +528,13 @@ async function api(req: Request) {
         signal: AbortSignal.timeout(15000),
       });
       requireThat(r.ok, r.status);
+      await audit(db.query, owner, actor, "sync", b.id);
       return json({ synced: true });
     }
     case "/issue":
-      return json(await service.changeKey(owner, b.id));
+      return json(
+        await service.changeKey(owner, b.id, undefined, undefined, actor),
+      );
     case "/revoke": {
       requireThat(isId(b.keyId), 400);
       const result = await service.changeKey(
@@ -485,6 +553,7 @@ async function api(req: Request) {
             requireThat(res.ok, 503);
           }
         },
+        actor,
       );
       return json(result);
     }
@@ -507,14 +576,17 @@ Bun.serve({
   hostname: dev ? "127.0.0.1" : "0.0.0.0",
   port: dev ? 4317 : 8080,
   maxRequestBodySize: 262144,
-  async fetch(req) {
+  async fetch(req, server) {
     const origin = dev ? "http://127.0.0.1:4317" : "https://app.vein.run";
     if (
       (dev && req.headers.get("host") !== "127.0.0.1:4317") ||
       (req.headers.has("origin") && req.headers.get("origin") !== origin)
     )
       return new Response(null, { status: 403 });
-    const res = await api(req).catch((e) =>
+    const res = await api(
+      req,
+      clientIP(req, server.requestIP(req)?.address, ingress),
+    ).catch((e) =>
       e instanceof Response
         ? e
         : new Response(null, { status: e.code === "23505" ? 409 : 500 }),
@@ -523,6 +595,7 @@ Bun.serve({
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Headers": "Authorization, Content-Type",
       "Access-Control-Allow-Methods": "GET, POST",
+      "Access-Control-Expose-Headers": "X-Next-Cursor",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
     }))

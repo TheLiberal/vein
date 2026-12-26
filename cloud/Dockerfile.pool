@@ -20,6 +20,7 @@ COPY --from=vein-bin /usr/local/bin/vein /usr/local/bin/vein
 
 WORKDIR /app
 COPY package.json bun.lock tsconfig.json route.ts ./
+COPY edge-gateway/connect.ts edge-gateway/realtime.ts ./edge-gateway/
 COPY host-agent ./host-agent
 COPY control-plane ./control-plane
 RUN bun install --frozen-lockfile --production && chmod +x /app/host-agent/slot.sh /app/host-agent/start-pool.sh

@@ -11,6 +11,7 @@
     "@aws-sdk/client-s3": "^3.1197.0",
     "@aws-sdk/client-sts": "3.1197.0",
     "@electric-sql/pglite": "^0.6.4",
+    "@simplewebauthn/server": "^14.2.1",
     "ipaddr.js": "^2.5.0",
     "postgres": "^4.3.0",
     "stripe": "18.5.0"
