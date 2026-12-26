@@ -26,11 +26,15 @@ const fallbackTimer = globalThis.setTimeout.bind(globalThis);
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise(resolve => {
-    if (typeof MessageChannel === "undefined") {
+    let channel: MessageChannel;
+    try {
+      // Some Edge runtimes expose a constructor stub that always throws.
+      channel = new MessageChannel();
+    } catch {
       fallbackTimer(resolve, 0);
       return;
     }
-    const { port1, port2 } = new MessageChannel();
+    const { port1, port2 } = channel;
     port1.onmessage = () => {
       port1.close();
       port2.close();

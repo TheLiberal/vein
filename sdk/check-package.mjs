@@ -126,3 +126,37 @@ const response = await bundled.handler(new Request("http://localhost/?fnId=task"
 }));
 assert.equal(response.status, 200);
 assert.equal(await response.json(), 5);
+
+// Limit the Next Edge entry to supported Node imports and simulate its
+// throwing MessageChannel stub when a fresh callback needs to be scheduled.
+const edge = await build({
+  stdin: {
+    resolveDir: process.cwd(),
+    contents: `
+      import { Inngest } from "@vein-dev/sdk";
+      import { serve } from "@vein-dev/sdk/next";
+      const client = new Inngest({ id: "edge", isDev: true });
+      const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+        step.run("answer", input => input.value, { value: 42 }));
+      export const { POST } = serve({ client, functions: [fn] });
+    `,
+  },
+  bundle: true, platform: "browser", format: "esm", write: false,
+  plugins: [{ name: "edge-imports", setup(build) {
+    build.onResolve({ filter: /^node:/ }, ({ path }) =>
+      ["node:async_hooks", "node:util"].includes(path) ? { path, external: true } :
+        { errors: [{ text: "Unexpected Edge import " + path }] });
+  } }],
+});
+const edgeRoute = await import("data:text/javascript;base64," + Buffer.from(edge.outputFiles[0].contents).toString("base64"));
+const channel = globalThis.MessageChannel;
+try {
+  globalThis.MessageChannel = class { constructor() { throw new Error("Unsupported Edge API"); } };
+  const res = await edgeRoute.POST(new Request("http://localhost/?fnId=task", {
+    method: "POST", body: JSON.stringify({ event: { name: "go" }, ctx: { run_id: "edge" } }),
+  }));
+  assert.equal(res.status, 206);
+  assert.equal((await res.json())[0].data, 42);
+} finally {
+  globalThis.MessageChannel = channel;
+}

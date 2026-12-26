@@ -1,10 +1,10 @@
-import { isProxy } from "node:util/types";
+import { types } from "node:util";
 import { isRecord } from "./inputs.js";
 
 // Callback options may carry symbol brands, hidden metadata and lazy getters.
 // Copy data properties without evaluating accessors or losing descriptors.
 export function copyInput<T>(value: T, seen = new WeakMap<object, any>()): T {
-  if (value === null || typeof value !== "object" || isProxy(value)) return value;
+  if (value === null || typeof value !== "object" || types.isProxy(value)) return value;
   if (value instanceof Headers && Object.getPrototypeOf(value) === Headers.prototype) return new Headers(value) as T;
   if (value instanceof Date && Object.getPrototypeOf(value) === Date.prototype &&
       !Object.hasOwn(value, "toJSON") && !Object.hasOwn(value, "toISOString")) return new Date(value.getTime()) as T;
