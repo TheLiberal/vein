@@ -24,26 +24,53 @@ let reserved = 0;
 
 // Keep VACUUM and integrity_check off the lease heartbeat event loop.
 if (import.meta.main && process.argv[2] === "snapshot") {
-  const [, , , source, output, tenant, lineage] = process.argv;
+  const [, , , source, output, tenant] = process.argv;
+  const lineage = await Bun.stdin.text();
+  if (!lineage) throw Error("Missing database lineage");
+  const scratch = output + ".private";
   const db = new Database(source, { readonly: true });
   try {
     db.run("PRAGMA busy_timeout=1000");
-    db.run("VACUUM INTO ?", [output]);
+    db.run("VACUUM INTO ?", [scratch]);
   } finally {
     db.close();
   }
-  inspect(output, tenant, lineage);
+  inspect(scratch, tenant, lineage);
+  // Rebuild from the private copy so even free pages cannot carry live
+  // worker tokens or host recovery metadata into the portable file.
+  const copy = new Database(scratch, { readwrite: true, create: false });
+  try {
+    copy.run("PRAGMA journal_mode=DELETE");
+    for (const table of ["cloud_identity", "cloud_receipts", "cloud_replay"])
+      copy.run("DROP TABLE IF EXISTS " + table);
+    for (const table of ["cell_fence", "run_claims"]) {
+      if (
+        copy
+          .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
+          .get(table)
+      )
+        copy.run("DELETE FROM " + table);
+    }
+    copy.run("VACUUM INTO ?", [output]);
+  } finally {
+    copy.close();
+  }
 }
 
 async function snapshot(grant: ManagementGrant, signal: AbortSignal) {
   if (exporting.has(grant.tenant) || exporting.size >= 3) return deny(429);
   exporting.add(grant.tenant);
   let budget = 0;
+  let released = false;
   const release = () => {
+    if (released) return;
+    released = true;
     reserved -= budget;
     exporting.delete(grant.tenant);
   };
   let streaming = false;
+  let fd: Awaited<ReturnType<typeof open>> | undefined;
+  let stream: Readable | undefined;
   let dir: string | undefined;
   try {
     dir = await mkdtemp(join(tmpdir(), "vein-export-"));
@@ -56,6 +83,7 @@ async function snapshot(grant: ManagementGrant, signal: AbortSignal) {
     budget = size * 2;
     reserved += budget;
     const path = join(dir, "vein.db");
+    if (signal.aborted || !grant.active()) return deny(503);
     const child = Bun.spawn(
       [
         process.execPath,
@@ -64,9 +92,9 @@ async function snapshot(grant: ManagementGrant, signal: AbortSignal) {
         grant.file,
         path,
         grant.tenant,
-        grant.lineage,
       ],
       {
+        stdin: Buffer.from(grant.lineage),
         stdout: "ignore",
         stderr: "ignore",
         signal,
@@ -77,23 +105,33 @@ async function snapshot(grant: ManagementGrant, signal: AbortSignal) {
     const hash = createHash("sha256");
     for await (const chunk of Bun.file(path).stream()) hash.update(chunk);
     if (!grant.active() || signal.aborted) return deny(503);
-    const fd = await open(path, "r");
+    fd = await open(path, "r");
     // A private open descriptor remains valid after unlink on the Linux host.
-    const stream = fd.createReadStream({
+    stream = fd.createReadStream({
       signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
     });
     stream.once("close", release);
-    streaming = true;
-    return new Response(Readable.toWeb(stream) as unknown as ReadableStream, {
-      headers: {
-        "Content-Type": "application/vnd.sqlite3",
-        "Content-Disposition": 'attachment; filename="vein.db"',
-        "Cache-Control": "private, no-store",
-        "X-Vein-SHA256": hash.digest("hex"),
+    const response = new Response(
+      Readable.toWeb(stream) as unknown as ReadableStream,
+      {
+        headers: {
+          "Content-Type": "application/vnd.sqlite3",
+          "Content-Disposition": 'attachment; filename="vein.db"',
+          "Cache-Control": "private, no-store",
+          "X-Vein-SHA256": hash.digest("hex"),
+        },
       },
-    });
+    );
+    streaming = true;
+    return response;
+  } catch {
+    return deny(503);
   } finally {
-    if (!streaming) release();
+    if (!streaming) {
+      stream?.destroy();
+      await fd?.close().catch(() => undefined);
+      release();
+    }
     if (dir) await rm(dir, { recursive: true, force: true });
   }
 }
@@ -143,6 +181,11 @@ export async function managementRequest(
   if (!read && !preview && !(write && grant.scope !== "read")) return deny(403);
   const body = read ? undefined : await req.arrayBuffer();
   const env = req.headers.get("x-inngest-env");
+  if (
+    env !== null &&
+    (!env.trim() || env.includes(",") || env === "." || env === "..")
+  )
+    return deny(400);
   if (!grant.active()) return deny(503);
   const result = await grant.dispatch(pathname + search, {
     method: req.method,

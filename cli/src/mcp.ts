@@ -434,10 +434,22 @@ async function checkConcurrency(api: string, run: Record<string, any>, parent?: 
   const limits = rules.map(rule => typeof rule === "number" ? rule : !rule?.key && rule?.limit)
     .filter(limit => Number.isInteger(limit) && limit > 0);
   if (!limits.length) return;
-  const query = queryString({ status: "RUNNING", functionId: run.functionId, env: run.env, compact: "true", limit: 100 });
-  const page = await listPage(api + "/v1/runs?" + query, signal);
-  const count = page.data.filter((row: any) => row.functionId === run.functionId && row.env === run.env && row.status === "RUNNING").length;
-  if (count >= Math.min(...limits)) run.blockingReason = "function concurrency limit reached (" + Math.min(...limits) + ")";
+  const limit = Math.min(...limits);
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let count = 0;
+  do {
+    const query = queryString({ status: "RUNNING", functionId: run.functionId, env: run.env, compact: "true", limit: 100, cursor });
+    const page = await listPage(api + "/v1/runs?" + query, signal);
+    count += page.data.filter((row: any) => row.functionId === run.functionId && row.env === run.env && row.status === "RUNNING").length;
+    if (count >= limit) {
+      run.blockingReason = "function concurrency limit reached (" + limit + ")";
+      return;
+    }
+    cursor = page.nextCursor;
+    if (!cursor || seen.has(cursor)) return;
+    seen.add(cursor);
+  } while (!signal.aborted);
 }
 
 function diagnose(run: Record<string, any>, failures: { id: string; error: any }[]) {
@@ -559,7 +571,7 @@ export async function handleMcpRequest(
     let args = req.params?.arguments === undefined ? {} : req.params.arguments;
     if (snapshot && !offlineTools.some(t => t.name === toolName))
       return { jsonrpc: "2.0", id, error: { code: -32602, message: "Unsupported offline operation" } };
-    const single = isCloud(api) && guarded.has(toolName) && (toolName !== "vein_cancel_run" || args?.runId);
+    const single = !snapshot && isCloud(api) && guarded.has(toolName) && (toolName !== "vein_cancel_run" || args?.runId);
     let preview = false;
     if (single && args && typeof args === "object" && !Array.isArray(args)) {
       const { dryRun, confirm, ...rest } = args;

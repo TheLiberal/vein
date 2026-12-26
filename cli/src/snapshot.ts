@@ -12,7 +12,7 @@ export function inspectSnapshot(file: string, args: Record<string, any>) {
       const row = db
         .prepare(
           `SELECT ${fields}, error_json, output_json, event_json, steps_json, step_telemetry,
-        waiting_child_id, origin_parent_id FROM runs WHERE id=?`,
+        waiting_child_id, origin_parent_id, is_failure_run FROM runs WHERE id=?`,
         )
         .get(args.runId) as Record<string, any>;
       if (!row) throw Error("Run not found");
@@ -24,8 +24,14 @@ export function inspectSnapshot(file: string, args: Record<string, any>) {
         step_telemetry,
         waiting_child_id,
         origin_parent_id,
+        is_failure_run,
         ...run
       } = row;
+      const isFailureHandler = !!origin_parent_id && !!is_failure_run;
+      const childRunIds = db
+        .prepare("SELECT id FROM runs WHERE origin_parent_id=? ORDER BY rowid")
+        .all(args.runId)
+        .map((row) => row.id);
       const waiter = db
         .prepare("SELECT event_name, step_id, expires_at_ms FROM event_waiters WHERE run_id=?")
         .get(args.runId);
@@ -36,6 +42,9 @@ export function inspectSnapshot(file: string, args: Record<string, any>) {
         steps: JSON.parse(steps_json),
         event: JSON.parse(event_json),
         stepTelemetry: JSON.parse("[" + step_telemetry + "]"),
+        childRunIds,
+        isFailureHandler,
+        runKind: isFailureHandler ? "failure" : "primary",
         parentRunId: origin_parent_id || null,
         waitForEvent: waiter,
         blockingReason: waiter
@@ -56,7 +65,8 @@ export function inspectSnapshot(file: string, args: Record<string, any>) {
       .prepare(
         `SELECT ${fields}, cast(rowid as text) as cursor FROM runs
       WHERE rowid < CAST(? AS INTEGER) AND (?='' OR status=?) AND instr(fn_id,?)>0
-      AND (?='' OR env=?) AND instr(lower(fn_id || event_json || output_json || error_json),lower(?))>0
+      AND (?='' OR env=?) AND (?='' OR instr(lower(fn_id),lower(?))>0 OR instr(lower(event_json),lower(?))>0
+        OR instr(lower(output_json),lower(?))>0 OR instr(lower(error_json),lower(?))>0)
       ORDER BY rowid DESC LIMIT ?`,
       )
       .all(
@@ -66,7 +76,7 @@ export function inspectSnapshot(file: string, args: Record<string, any>) {
         args.functionId ?? "",
         args.env ?? "",
         args.env ?? "",
-        args.query ?? "",
+        ...Array(5).fill(args.query ?? ""),
         limit + 1,
       );
     return { data: rows.slice(0, limit), nextCursor: rows.length > limit ? rows[limit - 1].cursor : null };

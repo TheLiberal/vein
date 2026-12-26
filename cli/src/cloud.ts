@@ -4,12 +4,20 @@ import { link, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export const cloudOrigin = () => new URL(process.env.VEIN_CLOUD_URL || "https://api.vein.run").origin;
+export function cloudOrigin() {
+  const url = new URL(process.env.VEIN_CLOUD_URL || "https://api.vein.run");
+  if (url.origin === "null" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+    throw Error("Invalid VEIN_CLOUD_URL origin");
+  return url.origin;
+}
 const credentials = () => join(homedir(), ".config", "vein", "credentials.json");
 
 export function isCloud(url: string) {
   const target = new URL(url);
-  if (target.origin !== cloudOrigin() && target.hostname !== "api.vein.run") return false;
+  if (target.hostname !== "api.vein.run") {
+    const configured = process.env.VEIN_CLOUD_URL;
+    if (!configured || !URL.canParse(configured) || target.origin !== new URL(configured).origin) return false;
+  }
   if (
     target.origin !== cloudOrigin() ||
     target.username ||
@@ -116,8 +124,12 @@ export async function pull(url: string, out: string) {
     }
     await fd.sync();
     const header = Buffer.alloc(16);
-    await fd.read(header, 0, 16, 0);
-    if (hash.digest("hex") !== response.headers.get("x-vein-sha256") || header.toString() !== "SQLite format 3\0")
+    const { bytesRead } = await fd.read(header, 0, 16, 0);
+    if (
+      bytesRead !== 16 ||
+      hash.digest("hex") !== response.headers.get("x-vein-sha256") ||
+      header.toString() !== "SQLite format 3\0"
+    )
       throw Error("Invalid or incomplete SQLite snapshot");
     await checkDestination();
     await link(tmp, file);

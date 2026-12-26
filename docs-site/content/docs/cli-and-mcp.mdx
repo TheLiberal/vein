@@ -76,7 +76,7 @@ Local commands keep their normal target. For a private Cloud deployment, set `VE
 
 The live Cloud server exposes all 19 tools and three resources. Read tokens permit inspection and bulk previews. Write tokens additionally permit mutations. For every Cloud MCP mutation supply either `dryRun: true` or `confirm: true`. Single-operation previews echo validated arguments locally. Bulk previews query the engine for affected runs. Confirmation never overrides server permissions. The tool table below describes the local schemas.
 
-Only owners can download a snapshot. The host checks database identity and integrity after copying committed SQLite state, including WAL changes. Pull verifies SHA-256 before publishing a private file and refuses existing destinations or SQLite sidecars. Keep the copy out of source control. It contains production payloads and handler registrations.
+Only owners can download a snapshot. The host checks database identity and integrity after copying committed SQLite state, including WAL changes. The portable copy excludes Cloud recovery metadata, journal receipts, cell fences and live worker claims. Pull verifies SHA-256 before publishing a private file and refuses existing destinations or SQLite sidecars. Keep the copy out of source control. It contains production payloads and handler registrations.
 
 Offline mode requires Node 22.13+ with `node:sqlite`. It exposes **list, search, inspect and diagnose runs** with no network or workers. Starting an engine directly on a production copy can dispatch pending jobs. Use `--snapshot` for inspection.
 

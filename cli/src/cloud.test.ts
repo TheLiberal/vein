@@ -106,22 +106,25 @@ test("private login, verified non-clobbering pull and offline inspection", async
   const HOME = mkdtempSync(join(tmpdir(), "vein-login-"));
   const db = new Database(":memory:");
   db.run(
-    "create table runs(id,env,fn_id,status,attempt,max_attempts,run_after_ms,event_id,event_json,output_json,error_json,steps_json,step_telemetry,waiting_child_id,origin_parent_id)",
+    "create table runs(id,env,fn_id,status,attempt,max_attempts,run_after_ms,event_id,event_json,output_json,error_json,steps_json,step_telemetry,waiting_child_id,origin_parent_id,is_failure_run)",
   );
-  db.run("insert into runs values('run','prod','hello','WAITING',0,1,1,'ev','{}','null','','{}','','','')");
+  db.run("insert into runs values('run','prod','hello','WAITING',0,1,1,'ev','{}','null','','{}','','','',0)");
+  db.run("insert into runs values('child','prod','cleanup','FAILED',0,1,1,'ev','{}',NULL,'','{}','','','run',1)");
   db.run("create table event_waiters(run_id,event_name,step_id,expires_at_ms)");
   db.run("insert into event_waiters values('run','payment','step',100)");
   const data = db.serialize();
   db.close();
   let bad = false;
+  let short = false;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(req) {
       if (req.headers.get("authorization") !== "Bearer secret" || new URL(req.url).pathname !== "/v1/snapshot")
         return new Response(null, { status: 403 });
-      return new Response(data, {
-        headers: { "X-Vein-SHA256": bad ? "wrong" : new Bun.CryptoHasher("sha256").update(data).digest("hex") },
+      const bytes = short ? Buffer.from("SQLite format 3") : data;
+      return new Response(bytes, {
+        headers: { "X-Vein-SHA256": bad ? "wrong" : new Bun.CryptoHasher("sha256").update(bytes).digest("hex") },
       });
     },
   });
@@ -141,12 +144,29 @@ test("private login, verified non-clobbering pull and offline inspection", async
     bad = true;
     expect((await pull(file + "3")).code).toBe(1);
     expect(existsSync(file + "3")).toBeFalse();
+    bad = false;
+    short = true;
+    expect((await pull(file + "4")).code).toBe(1);
+    expect(existsSync(file + "4")).toBeFalse();
     expect((await cli(["send", "go", "--snapshot", file], env)).stderr).toContain("only with");
     expect((await cli(["runs", "--snapshot", file], env)).stdout).toContain("hello");
-    const offline = await cli(["mcp", "--snapshot", file], env, [
+    const offline = await cli(["mcp", "--snapshot", file], { ...env, VEIN_CLOUD_URL: "invalid" }, [
       call("diagnose_run", { runId: "run" }),
       call("cancel_run", { runId: "run" }),
+      call("search_runs", { query: "hello{" }),
+      call("inspect_run", { runId: "child" }),
+      call("list_runs"),
     ]);
+    const results = offline.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .sort((a, b) => a.id - b.id);
+    const parsed = (i: number) => JSON.parse(results[i].result.content[0].text);
+    expect(parsed(0).childRunIds).toEqual(["child"]);
+    expect(parsed(2).data).toEqual([]);
+    expect(parsed(3)).toMatchObject({ isFailureHandler: true, runKind: "failure", parentRunId: "run" });
+    expect(parsed(4).data).toHaveLength(2);
     expect(offline.stdout).toContain("waitForEvent: payment");
     expect(offline.stdout).toContain("Unsupported offline operation");
   } finally {
@@ -172,6 +192,11 @@ test("diagnosis distinguishes caught errors and checks observed concurrency", as
       if (path === "/v1/runs/queued") return Response.json({ ...fn, status: "QUEUED" });
       if (path === "/v1/functions")
         return Response.json({ data: [{ id: "billing", env: "prod", concurrency: { limit: 1 } }] });
+      if (!new URL(req.url).searchParams.has("cursor"))
+        return Response.json({
+          data: [{ ...fn, functionId: "billing-other", status: "RUNNING" }],
+          nextCursor: "123",
+        });
       return Response.json({ data: [{ ...fn, status: "RUNNING" }], nextCursor: null });
     },
   });

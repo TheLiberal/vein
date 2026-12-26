@@ -38,6 +38,15 @@ test("owner snapshot includes committed WAL data and checks tenant lineage", asy
     db.run("pragma journal_mode=WAL");
     db.run("create table cloud_identity(tenant text,lineage text)");
     db.run("insert into cloud_identity values(?,?)", [tenant, grant.lineage]);
+    for (const name of [
+      "run_claims",
+      "cell_fence",
+      "cloud_receipts",
+      "cloud_replay",
+    ]) {
+      db.run("create table " + name + "(private_value text)");
+      db.run("insert into " + name + " values('sensitive-host-value')");
+    }
     db.run("create table runs(id text)");
     db.run("insert into runs values('committed')");
     db.run("begin immediate");
@@ -48,8 +57,20 @@ test("owner snapshot includes committed WAL data and checks tenant lineage", asy
     expect(r.headers.get("x-vein-sha256")).toBe(
       new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
     );
+    expect(Buffer.from(bytes).includes("sensitive-host-value")).toBeFalse();
+    expect(Buffer.from(bytes).includes(grant.lineage)).toBeFalse();
+    expect(db.query("select * from run_claims").values()).toEqual([
+      ["sensitive-host-value"],
+    ]);
     const copy = Database.deserialize(bytes);
     try {
+      expect(
+        copy
+          .query("select name from sqlite_schema where name like 'cloud_%'")
+          .values(),
+      ).toEqual([]);
+      expect(copy.query("select * from run_claims").values()).toEqual([]);
+      expect(copy.query("select * from cell_fence").values()).toEqual([]);
       expect(copy.query("select * from runs").values()).toEqual([
         ["committed"],
       ]);
@@ -163,4 +184,23 @@ test("every mutation is denied to readers and dispatch is fenced after reading t
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ path: path + "?cursor=123" });
   }
+});
+
+test("blank environments fail closed and aborted or missing exports release their slot", async () => {
+  const write = request("/e/cloud", "POST");
+  write.headers.set("X-Inngest-Env", "   ");
+  expect((await send(write)).status).toBe(400);
+  const controller = new AbortController();
+  controller.abort();
+  const aborted = new Request(request("/v1/snapshot"), {
+    signal: controller.signal,
+  });
+  expect((await send(aborted, { file: import.meta.path })).status).toBe(503);
+  expect(
+    (
+      await send(request("/v1/snapshot"), {
+        file: import.meta.path + ".missing",
+      })
+    ).status,
+  ).toBe(503);
 });
