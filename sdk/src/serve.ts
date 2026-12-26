@@ -333,8 +333,15 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
       );
     }
+    if (body.events !== undefined &&
+        (!Array.isArray(body.events) || body.events.some(item => typeof item?.name !== "string"))) {
+      return Response.json(
+        { error: "Invalid event batch" },
+        { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
     const event = body.event;
-    const events = body.events && body.events.length > 0 ? body.events : [event];
+    const events = body.events?.length ? body.events : [event];
     if (body.steps !== undefined && (!body.steps || typeof body.steps !== "object" || Array.isArray(body.steps))) {
       return Response.json(
         { error: "Invalid step map" },

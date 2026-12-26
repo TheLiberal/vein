@@ -799,3 +799,23 @@ test("failed handlers cancel queued writes before asynchronous afterExecution ho
   expect(res.status).toBe(500);
   expect(writes).toBe(0);
 });
+
+test("invalid event batches fail without retry before middleware or handler execution", async () => {
+  let calls = 0;
+  const client = new Inngest({ id: "app", isDev: true, middleware: [
+    new InngestMiddleware({ name: "observe", init: () => {
+      calls++;
+      return {};
+    } }),
+  ] });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async () => ++calls);
+  const { POST } = serve({ client, functions: [fn] });
+  for (const events of ["bad", null, { length: 1 }, [null], [{ name: 42 }]]) {
+    const res = await POST(new Request("http://localhost/?fnId=task", {
+      method: "POST", body: JSON.stringify({ event: { name: "start" }, events }),
+    }));
+    expect(res.status).toBe(400);
+    expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+  }
+  expect(calls).toBe(0);
+});
