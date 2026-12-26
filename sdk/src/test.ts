@@ -4,7 +4,8 @@
 import { executeTurn, validEventBatch } from "./execution.js";
 import { internalEvents, describeError, NonRetriableError, isTerminalError, StepError, type StepOpcode } from "./errors.js";
 import type { InngestFunction } from "./function.js";
-import { createStepTurn, isRecord, validStepMap } from "./step.js";
+import { isRecord } from "./inputs.js";
+import { createStepTurn, validStepMap } from "./step.js";
 import type { EventPayload, Logger } from "./types.js";
 
 export interface TestEngineOptions<TFn extends InngestFunction<any, any> = InngestFunction<any, any>> {

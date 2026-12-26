@@ -213,8 +213,12 @@ test("encrypted events must match the declared trigger, batch and wait types", a
   });
   await client.send(["start", "other", "approved"].map(name => ({ name, data: {} })));
   const [start, other, approved] = events;
-  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
-    step.waitForEvent("wait", { event: "approved", timeout: "1h" }));
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => {
+    const options = { event: "approved", timeout: "1h" as const };
+    const pending = step.waitForEvent("wait", options);
+    options.event = "other";
+    return pending;
+  });
   const { POST } = serve({ client, functions: [fn] });
   const wait = (data: any) => ({ wait: { data } });
   expect((await POST(post(other, wait(approved)))).status).toBe(400);
@@ -1123,4 +1127,52 @@ test("durable fetch keeps Bun proxy routing with captured headers and body", asy
     expect(out.result).toBe("proxied");
     expect(requests).toEqual(["POST:original:payload"]);
   } finally { proxy.stop(true); }
+});
+
+test("direct and durable sends preserve redaction and capture reused data", async () => {
+  class Account {
+    id = 42;
+    internal = "private field";
+    toJSON() { return { id: this.id }; }
+  }
+  const sent: any[] = [];
+  const client = new Inngest({ id: "app", fetch: async (_, init) => {
+    const events = JSON.parse(String(init?.body));
+    sent.push(...events);
+    return Response.json({ ids: events.map((e: any) => e.id ?? crypto.randomUUID()) });
+  } });
+  const hidden = Object.defineProperty({ internal: "private field" }, "toJSON", { value: () => "redacted" });
+  const event = { name: "send", data: { account: new Account(), hidden, nested: { n: 0 } } };
+  const sends = [];
+  for (let i = 0; i < 3; i++) {
+    event.data.nested.n = i;
+    sends.push(client.send(event));
+  }
+  await Promise.all(sends);
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => step.sendEvent("emit", event));
+  const result = await new TestEngine({ function: fn }).execute();
+  expect(sent.map(e => e.data.nested.n).sort()).toEqual([0, 1, 2]);
+  expect(result.sentEvents).toHaveLength(1);
+  for (const e of [...sent, ...result.sentEvents]) {
+    expect(e.data.account).toEqual({ id: 42 });
+    expect(e.data.hidden).toBe("redacted");
+  }
+});
+
+test("AI callbacks and explicit step arguments retain their registration values", async () => {
+  const client = new Inngest({ id: "app" });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) => {
+    const args = { nested: { n: 0 } };
+    const options = { run: () => -1 };
+    const tasks = [];
+    for (let i = 0; i < 3; i++) {
+      args.nested.n = i;
+      options.run = () => i;
+      tasks.push(step.ai.wrap("wrapped", arg => arg.nested.n, args),
+        step.ai.infer("infer", options), step.run("run", arg => arg.nested.n, args));
+    }
+    return Promise.all(tasks);
+  });
+  const result = await new TestEngine({ function: fn }).execute();
+  expect(result.result).toEqual([0, 0, 0, 1, 1, 1, 2, 2, 2]);
 });

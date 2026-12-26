@@ -1,3 +1,4 @@
+import { copyInput, isRecord } from "./inputs.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
@@ -49,23 +50,6 @@ function snapshot<T>(prepare: () => T): () => T {
   }
 }
 
-// Copy mutable containers without stripping class prototypes or rejecting
-// properties that JSON serialization would omit. Middleware still sees Dates.
-function copyInput<T>(value: T, seen = new WeakMap<object, any>()): T {
-  if (value instanceof Date) return new Date(value.getTime()) as T;
-  if (value instanceof URL) return new URL(value.href) as T;
-  if (!Array.isArray(value) && !isRecord(value)) return value;
-  if (seen.has(value)) return seen.get(value);
-  const copy = Array.isArray(value) ? new Array(value.length) : Object.create(Object.getPrototypeOf(value));
-  seen.set(value, copy);
-  for (const [key, item] of Object.entries(value)) {
-    Object.defineProperty(copy, key, {
-      value: copyInput(item, seen), enumerable: true, writable: true, configurable: true,
-    });
-  }
-  return copy;
-}
-
 // Keep runtime options such as Bun proxy, Node dispatcher and Next cache
 // settings on the fetch call. Request alone does not retain those options.
 function captureFetch(input: string | URL | Request, init?: RequestInit): [string | URL | Request, RequestInit?] {
@@ -109,12 +93,6 @@ function durationToString(d: TimeStr | number | Date): string {
   if (d instanceof Date) return d.toISOString();
   if (typeof d === "number") return `${Math.max(0, Math.floor(d))}ms`;
   return String(d);
-}
-
-export function isRecord(value: unknown): value is Record<string, any> {
-  if (value === null || typeof value !== "object") return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function validEnvelope(entry: unknown): boolean {
@@ -384,7 +362,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         return replayData(id);
       }
 
-      return executeRun<StepReturn<Awaited<T>>>(id, name, () => fn(...input));
+      if (batchClosed) return neverResolve<never>();
+      const args = snapshot(() => copyInput(input));
+      return executeRun<StepReturn<Awaited<T>>>(id, name, () => fn(...args()));
     },
 
     async sleep(idOrOptions: StepIdOrOptions, duration: TimeStr | number): Promise<void> {
@@ -431,11 +411,12 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
+      const expectedEvent = opts.event;
       if (hasMemoized(id)) {
         return resumeControl(() => replay(async () => {
           const event = unwrapMemoized(id);
           if (!codec || event === null) return event;
-          if (event?.name !== opts.event) throw new NonRetriableError("Unexpected encrypted wait event type");
+          if (event?.name !== expectedEvent) throw new NonRetriableError("Unexpected encrypted wait event type");
           return await codec.event(event) as TEvent;
         }));
       }
@@ -449,7 +430,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         id,
         name,
         opts: {
-          event: opts.event,
+          event: expectedEvent,
           timeout: durationToString(opts.timeout),
           ...(ifExpr ? { if: ifExpr } : {}),
         },
@@ -557,7 +538,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
     ai: {
       infer(id, opts) {
-        return stepTools.run(id, () => opts.run());
+        return stepTools.run(id, opts.run.bind(copyInput(opts)));
       },
       async wrap<T>(
         id: string,
