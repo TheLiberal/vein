@@ -1,6 +1,8 @@
+# Replace the unreleased GHCR image with your own published build. See docs/HOSTING.md.
 # DigitalOcean App Platform spec for Vein
 # Note: App Platform containers are ephemeral, so set VEIN_BACKUP_S3_URL (DigitalOcean Spaces / S3 / R2)
 # for durable SQLite WAL persistence across restarts.
+# Supply three distinct random secrets in App Platform before deploying.
 name: vein-engine
 region: nyc
 services:
@@ -28,13 +30,25 @@ services:
         value: "true"
       - key: VEIN_SIGNING_KEY
         type: SECRET
-        value: "CHANGE_ME"
+        value: ""
       - key: VEIN_EVENT_KEY
         type: SECRET
-        value: "CHANGE_ME"
+        value: ""
       - key: VEIN_ADMIN_TOKEN
         type: SECRET
-        value: "CHANGE_ME"
+        value: ""
       - key: VEIN_BACKUP_S3_URL
+        type: SECRET
+        value: ""
+      - key: VEIN_BACKUP_S3_ENDPOINT
+        type: SECRET
+        value: ""
+      - key: VEIN_BACKUP_S3_REGION
+        type: SECRET
+        value: ""
+      - key: AWS_ACCESS_KEY_ID
+        type: SECRET
+        value: ""
+      - key: AWS_SECRET_ACCESS_KEY
         type: SECRET
         value: ""

@@ -1,4 +1,4 @@
-import { Inngest, serve } from "vein-sdk";
+import { Inngest, serve } from "@vein-dev/sdk";
 
 const VEIN_URL = process.env.VEIN_BASE_URL ?? "http://127.0.0.1:8288";
 const PORT = Number(process.env.PORT ?? 4103);

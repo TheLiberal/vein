@@ -1,6 +1,7 @@
 services:
   vein:
-    image: ghcr.io/theliberal/vein:latest
+    # Set VEIN_IMAGE to your build until the GHCR image is published. See docs/HOSTING.md.
+    image: "${VEIN_IMAGE:-ghcr.io/theliberal/vein:latest}"
     container_name: vein-engine
     restart: unless-stopped
     ports:
@@ -15,6 +16,19 @@ services:
       VEIN_ADMIN_TOKEN: "${VEIN_ADMIN_TOKEN:?Set VEIN_ADMIN_TOKEN}"
       VEIN_OUTBOUND_PROXY: "${VEIN_OUTBOUND_PROXY:-}"
       VEIN_APP_URL: "${VEIN_APP_URL:-}"
+      VEIN_EXPECT_EXISTING_DB: "${VEIN_EXPECT_EXISTING_DB:-0}"
+      VEIN_BACKUP_RESTORE_URL: "${VEIN_BACKUP_RESTORE_URL:-}"
+      VEIN_BACKUP_S3_URL: "${VEIN_BACKUP_S3_URL:-}"
+      VEIN_BACKUP_S3_ENDPOINT: "${VEIN_BACKUP_S3_ENDPOINT:-}"
+      VEIN_BACKUP_S3_REGION: "${VEIN_BACKUP_S3_REGION:-}"
+      AWS_ACCESS_KEY_ID: "${VEIN_BACKUP_S3_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${VEIN_BACKUP_S3_SECRET_ACCESS_KEY:-}"
+      AWS_SESSION_TOKEN: "${VEIN_BACKUP_S3_SESSION_TOKEN:-}"
+      VEIN_BACKUP_S3_URL_2: "${VEIN_BACKUP_S3_URL_2:-}"
+      VEIN_BACKUP_S3_SECONDARY_ENDPOINT: "${VEIN_BACKUP_S3_SECONDARY_ENDPOINT:-}"
+      VEIN_BACKUP_S3_2_REGION: "${VEIN_BACKUP_S3_2_REGION:-}"
+      VEIN_BACKUP_S3_2_ACCESS_KEY_ID: "${VEIN_BACKUP_S3_2_ACCESS_KEY_ID:-}"
+      VEIN_BACKUP_S3_2_SECRET_ACCESS_KEY: "${VEIN_BACKUP_S3_2_SECRET_ACCESS_KEY:-}"
     volumes:
       - vein_data:/data
     healthcheck:

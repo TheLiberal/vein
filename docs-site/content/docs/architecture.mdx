@@ -21,7 +21,7 @@ In `engine/main.blood`, Vein spawns **4 dedicated worker threads**, each wrapped
 All engine state — apps, functions, events, runs, memoized step outputs, concurrency leases, debounce timers, crons, and realtime channels — lives in a single embedded pure-Blood SQLite 3 WAL database (`bsqlite`).
 
 ### Durability Modes
-- **Production (`--prod` or `--sync-mode full`):** Executes `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`. Every committed transaction flushes WAL frames to durable disk storage (`fsync`).
+- **Full durability (`--prod` or `--sync-mode full`):** Executes `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`. Every committed transaction flushes WAL frames to durable disk storage (`fsync`).
 - **Local Dev (`vein dev`):** Defaults to `--sync-mode normal` (`PRAGMA synchronous = NORMAL`) for ultra-fast local iteration.
 - **Group-Committed Event Ingestion:** When `POST /e/{eventKey}` receives an array of events, Vein wraps the entire batch in a single `BEGIN` / `COMMIT` WAL transaction so thousands of events ingest in milliseconds with a single `fsync`.
 

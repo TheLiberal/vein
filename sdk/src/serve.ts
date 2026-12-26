@@ -1,3 +1,4 @@
+import { SDK_HEADER, SDK_VERSION } from "./version.js";
 import type { Inngest } from "./client.js";
 import {
   internalEvents,
@@ -142,7 +143,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       appVersion: client.appVersion ?? "",
       env: client.env ?? "",
       framework: "vein-fetch",
-      sdk: "vein:v0.1.0",
+      sdk: SDK_HEADER,
       deployType: "ping",
       functions: functions.map((fn) => fn.getConfig(client.id, appUrl)),
     };
@@ -158,15 +159,15 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         mode: client.isDev ? "dev" : "cloud",
         schema_version: "2024-05-24",
         sdk_language: "ts",
-        sdk_version: "vein-0.1.0",
+        sdk_version: `vein-${SDK_VERSION}`,
         app_id: client.id,
         url: appUrl,
       },
       {
         status: 200,
         headers: {
-          "X-Inngest-SDK": "vein:v0.1.0",
-          "X-Vein-SDK": "0.1.0",
+          "X-Inngest-SDK": SDK_HEADER,
+          "X-Vein-SDK": SDK_VERSION,
         },
       }
     );
@@ -241,7 +242,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       const bodyStr = JSON.stringify(payload);
       const regHeaders: Record<string, string> = {
         "Content-Type": "application/json",
-        "X-Inngest-SDK": "vein:v0.1.0",
+        "X-Inngest-SDK": SDK_HEADER,
       };
       if (adminToken) {
         regHeaders["Authorization"] = `Bearer ${adminToken}`;
@@ -273,7 +274,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
     }
 
     const respHeaders: Record<string, string> = {
-      "X-Inngest-SDK": "vein:v0.1.0",
+      "X-Inngest-SDK": SDK_HEADER,
     };
     // Only emit X-Vein-Ownership-Proof on verified pull-sync requests (and in non-dev mode,
     // only when serveHost is explicitly configured so untrusted Host headers can never be signed).
@@ -469,7 +470,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       if (interrupt) {
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
-          "X-Inngest-SDK": "vein:v0.4.0",
+          "X-Inngest-SDK": SDK_HEADER,
         };
         if (interrupt.noRetry) {
           headers["X-Inngest-No-Retry"] = "true";
@@ -509,7 +510,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         const err = resultBox.error;
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
-          "X-Inngest-SDK": "vein:v0.4.0",
+          "X-Inngest-SDK": SDK_HEADER,
         };
         let status = 500;
         if (
@@ -538,7 +539,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         status: 200,
         headers: {
           "Content-Type": "application/json",
-          "X-Inngest-SDK": "vein:v0.4.0",
+          "X-Inngest-SDK": SDK_HEADER,
         },
         body: JSON.stringify(resultBox.data === undefined ? null : resultBox.data),
       };
@@ -593,7 +594,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
         status: 200,
         headers: {
           "Content-Type": "application/json",
-          "X-Inngest-SDK": "vein:v0.4.0",
+          "X-Inngest-SDK": SDK_HEADER,
           "X-Vein-Streaming": "keepalive",
         },
       });

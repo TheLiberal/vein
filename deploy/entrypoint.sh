@@ -183,6 +183,29 @@ build_exec_cmd() {
   printf '%s' "$_cmd"
 }
 
+# Litestream uses path-style requests when an endpoint is explicit.
+write_s3_opts() {
+  case "$2" in s3://*) ;; *) return 0 ;; esac
+  _endpoint="$3"
+  _region="$4"
+  if [ -n "$_endpoint" ]; then
+    case "$_endpoint" in
+      http://?*|https://?*) ;;
+      *) echo "vein: expected an HTTP(S) backup endpoint" >&2; exit 2 ;;
+    esac
+    case "$_endpoint" in
+      *[!a-zA-Z0-9.:/_-]*) echo "vein: invalid backup endpoint" >&2; exit 2 ;;
+      https://*.r2.cloudflarestorage.com|https://*.r2.cloudflarestorage.com/) _region="${_region:-auto}" ;;
+    esac
+    printf '        endpoint: "%s"\n' "$_endpoint" >> "$1"
+  fi
+  case "$_region" in
+    "") ;;
+    *[!a-zA-Z0-9_-]*) echo "vein: invalid backup region" >&2; exit 2 ;;
+    *) printf '        region: "%s"\n' "$_region" >> "$1" ;;
+  esac
+}
+
 write_replica_opts() {
   _cfg="$1"
   printf '        sync-interval: %s\n' "$SYNC_INTERVAL" >> "$_cfg"
@@ -216,6 +239,7 @@ dbs:
         url: ${_primary_url}
 EOF
   write_replica_opts "$_cfg"
+  write_s3_opts "$_cfg" "$_primary_url" "${VEIN_BACKUP_S3_ENDPOINT:-}" "${VEIN_BACKUP_S3_REGION:-}"
 
   if [ -n "$_secondary_url" ]; then
     cat >> "$_cfg" <<EOF
@@ -229,9 +253,7 @@ EOF
     if [ -n "${VEIN_BACKUP_S3_2_SECRET_ACCESS_KEY:-}" ]; then
       printf '        secret-access-key: "%s"\n' "$VEIN_BACKUP_S3_2_SECRET_ACCESS_KEY" >> "$_cfg"
     fi
-    if [ -n "${VEIN_BACKUP_S3_2_REGION:-}" ]; then
-      printf '        region: "%s"\n' "$VEIN_BACKUP_S3_2_REGION" >> "$_cfg"
-    fi
+    write_s3_opts "$_cfg" "$_secondary_url" "${VEIN_BACKUP_S3_SECONDARY_ENDPOINT:-}" "${VEIN_BACKUP_S3_2_REGION:-}"
   fi
 }
 
@@ -658,7 +680,8 @@ if [ -n "${VEIN_BACKUP_S3_URL:-}" ]; then
     exit 2
   fi
 
-  CFG="${VEIN_LITESTREAM_CFG:-/tmp/litestream.yml}"
+  umask 077
+  CFG="${VEIN_LITESTREAM_CFG:-$(mktemp)}"
   HAS_SECONDARY=0
   PRIMARY_BASE="$VEIN_BACKUP_S3_URL"
   SECONDARY_BASE="${VEIN_BACKUP_S3_URL_2:-}"

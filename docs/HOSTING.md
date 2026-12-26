@@ -28,13 +28,27 @@ Vein's architecture is deliberately designed around **local NVMe IOPS** and **ze
 
 ---
 
+## Building the container
+
+The GHCR image is unreleased. On Ubuntu 24.04 with Blood 0.0.21, use the same CPU architecture as the deployment target. From the repository root run
+
+```bash
+mkdir -p bin
+(cd engine && blood pkg update && blood check && blood build vein.main -o ../bin/vein --release)
+export VEIN_IMAGE=vein:local
+docker build -f deploy/Dockerfile --build-arg BIN_PATH=bin/vein -t "$VEIN_IMAGE" .
+docker run --rm --entrypoint litestream "$VEIN_IMAGE" version
+```
+
+Local Compose reads `VEIN_IMAGE`. For remote deployments, publish the image to a registry your host can access and replace the image reference in your template. Pass the built binary to `sudo sh deploy/vps-setup.sh vein.yourdomain.com ./bin/vein`. For Litestream, use the source-built engine above because GitHub v0.4.2 ignores `VEIN_LITESTREAM`.
+
 ## 3. Recommended Hosting Providers (Ranked by Value)
 
 ### Tier 1: Best Overall Value — **Hetzner Cloud (CAX11 / CPX11)**
 - **Spec:** 2 vCPU ARM64, 4 GB RAM, 40 GB local NVMe, 20 TB egress
 - **Cost:** **€3.79/mo (~$4.20/mo)**
 - **Throughput:** ~10,000 steps/sec, 50M+ steps/month
-- **Setup:** Copy `bin/vein` + `deploy/systemd/vein.service` + Caddy for automatic TLS.
+- **Setup:** Use `deploy/vps-setup.sh` for systemd and Caddy. For manual installs, put the engine in `/usr/local/bin/vein`, create a `vein` user and group with write access to `/var/lib/vein`, and install `deploy/systemd/vein.service`. Before starting it, create a root-owned `/etc/vein.env` (mode `0600`) with separate random values for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY` and `VEIN_ADMIN_TOKEN`, one assignment per line.
 - **Best for:** Startups, SaaS apps (like Acquisity), indie hackers, high-volume multi-step AI/outreach pipelines.
 
 ### Tier 2: Best One-Command Global Edge — **Fly.io**
@@ -46,7 +60,7 @@ Vein's architecture is deliberately designed around **local NVMe IOPS** and **ze
 ### Tier 3: Best Docker PaaS — **Railway / Coolify / Render**
 - **Spec:** 1 vCPU, 512 MB RAM + Persistent Volume
 - **Cost:** **~$5–$8/mo**
-- **Setup:** Use the prebuilt multi-arch image (`ghcr.io/theliberal/vein:latest`), or build locally with `docker build -f deploy/Dockerfile --build-arg BIN_PATH=bin/vein .` after compiling `bin/vein`; mount `/data` and set `VEIN_DB=/data/vein.db` along with strong secrets for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN` (production mode warns rather than failing closed if credentials are omitted).
+- **Setup:** [Build and publish a Linux image](../docs-site/content/docs/self-hosting/deploy.mdx#build-the-container-image) for the target architecture; mount `/data` and set `VEIN_DB=/data/vein.db` along with strong secrets for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY`, and `VEIN_ADMIN_TOKEN`. In production the source build warns about missing credentials and rejects requests that require them.
 
 ### Tier 4: Zero Ops — **Vein Cloud (Planned)**
 *(Not yet open; launches first as an isolated async-DR design-partner tier. See [CLOUD_ARCHITECTURE.md](CLOUD_ARCHITECTURE.md) for full architecture, launch prerequisites, and unit economics.)*
