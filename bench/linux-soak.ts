@@ -129,11 +129,12 @@ async function main() {
       }
     }
     await request("/api/v1/apps/sync", { url: `${server.url}api/inngest` });
-    conn = await connect({ apps: [{ client: worker, functions: [connected] }], pollIntervalMs: 20 });
     return engine;
   }
   try {
     let proc = await boot();
+    // Keep the worker alive so pending acknowledgements can retry as soon as the engine restarts.
+    conn = await connect({ apps: [{ client: worker, functions: [connected] }], pollIntervalMs: 20 });
     db = new Database(path, { readonly: true });
     db.exec("PRAGMA busy_timeout=5000");
     if (drill) {
@@ -248,7 +249,6 @@ async function main() {
         proc.kill("SIGKILL");
         await proc.exited;
         if (proc.signalCode !== "SIGKILL") throw new Error("Engine exited before planned crash");
-        await conn!.close();
         crashes++;
         proc = await boot();
       }
@@ -286,7 +286,7 @@ async function main() {
     sample(proc.pid, path);
     if (replica) {
       // Stop writers before the final sync so no fresh checkpoint races the flush.
-      await conn!.close();
+      await conn.close();
       proc.kill("SIGTERM");
       if ((await proc.exited) !== 0) throw new Error("Engine shutdown failed");
       await Bun.sleep(2000);
