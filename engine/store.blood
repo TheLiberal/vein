@@ -1377,6 +1377,14 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { bsqlite.Error }
 {
+    return s.route_event_in_tx(ev_val, env_raw, ts_now, "")?
+}
+
+// Only engine-generated failures can select the implicit compensation trigger.
+priv fn Store.route_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: str, ts_now: i64, failure_target: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { bsqlite.Error }
+{
     let env_name = if env_raw.is_empty() { "prod" } else { env_raw }
     let ev_name = match ev_val.get_view("name") {
         .Some(v) => v.as_str() ?? ""
@@ -1461,7 +1469,7 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
     // 2. Process `cancelOn` and trigger matching via indexed `function_events` lookup (O(1) per event, scoped by env)
     let env_p: Vec<bsqlite.OwnedVal> = [txt(env_name.clone()), txt(ev_name.clone())]
     let fns_rs = s.db.query_params(
-        "SELECT DISTINCT f.id, f.app_url, f.triggers_json, f.retries, f.concurrency_json, f.debounce_json, f.cancel_on_json, f.idempotency_expr, f.priority_expr, f.rate_limit_json, f.batch_events_json, f.singleton_json, f.timeouts_json FROM function_events fe JOIN functions f ON f.env = fe.env AND f.id = fe.fn_id WHERE fe.env = ? AND fe.event_name = ?",
+        "SELECT DISTINCT f.id, f.app_url, f.triggers_json, f.retries, f.concurrency_json, f.debounce_json, f.cancel_on_json, f.idempotency_expr, f.priority_expr, f.rate_limit_json, f.batch_events_json, f.singleton_json, f.timeouts_json, f.has_on_failure FROM function_events fe JOIN functions f ON f.env = fe.env AND f.id = fe.fn_id WHERE fe.env = ? AND fe.event_name = ?",
         env_p.view_of(),
     )?
     for fi in 0..fns_rs.rows.len() {
@@ -1533,7 +1541,8 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
 
         // 3. Check function triggers
         let trig_list = try { std.json.decode<std.json.Value>(triggers_json)? } catch { _ => std.json.Value.Null }
-        let triggered = false
+        let compensation = !failure_target.is_empty() && failure_target == fn_id && cell_i64(fns_rs, fi, 13) != 0
+        let triggered = compensation
         match trig_list {
             .List { items: t_items } => {
                 for ti in 0..t_items.len() {
@@ -1562,7 +1571,7 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
         if !triggered { continue }
 
         // Check idempotency key (24h window)
-        let idem_key = if !idem_expr.is_empty() {
+        let idem_key = if !compensation && !idem_expr.is_empty() {
             eval_expr_str(idem_expr, canonical_val.clone(), .None)
         } else {
             ""
@@ -1588,7 +1597,7 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
         }
 
         // Check rateLimit (hard drop beyond limit per period)
-        if !rate_limit_json.is_empty() && rate_limit_json != "null" {
+        if !compensation && !rate_limit_json.is_empty() && rate_limit_json != "null" {
             let rlv = try { std.json.decode<std.json.Value>(rate_limit_json)? } catch { _ => std.json.Value.Null }
             let rl_limit = match rlv.get_view("limit") { .Some(v) => v.as_i64() ?? 0, .None => 0 }
             let rl_period = match rlv.get_view("period") {
@@ -1622,7 +1631,7 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
         // Check singleton (`skip` drops new run if active; `cancel` cancels existing active runs)
         let sing_key = ""
         let skipped_singleton = false
-        if !singleton_json.is_empty() && singleton_json != "null" {
+        if !compensation && !singleton_json.is_empty() && singleton_json != "null" {
             let sv = try { std.json.decode<std.json.Value>(singleton_json)? } catch { _ => std.json.Value.Null }
             let smode = match sv.get_view("mode") { .Some(v) => v.as_str() ?? "skip", .None => "skip" }
             let skexpr = match sv.get_view("key") { .Some(v) => v.as_str() ?? "", .None => "" }
@@ -1656,7 +1665,7 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
         let batched_existing = false
         let status = RunStatus.Queued
         let run_after = ts_now
-        if !batch_events_json.is_empty() && batch_events_json != "null" {
+        if !compensation && !batch_events_json.is_empty() && batch_events_json != "null" {
             let bv = try { std.json.decode<std.json.Value>(batch_events_json)? } catch { _ => std.json.Value.Null }
             let max_size = match bv.get_view("maxSize") { .Some(v) => v.as_i64() ?? 1, .None => 1 }
             let b_timeout_ms = match bv.get_view("timeout") {
@@ -1700,7 +1709,7 @@ pub fn Store.ingest_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
         let deb_key = ""
         let deb_deadline: i64 = 0
         let debounced_existing = false
-        if !debounce_json.is_empty() && debounce_json != "null" {
+        if !compensation && !debounce_json.is_empty() && debounce_json != "null" {
             let dval = try { std.json.decode<std.json.Value>(debounce_json)? } catch { _ => std.json.Value.Null }
             if dval.get_view("period") is .Some(pv) {
                 if pv.as_str() is .Some(p_str) {
@@ -2706,6 +2715,17 @@ pub fn Store.retry_or_fail_run(mut s: Store, run: RunRecord, error_msg: str, no_
     fails { bsqlite.Error }
 {
     let err_json = "{\"name\":\"Error\",\"message\":${json_quote(error_msg.clone())}}"
+    // The SDK returns structured errors over HTTP. Preserve their fields while
+    // retaining plain messages for transport failures and step opcodes.
+    if error_msg.starts_with("{") {
+        let detail = try { std.json.decode<std.json.Value>(error_msg.clone())? } catch { _ => std.json.Value.Null }
+        let name = match detail.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let message = match detail.get_view("message") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if !name.is_empty() && !message.is_empty() {
+            let stack = match detail.get_view("stack") { .Some(v) => v.as_str() ?? "", .None => "" }
+            err_json = "{\"name\":${json_quote(name)},\"message\":${json_quote(message)},\"stack\":${json_quote(stack)}}"
+        }
+    }
     let next_attempt = run.attempt + 1
     if !no_retry && next_attempt < run.max_attempts {
         let base_ms = if run.retry_base_ms >= 0 { run.retry_base_ms } else { s.retry_base_ms }
@@ -2760,7 +2780,7 @@ pub fn Store.retry_or_fail_run(mut s: Store, run: RunRecord, error_msg: str, no_
         let fail_val = try { std.json.decode<std.json.Value>(fail_ev_str)? } catch { _ => std.json.Value.Null }
         match fail_val {
             .Object { .. } => {
-                let _ = s.ingest_event_in_tx(fail_val, run_env, ts_now)?
+                let _ = s.route_event_in_tx(fail_val, run_env, ts_now, run.fn_id.clone())?
             }
             _ => {}
         }
