@@ -1,0 +1,254 @@
+---
+title: Self-Hosted HA & Multi-Cloud Stack
+description: Deploy the exact same multi-cloud HA architecture that powers Vein Cloud (vein.run) on your own infrastructure — complete with an agent-runnable recipe, quorum invariants, and zero-lock-in migration.
+---
+
+We believe durable workflow infrastructure should have **zero black boxes and zero lock-in**. Every line of the control plane, edge gateway, host agent, console UI, and Terraform that powers **Vein Cloud (`vein.run`)** lives openly in [`cloud/`](https://github.com/TheLiberal/vein/tree/main/cloud).
+
+You can run the exact same stack yourself — either manually or by handing this page directly to a coding agent — and move raw SQLite state in either direction at any time with `vein pull`.
+
+## Choose Your HA Tier
+
+| Tier | Architecture | RPO / Failover | Monthly Cost | Best For |
+|---|---|---|---|---|
+| **Single-Node** | 1 Blood engine + SQLite WAL + Litestream → S3/R2 | ~1s RPO, manual/systemd restart | **$4–$10/mo** | Solo devs, startups, staging |
+| **2-Node Litestream HA** | Primary Blood engine + Litestream → S3/R2 + warm standby | ~1s RPO, &lt;15s scripted promotion | **$12–$25/mo** | Single-org production teams |
+| **Multi-Cloud HA (`vein.run` stack)** | Cloudflare Edge + Durable Object Journal + PlanetScale 3-region lease quorum + Fly.io NVMe cell pool + AWS Ohio warm standby & cross-account S3 vault | 0-event-loss journal, fenced epoch failover, multi-tenant isolation | **$60–$150/mo** | Multi-tenant SaaS, strict HA/compliance |
+
+---
+
+## Tier 1: 2-Node Litestream HA (~$12/mo)
+
+If you are self-hosting for a single company and don't need multi-tenant billing or per-tenant network namespaces, **2-Node Litestream HA** gives you continuous ~1s WAL replication to S3/R2 and instant warm-standby recovery:
+
+1. **Primary node** (Hetzner ARM64 VPS or Fly.io machine with NVMe):
+   - Run `vein --prod --db /var/lib/vein/vein.db --port 8288`
+   - Run `litestream replicate -config /etc/litestream.yml` replicating `/var/lib/vein/vein.db` every `1s` to S3 or Cloudflare R2.
+2. **Standby node** (different AZ or cloud):
+   - Keep `vein` binary + `litestream` installed, service stopped.
+   - On primary loss (fence primary first so both never dispatch simultaneously):
+     ```bash
+     litestream restore -if-replica-exists -o /var/lib/vein/vein.db s3://your-bucket/vein/vein.db
+     systemctl start vein
+     ```
+   - Point DNS / load balancer to the standby. Because Vein stores every run, step memo, timer, and lease in SQLite WAL, in-flight workflows resume cleanly from their last committed step.
+
+---
+
+## Tier 2: Full Multi-Cloud HA (Exact `vein.run` Stack)
+
+This is the exact production architecture deployed at **`vein.run`**. Every component is designed so no single cloud outage can lose accepted events or cause split-brain execution:
+
+```
+Clients / SDKs / Webhooks
+        │
+        ▼
+┌──────────────────────────────────────┐
+│  Cloudflare Worker (api.<domain>)    │  ← Durable Object SQLite Journal (0-event-loss buffer)
+│  + Console SPA (app.<domain>)        │  ← Run Inspector, Waterfall, Replay, Browser Decryption
+└──────────────┬───────────────────────┘
+               │ HMAC-signed routes & management grants
+               ▼
+┌──────────────────────────────────────┐
+│  Control Plane (Fly.io)              │  ← PlanetScale Catalog + 3-Region Lease Quorum Voters
+│  cloud/control-plane/server.ts       │  ← RBAC, Environments, Alerts, Billing, Audit Logs
+└──────────────┬───────────────────────┘
+               │ Epoch-fenced cell leases
+       ┌───────┴───────┐
+       ▼               ▼
+┌──────────────┐ ┌─────────────────────┐
+│ Primary Pool │ │ AWS Ohio Standby    │
+│ Fly.io NVMe  │ │ direct.<domain> NLB │
+│ netns+setpriv│ │ + Cross-Account S3  │
+│ Blood + R2   │ │   Immutable Vault   │
+└──────────────┘ └─────────────────────┘
+```
+
+### Prerequisites & Tooling Check
+
+Before starting, verify these CLIs are installed and authenticated:
+
+```bash
+bun --version        # >= 1.4.5
+fly version          # Fly.io CLI (authenticated via `fly auth login`)
+pscale version       # PlanetScale CLI (authenticated via `pscale auth login`)
+cf --version         # Cloudflare CLI (authenticated via `cf auth login`)
+aws --version        # AWS CLI v2 (optional: required for Ohio standby & vault)
+terraform version    # >= 1.6 (optional: for cloud/infra/aws.tf)
+```
+
+---
+
+### Step 1 — Storage & Replication Buckets (Cloudflare R2 + AWS S3)
+
+1. **Create a Cloudflare R2 bucket** for continuous Litestream LTX replication:
+   ```bash
+   cf r2 buckets create vein-cloud-replicas --location-hint ENAM
+   ```
+2. **Create AWS S3 buckets** (recommended: separate `vein-cloud` and `vein-vault` AWS accounts so even a compromised runtime account cannot delete archived vault backups):
+   - Primary replica bucket: `s3://vein-cloud-replicas-<account-id>`
+   - State bucket: `s3://vein-cloud-state-<account-id>`
+   - Immutable cross-account vault bucket (Object Lock / Governance or Compliance mode) via [`cloud/infra/aws.tf`](https://github.com/TheLiberal/vein/blob/main/cloud/infra/aws.tf).
+3. **DNS & CAA record** (required before requesting an AWS ACM cert for `direct.<domain>`):
+   - Add a Cloudflare CAA record on your root domain: `0 issue "amazon.com"` (alongside your existing Let's Encrypt / Google Trust Services CAA records).
+
+---
+
+### Step 2 — PlanetScale Catalog + 3-Region Lease Quorum
+
+Vein Cloud enforces a **4-distinct-hostnames invariant** in `cloud/control-plane/server.ts`: the catalog DB and the 3 lease quorum voters **must resolve to 4 distinct hostnames** so a single regional proxy failure cannot take down lease consensus.
+
+1. Create 4 Postgres databases across distinct regions:
+   ```bash
+   pscale database create vein-cloud-catalog --region aws-us-east-2 --cluster-size PS_10
+   pscale database create vein-cloud-voter-1 --region us-east      --cluster-size PS_10
+   pscale database create vein-cloud-voter-2 --region us-west      --cluster-size PS_10
+   pscale database create vein-cloud-voter-3 --region eu-west      --cluster-size PS_10
+   ```
+2. Apply migrations to `vein-cloud-catalog` in order:
+   - `cloud/control-plane/001.sql`
+   - `cloud/control-plane/002.sql`
+   - `cloud/control-plane/003_auth_teams.sql`
+   - `cloud/control-plane/004_envs_webhooks.sql`
+   - `cloud/control-plane/005_billing_alerts.sql`
+3. Apply `cloud/control-plane/voter.sql` to all three voter databases (`voter-1`, `voter-2`, `voter-3`).
+
+---
+
+### Step 3 — Generate Distinct Secrets (Never Reuse Keys)
+
+The control plane validates at boot that all 7 core secrets are `>= 32` chars and pairwise distinct:
+
+```bash
+gen() { openssl rand -hex 32; }
+ROOT_SECRET=$(gen)
+ROUTE_SECRET=$(gen)
+EDGE_TOKEN=$(gen)
+OPERATOR_TOKEN=$(gen)
+MIRROR_TOKEN=$(gen)
+WATERMARK_TOKEN=$(gen)
+RETIREMENT_TOKEN=$(gen)
+HOST_TOKEN=$(gen)
+```
+
+Compute SHA-256 digests (`HOST_DIGESTS` and optional bootstrap `ORG_DIGESTS`):
+
+```bash
+HOST_DIGEST=$(printf '%s' "$HOST_TOKEN" | shasum -a 256 | awk '{print $1}')
+HOST_DIGESTS="{\"$HOST_DIGEST\":\"iad\"}"
+HOSTS='{"iad":"https://vein-cloud-pool.fly.dev"}'
+LEASE_DATABASE_URLS="[\"$VOTER1_URL\",\"$VOTER2_URL\",\"$VOTER3_URL\"]"
+```
+
+---
+
+### Step 4 — Deploy Control Plane & Cell Pool on Fly.io
+
+1. **Create the Fly apps and NVMe volume** (use a dedicated-CPU machine + >=20 GB volume for production):
+   ```bash
+   fly apps create vein-cloud-control
+   fly apps create vein-cloud-pool
+   fly volumes create vein_data -a vein-cloud-pool --region iad --size 20
+   ```
+2. **Set `vein-cloud-control` secrets** (always include `TRUSTED_PROXY_CIDRS` on Fly so `Fly-Client-IP` is verified for IP allowlists):
+   ```bash
+   fly secrets set -a vein-cloud-control --stage \
+     DATABASE_URL="$CATALOG_URL" \
+     LEASE_DATABASE_URLS="$LEASE_DATABASE_URLS" \
+     ROOT_SECRET="$ROOT_SECRET" \
+     ROUTE_SECRET="$ROUTE_SECRET" \
+     EDGE_TOKEN="$EDGE_TOKEN" \
+     OPERATOR_TOKEN="$OPERATOR_TOKEN" \
+     MIRROR_TOKEN="$MIRROR_TOKEN" \
+     WATERMARK_TOKEN="$WATERMARK_TOKEN" \
+     RETIREMENT_TOKEN="$RETIREMENT_TOKEN" \
+     HOSTS="$HOSTS" \
+     HOST_DIGESTS="$HOST_DIGESTS" \
+     POOL_SLOTS="254" \
+     TRUSTED_PROXY_CIDRS="172.16.0.0/12,fdaa::/16"
+   ```
+   Optional self-serve auth & billing secrets: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `AUTH_MAIL_URL`, `AUTH_MAIL_TOKEN`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`.
+3. **Set `vein-cloud-pool` secrets**:
+   ```bash
+   fly secrets set -a vein-cloud-pool --stage \
+     DIRECTORY="https://vein-cloud-control.fly.dev" \
+     HOST_TOKEN="$HOST_TOKEN" \
+     R2_BUCKET="vein-cloud-replicas" \
+     R2_ENDPOINT="$R2_ENDPOINT" \
+     REPLICAS="s3://vein-cloud-replicas-<account-id>" \
+     REPLICA_REGION="us-east-2" \
+     SLOTS="254"
+   ```
+4. **Deploy both apps from `cloud/`**:
+   ```bash
+   cd cloud
+   fly deploy -c fly.control.toml --yes
+   fly deploy -c fly.pool.toml --yes
+   ```
+   > **Note on Fly Firecracker VMs:** Fly runs its own `/init` as PID 1 (not systemd). `cloud/host-agent/agent.ts` automatically detects this and isolates each tenant cell using `ip netns exec` + `nftables` egress rules + `setpriv --reuid --regid --clear-groups --no-new-privs` with `0711` traverse-only directory permissions.
+
+---
+
+### Step 5 — Deploy Cloudflare Edge Gateway & Console UI
+
+Update `routes` / `DIRECTORY` in `cloud/edge-gateway/wrangler.toml` and `cloud/console/wrangler.toml` to your custom domain (`api.<domain>` and `app.<domain>`), then deploy with `cf`:
+
+```bash
+# Edge Gateway (Worker + Journal Durable Object)
+cd cloud/edge-gateway
+cf deploy -f
+cf workers secrets update EDGE_TOKEN   --worker vein-cloud-edge --body "{\"name\":\"EDGE_TOKEN\",\"text\":\"$EDGE_TOKEN\",\"type\":\"secret_text\"}"
+cf workers secrets update ROUTE_SECRET --worker vein-cloud-edge --body "{\"name\":\"ROUTE_SECRET\",\"text\":\"$ROUTE_SECRET\",\"type\":\"secret_text\"}"
+
+# Console UI (Static SPA)
+cd ../console
+cf deploy ./public -f
+```
+
+---
+
+### Step 6 — Verify & Run Failover / Portability Drills
+
+1. **Health checks:**
+   ```bash
+   curl -fsS https://vein-cloud-control.fly.dev/healthz
+   curl -fsS -I https://app.<domain>/
+   ```
+2. **Test live event ingestion:**
+   ```bash
+   curl -fsS -X POST "https://api.<domain>/e/$TENANT_EVENT_KEY" \
+     -H "Content-Type: application/json" \
+     -d '{"name":"vein/smoke","data":{"ok":true}}'
+   # Expect: HTTP 202 {"ids":["..."]}
+   ```
+3. **Test zero-lock-in SQLite export (`vein pull`):**
+   ```bash
+   VEIN_CLOUD_URL="https://api.<domain>" \
+   VEIN_CLOUD_TOKEN="$OWNER_TOKEN" \
+   VEIN_TENANT_ID="$TENANT_ID" \
+     vein pull ./backup-vein.db
+   vein runs --snapshot ./backup-vein.db
+   ```
+
+---
+
+## Agent-Runnable Prompt Template
+
+Hand this prompt to any coding agent (Claude Code, Codex, Antigravity, Cursor) inside a clone of `TheLiberal/vein`:
+
+```text
+Deploy a self-hosted Vein HA stack for my domain `<YOUR_DOMAIN>` following
+docs-site/content/docs/self-hosting/ha-multi-cloud.mdx (and cloud/SELF_HOSTING_HA.md).
+
+Target tier: <"2-Node Litestream HA" OR "Full Multi-Cloud HA">
+
+Rules:
+1. First verify CLI auth (`fly`, `pscale`, `cf`, `aws`, `bun`) and stop to ask me
+   only if a CLI needs login.
+2. Never print generated secrets to chat or commit them to git; store them in a
+   chmod 600 local env file outside the repo.
+3. Verify the 4-distinct-hostnames invariant for the PlanetScale catalog + 3
+   multi-region lease voters before deploying `vein-cloud-control`.
+4. After deploying control, pool, edge, and console, run the smoke checks
+   (`/healthz`, `POST /e/<key>` -> 202, and `vein pull`) and report the live URLs.
+```

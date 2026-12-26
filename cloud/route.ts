@@ -103,3 +103,61 @@ export async function cellToken(tenant: string, epoch: number, secret: string) {
     b.toString(16).padStart(2, "0"),
   ).join("");
 }
+
+export type ManagementGrantPayload = {
+  tenant: string;
+  epoch: number;
+  scope: "read" | "write" | "owner";
+  expires: number;
+};
+
+export async function signManagementGrant(
+  grant: ManagementGrantPayload,
+  adminSecret: string,
+) {
+  const data = btoa(JSON.stringify(grant));
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    await key(adminSecret),
+    bytes.encode("manage:" + data),
+  );
+  return (
+    data +
+    "." +
+    Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join(
+      "",
+    )
+  );
+}
+
+export async function verifyManagementGrant(
+  token: string,
+  tenant: string,
+  epoch: number,
+  adminSecret: string,
+): Promise<"read" | "write" | "owner" | null> {
+  const [data, mac, extra] = token.split(".");
+  if (!data || !mac || extra !== undefined || !/^[a-f0-9]{64}$/.test(mac))
+    return null;
+  const ok = await crypto.subtle.verify(
+    "HMAC",
+    await key(adminSecret),
+    Uint8Array.from(mac.match(/../g) ?? [], (x) => parseInt(x, 16)),
+    bytes.encode("manage:" + data),
+  );
+  if (!ok) return null;
+  let parsed: ManagementGrantPayload;
+  try {
+    parsed = JSON.parse(atob(data));
+  } catch {
+    return null;
+  }
+  if (
+    parsed.tenant !== tenant ||
+    parsed.epoch !== epoch ||
+    !["read", "write", "owner"].includes(parsed.scope) ||
+    !(parsed.expires > Date.now() && parsed.expires <= Date.now() + 90000)
+  )
+    return null;
+  return parsed.scope;
+}

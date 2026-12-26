@@ -30,10 +30,82 @@ export async function bounded(req: Request) {
   }
   return JSON.parse(text + decoder.decode());
 }
+function managementScope(method: string, pathname: string) {
+  if (method === "GET" && pathname === "/v1/snapshot") return "owner" as const;
+  if (
+    (method === "GET" &&
+      /^\/(health|metrics|v1\/(apps|events|functions|runs(\/[\w-]+)?))$/.test(
+        pathname,
+      )) ||
+    (method === "POST" &&
+      /^\/v1\/preview\/(cancel-fn|delete-env|replay-failed)$/.test(pathname))
+  )
+    return "read" as const;
+  if (
+    method === "POST" &&
+    /^\/(api\/v1\/apps\/sync|e\/cloud|v1\/(runs\/[\w-]+\/(cancel|replay)|bulk\/(cancel-fn|delete-env|replay-failed)|realtime\/publish))$/.test(
+      pathname,
+    )
+  )
+    return "write" as const;
+  return null;
+}
+
+async function management(req: Request, env: Env) {
+  const tenant = req.headers.get("x-vein-tenant-id");
+  const auth = req.headers.get("authorization") ?? "";
+  if (!tenant || !auth.startsWith("Bearer ")) return null;
+  const url = new URL(req.url);
+  const scope = managementScope(req.method, url.pathname);
+  if (!scope) return null;
+  if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(tenant))
+    return fail(401);
+  const token = auth.slice(7);
+  if (!token || /\s/.test(token)) return fail(401);
+  const authRes = await fetch(env.DIRECTORY + "/management/authorize", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + env.EDGE_TOKEN,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      id: tenant,
+      token,
+      scope,
+      ip: req.headers.get("cf-connecting-ip") ?? undefined,
+    }),
+    redirect: "error",
+  });
+  if (!authRes.ok) return fail(authRes.status);
+  const { origin, epoch, grant } = (await authRes.json()) as {
+    origin: string;
+    epoch: number;
+    grant: string;
+  };
+  const target = origin + "/manage/" + tenant + url.pathname + url.search;
+  const headers = new Headers({
+    Authorization: "Bearer " + grant,
+    "X-Vein-Tenant-Id": tenant,
+    "X-Vein-Cell-Epoch": String(epoch),
+  });
+  const envHeader = req.headers.get("x-inngest-env");
+  if (envHeader !== null) headers.set("X-Inngest-Env", envHeader);
+  const contentType = req.headers.get("content-type");
+  if (contentType) headers.set("Content-Type", contentType);
+  return fetch(target, {
+    method: req.method,
+    headers,
+    body: req.method === "GET" ? undefined : req.body,
+    redirect: "error",
+  });
+}
+
 export default {
   async fetch(req: Request, env: Env) {
     const session = await gateway(req, env, bounded);
     if (session) return session;
+    const managed = await management(req, env);
+    if (managed) return managed;
     if (req.method !== "POST") return fail(405);
     const path = new URL(req.url).pathname;
     let data;
