@@ -41,7 +41,7 @@ Every option in `engine/main.blood` can be configured via CLI flag or environmen
 | `--stale-lease-ms <MS>` | `VEIN_STALE_LEASE_MS` | `900000` *(15m)* | Reclaim stale `RUNNING` leases older than `MS` milliseconds back to `QUEUED`. |
 | `--prod` | `VEIN_PROD` (`1\|true\|yes`) | `false` | Production mode: enforces `synchronous = FULL`, enables SSRF guard, and warns on missing secrets. |
 | `--app-url <URL>` | `VEIN_APP_URL` | *(none)* | Optional app `/api/inngest` URL to pull-sync automatically on boot. |
-| *(container only)* | `VEIN_BACKUP_S3_URL` | *(none)* | Enables built-in Litestream restore-on-boot + 1s S3/R2 WAL replication (e.g., `s3://bucket/vein.db`). |
+| *(container only)* | `VEIN_BACKUP_S3_URL` | *(none)* | Enables built-in Litestream restore-on-boot + 10s WAL replication ([S3/R2 endpoint settings](/docs/self-hosting/backups-and-monitoring)) (e.g., `s3://bucket/vein.db`). |
 
 ---
 
@@ -53,7 +53,7 @@ When `VEIN_EVENT_KEY` (or `INNGEST_EVENT_KEY`) is configured, every `POST /e/{ev
 
 ### 2. Admin API & `/metrics` Token (`VEIN_ADMIN_TOKEN`)
 
-When `VEIN_ADMIN_TOKEN` is set, Vein protects all administrative routes (`/metrics`, `/api/v1/apps/sync`, `/v1/apps`, `/v1/functions`, `/v1/events`, `/v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}/cancel`, `/v1/runs/{id}/replay`, `/v1/runs/replay-failed`, `/v1/runs/cancel-fn`, `/v1/envs/{env}`, `/v1/runs/search/{query}`).
+When `VEIN_ADMIN_TOKEN` is set, Vein protects all administrative routes (`/metrics`, `/api/v1/apps/sync`, `/v1/apps`, `/v1/functions`, `/v1/events`, `/v1/runs`, `/v1/runs/{id}`, `/v1/runs/{id}/cancel`, `/v1/runs/{id}/replay`, `/v1/runs/replay-failed`, `/v1/runs/cancel-fn`, `/v1/scoped/runs/replay-failed`, `/v1/scoped/runs/cancel-fn`, `/v1/envs/{env}`, `/v1/runs/search/{query}`).
 
 Authenticate requests using either header:
 - `Authorization: Bearer <VEIN_ADMIN_TOKEN>`
@@ -69,7 +69,9 @@ The Inspector UI served at `GET /` detects `401 Unauthorized` responses from `/v
 
 ### 4. Production Mode (`--prod` / `VEIN_PROD=true`) & SSRF Guard
 
-Enabling `--prod` (or `VEIN_PROD=true`):
+For production, [build the engine from this checkout](/docs/self-hosting/deploy#build-a-compatible-engine) and set all three secrets. The GitHub v0.4.2 release can still accept events and admin requests without credentials when keys are missing, even with `--prod`. The current source build rejects those requests.
+
+Enabling `--prod` (or `VEIN_PROD=true`) on the source build:
 1. Forces **`PRAGMA synchronous = FULL`** regardless of `--sync-mode` so committed WAL transactions survive hard power loss or `kill -9`.
 2. Enables **outbound SSRF protection**, blocking the engine from dispatching or syncing app URLs that resolve to RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`), or cloud metadata IPs (`169.254.169.254`).
 3. Emits startup warnings to `stderr` if `VEIN_SIGNING_KEY` is still the default test key, or if `VEIN_EVENT_KEY` or `VEIN_ADMIN_TOKEN` are unset.

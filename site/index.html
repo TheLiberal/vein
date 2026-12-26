@@ -187,7 +187,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 8px 24px; }
           <pre id="install">curl -fsSL https://raw.githubusercontent.com/TheLiberal/vein/main/install.sh | sh</pre>
           <button class="copy" id="copy" type="button" aria-live="polite">Copy</button>
         </div>
-        <p class="note">Prebuilt SHA-256 verified binaries for macOS &amp; Linux — or run <code>npx @vein-dev/cli dev</code> or <code>ghcr.io/theliberal/vein:latest</code>. No <a href="https://blood-lang.org">Blood</a> install required.</p>
+        <p class="note">Prebuilt binaries for Apple Silicon and Linux. For containers, Litestream or scoped bulk actions, <a href="https://github.com/TheLiberal/vein/blob/main/docs-site/content/docs/self-hosting/deploy.mdx">build from source</a>.</p>
         <div class="ctas">
           <a class="btn btn-main" href="https://github.com/TheLiberal/vein">Self-host from GitHub</a>
           <a class="btn btn-glass glass" href="#cloud">Vein Cloud</a>
@@ -206,7 +206,7 @@ footer nav { display: flex; flex-wrap: wrap; gap: 8px 24px; }
       <div class="code glass" tabindex="0" role="region" aria-label="package.json change">
 <pre><span class="quiet">// package.json</span>
 <span class="del">- "inngest": "3.54.0"</span>
-<span class="add">+ "inngest": "npm:@vein-dev/sdk@^0.4.2"</span>
+<span class="add">+ "inngest": "npm:@vein-dev/sdk@^0.4.0"</span>
 
 <span class="quiet">// your code, unchanged</span>
 import { Inngest } from "inngest";
@@ -225,7 +225,7 @@ import { serve } from "inngest/next";</pre>
         <p class="quiet">Acquisity’s production monorepo, on Apple Silicon. It type-checks with 0 errors after the swap.</p>
         <div class="scroll" tabindex="0" role="region" aria-label="TypeScript benchmark">
           <table class="num">
-            <thead><tr><th scope="col">Metric</th><th scope="col">inngest 3.54.0</th><th scope="col">vein-sdk</th><th scope="col">Change</th></tr></thead>
+            <thead><tr><th scope="col">Metric</th><th scope="col">inngest 3.54.0</th><th scope="col">@vein-dev/sdk</th><th scope="col">Change</th></tr></thead>
             <tbody>
               <tr><th scope="row">Type instantiations</th><td>814,900</td><td class="vein">294,506</td><td>−63.9%</td></tr>
               <tr><th scope="row">Types created</th><td>101,615</td><td class="vein">56,277</td><td>−44.6%</td></tr>
@@ -261,21 +261,25 @@ import { serve } from "inngest/next";</pre>
       <div class="split">
         <div>
           <h2>Run it from your terminal, or let your agent</h2>
-          <p class="quiet">The <code>@vein-dev/cli</code> CLI auto-downloads the verified engine binary, traces runs and replays failures. <code>vein mcp</code> gives Claude Code, Cursor or Codex full control through 19 prod-authenticated tools.</p>
+          <p class="quiet">The <a href="https://github.com/TheLiberal/vein#quick-start-zero-blood-install-required">repository CLI (0.4.2)</a> auto-downloads the verified engine binary, traces runs and replays failures. <code>vein mcp</code> gives Claude Code, Cursor or Codex 19 tools. Bulk replay and cancellation require a source-built engine.</p>
         </div>
         <div class="code glass" tabindex="0" role="region" aria-label="Vein CLI commands">
-<pre><span class="quiet"># engine and inspector on localhost:8288</span>
-npx @vein-dev/cli dev --app http://localhost:3000/api/inngest
+<pre><span class="quiet"># from the Vein checkout after building the CLI</span>
+node cli/dist/cli.js dev
 
-<span class="quiet"># find failures, read a trace, replay them all</span>
-vein runs --status FAILED
-vein inspect &lt;runId&gt;
-vein replay --failed
+<span class="quiet"># once your app is running, sync in another terminal</span>
+node cli/dist/cli.js sync http://localhost:3000/api/inngest
 
-<span class="quiet"># MCP server for your coding agent (19 tools)</span>
-npx @vein-dev/cli mcp --url http://127.0.0.1:8288</pre>
+<span class="quiet"># in another terminal, inspect and replay one failed run</span>
+node cli/dist/cli.js runs --status FAILED
+node cli/dist/cli.js inspect &lt;runId&gt;
+node cli/dist/cli.js replay &lt;runId&gt;
+
+<span class="quiet"># MCP server for your coding agent (19 tools + 3 resources)</span>
+node cli/dist/cli.js mcp --url http://127.0.0.1:8288</pre>
         </div>
       </div>
+      <p class="quiet">The <a href="https://github.com/TheLiberal/vein/blob/main/docs-site/content/docs/cli-and-mcp.mdx">MCP reference</a> covers all 19 tools and the three JSON resources for engine status, registered functions and recent failures.</p>
       <h3 class="apps-title">Example apps</h3>
       <ul class="apps">
         <li><a href="https://github.com/TheLiberal/vein/tree/main/examples/ai-research-pipeline">AI research pipeline</a><span class="quiet">Fans out research steps and saves each result, so a retry never repeats a finished LLM call.</span></li>
@@ -294,8 +298,8 @@ npx @vein-dev/cli mcp --url http://127.0.0.1:8288</pre>
         <tbody>
           <tr><th scope="row">Price</th><td data-plan="Self-hosted">Free, plus a server from about €4 a month</td><td data-plan="Cloud, planned">Free, $29 Pro, $149+ Dedicated, $299+ Enterprise HA</td></tr>
           <tr><th scope="row">Steps</th><td data-plan="Self-hosted">Unlimited</td><td data-plan="Cloud, planned">Capped Free sandbox; metered storage/egress on paid tiers</td></tr>
-          <tr><th scope="row">Backups</th><td data-plan="Self-hosted">Built-in 1-env-var Litestream S3/R2 replication</td><td data-plan="Cloud, planned">5–10s R2 LTX + bundled 60s S3 Object Lock (WORM) + Event Journal</td></tr>
-          <tr><th scope="row">Deploy</th><td data-plan="Self-hosted">1-click Render, Fly.io, Coolify, Docker, K8s, or VPS</td><td data-plan="Cloud, planned">1 process + 1 SQLite DB + 1 signing key per tenant (Fly + AWS)</td></tr>
+          <tr><th scope="row">Backups</th><td data-plan="Self-hosted">Built-in Litestream S3/R2 replication</td><td data-plan="Cloud, planned">5–10s R2 LTX + bundled 60s S3 Object Lock (WORM) + Event Journal</td></tr>
+          <tr><th scope="row">Deploy</th><td data-plan="Self-hosted">Source builds for Docker, hosted containers or a VPS</td><td data-plan="Cloud, planned">1 process + 1 SQLite DB + 1 signing key per tenant (Fly + AWS)</td></tr>
           <tr><th scope="row">Failover</th><td data-plan="Self-hosted">You run it</td><td data-plan="Cloud, planned">Async DR on Pro/Dedicated; 3-domain consensus HA on $299+ Enterprise</td></tr>
           <tr><th scope="row">Read more</th><td data-plan="Self-hosted"><a href="https://github.com/TheLiberal/vein/blob/main/docs/HOSTING.md">Hosting guide</a></td><td data-plan="Cloud, planned"><a href="https://github.com/TheLiberal/vein/blob/main/docs/CLOUD_ARCHITECTURE.md">Cloud architecture</a></td></tr>
         </tbody>

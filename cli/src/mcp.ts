@@ -2,12 +2,40 @@
 // Gives AI coding agents (Claude Code, Cursor, Codex, Antigravity) native control over
 // durable runs, Dead-Letter Queue replays, event emission, app syncing, and live step traces.
 
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Ajv } from "ajv";
+import { setTimeout as delay } from "node:timers/promises";
+import { HttpError, adminHeaders, apiJson as requestJson, listPage, queryString } from "./http.js";
+
+function readMcpVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../package.json"), "utf8"));
+    if (typeof pkg.version === "string" && pkg.version) return pkg.version;
+  } catch {}
+  return "0.4.2";
+}
+const MCP_VERSION = readMcpVersion();
+
 interface JsonRpcRequest {
   jsonrpc: "2.0";
   id?: string | number | null;
   method: string;
   params?: Record<string, any>;
 }
+
+const page = {
+  limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+  cursor: { type: "string", pattern: "^[1-9][0-9]{0,18}$", description: "nextCursor from the previous page" },
+  env: { type: "string", description: "Exact environment name" },
+};
+const guard = {
+  dryRun: { type: "boolean", description: "Preview affected runs without writing" },
+  confirm: { type: "boolean", description: "Set true to execute instead of previewing" },
+};
+const timeout = { type: "integer", minimum: 1, maximum: 300000, default: 15000 };
 
 const TOOLS = [
   {
@@ -67,7 +95,7 @@ const TOOLS = [
       type: "object",
       properties: {
         name: { type: "string", description: "Filter by exact or substring event name" },
-        limit: { type: "number", description: "Maximum events to return (default 25)" },
+        ...page,
       },
     },
   },
@@ -79,10 +107,10 @@ const TOOLS = [
       properties: {
         status: {
           type: "string",
-          enum: ["QUEUED", "RUNNING", "SLEEPING", "WAITING", "DEBOUNCING", "COMPLETED", "FAILED", "CANCELLED"],
+          enum: ["QUEUED", "RUNNING", "SLEEPING", "WAITING", "DEBOUNCING", "BATCHING", "COMPLETED", "FAILED", "CANCELLED"],
         },
         functionId: { type: "string", description: "Filter by function ID substring" },
-        limit: { type: "number", description: "Maximum runs to return (default 25)" },
+        ...page,
       },
     },
   },
@@ -102,9 +130,10 @@ const TOOLS = [
     description: "Replay a single run from attempt 0 with fresh step state.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       required: ["runId"],
       properties: {
-        runId: { type: "string", description: "Run ID to replay" },
+        runId: { type: "string", minLength: 1, description: "Run ID to replay" },
       },
     },
   },
@@ -113,9 +142,11 @@ const TOOLS = [
     description: "Bulk-replay all FAILED runs in the Dead-Letter Queue (optionally scoped to one functionId and env).",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       properties: {
-        functionId: { type: "string", description: "Optional function ID to scope DLQ replay" },
-        env: { type: "string", description: "Optional environment name (defaults to prod)" },
+        ...guard,
+        functionId: { type: "string", minLength: 1, description: "Optional function ID to scope DLQ replay" },
+        env: { type: "string", minLength: 1, description: "Optional environment name (defaults to prod)" },
       },
     },
   },
@@ -124,10 +155,12 @@ const TOOLS = [
     description: "Cancel a specific run by runId, OR bulk-cancel all active runs for a functionId.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       properties: {
-        runId: { type: "string", description: "Single run ID to cancel" },
-        functionId: { type: "string", description: "Cancel all active runs for this function ID" },
-        env: { type: "string", description: "Optional environment name when cancelling by functionId (defaults to prod)" },
+        ...guard,
+        runId: { type: "string", minLength: 1, description: "Single run ID to cancel" },
+        functionId: { type: "string", minLength: 1, description: "Cancel all active runs for this function ID" },
+        env: { type: "string", minLength: 1, description: "Optional environment name when cancelling by functionId (defaults to prod)" },
       },
     },
   },
@@ -151,6 +184,7 @@ const TOOLS = [
       type: "object",
       required: ["query"],
       properties: {
+        ...page,
         query: { type: "string", description: "Search substring" },
       },
     },
@@ -162,6 +196,7 @@ const TOOLS = [
       type: "object",
       required: ["env"],
       properties: {
+        ...guard,
         env: { type: "string", description: "Branch environment name (e.g. preview-pr-42)" },
       },
     },
@@ -174,7 +209,7 @@ const TOOLS = [
       required: ["runId"],
       properties: {
         runId: { type: "string", description: "Run ID to wait for" },
-        timeoutMs: { type: "number", description: "Max wait time in ms (default 15000)" },
+        timeoutMs: timeout,
       },
     },
   },
@@ -188,8 +223,8 @@ const TOOLS = [
         name: { type: "string", description: "Event name (e.g. order/created)" },
         data: { type: "object", description: "JSON event payload data" },
         id: { type: "string", description: "Optional deduplication event ID" },
-        env: { type: "string", description: "Optional branch environment header (X-Inngest-Env)" },
-        timeoutMs: { type: "number", description: "Max wait time in ms (default 15000)" },
+        env: { type: "string", pattern: "^[!-~](?:[ -~]*[!-~])?$", description: "Printable ASCII branch environment header (X-Inngest-Env)" },
+        timeoutMs: timeout,
       },
     },
   },
@@ -198,16 +233,18 @@ const TOOLS = [
     description: "Bulk-cancel all active (QUEUED, RUNNING, SLEEPING, WAITING, DEBOUNCING, BATCHING) runs for a specific functionId.",
     inputSchema: {
       type: "object",
+      additionalProperties: false,
       required: ["functionId"],
       properties: {
-        functionId: { type: "string", description: "Function ID whose active runs should be cancelled" },
-        env: { type: "string", description: "Optional environment name (defaults to prod)" },
+        ...guard,
+        functionId: { type: "string", minLength: 1, description: "Function ID whose active runs should be cancelled" },
+        env: { type: "string", minLength: 1, description: "Optional environment name (defaults to prod)" },
       },
     },
   },
   {
     name: "vein_diagnose_run",
-    description: "One-shot failure diagnosis for a run: returns status, error, attempts, triggering event, completed vs failing steps, and replay guidance.",
+    description: "One-shot failure diagnosis for a run: returns status, error, attempts, output, step metadata and replay guidance.",
     inputSchema: {
       type: "object",
       required: ["runId"],
@@ -216,7 +253,42 @@ const TOOLS = [
       },
     },
   },
-];
+].map(tool => ({
+  ...tool,
+  inputSchema: {
+    ...tool.inputSchema,
+    additionalProperties: false,
+    properties: Object.fromEntries(Object.entries(tool.inputSchema.properties).map(([name, schema]) =>
+      [name, "type" in schema && schema.type === "string" ? { pattern: "\\S", ...schema } : schema]
+    )),
+  },
+}));
+
+const ajv = new Ajv({ ownProperties: true });
+const validators = new Map(TOOLS.map(tool => [tool.name, ajv.compile<Record<string, any>>(tool.inputSchema)]));
+
+function validateCall(name: string, args: Record<string, any>): string | undefined {
+  const validate = validators.get(name);
+  if (!validate) return "Unknown tool";
+  if (!validate(args)) return ajv.errorsText(validate.errors, { dataVar: "arguments" });
+  if (args.cursor && BigInt(args.cursor) > 9223372036854775807n) return "Invalid cursor";
+  if (args.runId === "." || args.runId === ".." || args.env === "." || args.env === "..") return "Invalid path segment";
+  if (args.env && (args.env.trim() !== args.env || /[\r\n\0]/.test(args.env))) return "Invalid environment";
+  if (name === "vein_sync_app") {
+    try {
+      if (!["http:", "https:"].includes(new URL(args.url).protocol)) return "Expected HTTP(S) URL";
+    } catch { return "Invalid app URL"; }
+  }
+  if (name === "vein_cancel_run") {
+    if (!!args.runId === !!args.functionId) return "Provide exactly one of runId or functionId";
+    if (args.runId && ("env" in args || "confirm" in args || "dryRun" in args)) return "Single cancellation accepts only runId";
+  }
+  if (name === "vein_delete_env" && args.env === "prod") return "Cannot delete prod";
+  if (name === "vein_delete_env" || name === "vein_replay_failed" || name === "vein_cancel_function" ||
+      (name === "vein_cancel_run" && args.functionId)) {
+    if ((args.dryRun === true) === (args.confirm === true)) return "Set dryRun: true to preview or confirm: true to execute";
+  }
+}
 
 const RESOURCES = [
   {
@@ -235,54 +307,109 @@ const RESOURCES = [
     uri: "vein://runs/failed",
     name: "Dead-Letter Queue (Failed Runs)",
     mimeType: "application/json",
-    description: "All currently failed runs available for inspection or bulk replay.",
+    description: "Latest 100 failed runs. Continue with vein_list_runs and status FAILED.",
   },
 ];
-
-function mcpHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const h: Record<string, string> = { ...extra };
-  const token = (globalThis as any).process?.env?.VEIN_ADMIN_TOKEN;
-  if (token) h["Authorization"] = `Bearer ${token}`;
-  return h;
-}
 
 function mcpEventKey(): string {
   const env = (globalThis as any).process?.env ?? {};
   return env.VEIN_EVENT_KEY || env.INNGEST_EVENT_KEY || "mcp";
 }
 
-async function apiJson(url: string, init?: RequestInit): Promise<any> {
-  const headers = mcpHeaders((init?.headers as Record<string, string>) ?? {});
-  const res = await fetch(url, { ...init, headers });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 300)}`);
-  }
-  return text ? JSON.parse(text) : {};
-}
-
 const TERMINAL_STATUSES = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
-async function waitForRunTerminal(api: string, runId: string, timeoutMs = 15_000): Promise<any> {
-  const deadline = Date.now() + timeoutMs;
-  let last: any = null;
-  while (Date.now() < deadline) {
-    last = await apiJson(`${api}/v1/runs/${encodeURIComponent(runId)}`);
-    const status = last?.status ?? last?.data?.status;
-    if (status && TERMINAL_STATUSES.has(status)) return last;
-    await new Promise((r) => setTimeout(r, 40));
+async function waitForRuns(api: string, args: Record<string, any>, parent?: AbortSignal) {
+  const timeoutMs = args.timeoutMs ?? 15_000;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const pending = new AbortController();
+  const signal = AbortSignal.any([deadline, pending.signal, ...(parent ? [parent] : [])]);
+  const getRun = (id: string) => requestJson(`${api}/v1/runs/${encodeURIComponent(id)}`, { signal });
+  let lastState = null;
+  const eventId: string = args.id ?? randomUUID();
+  let acknowledged: boolean | "unknown" = false;
+  const observed = new Map<string, { id: string; status: string }>();
+  try {
+    if (args.runId) {
+      while (true) {
+        lastState = await getRun(args.runId);
+        if (TERMINAL_STATUSES.has(lastState?.status ?? lastState?.data?.status)) return lastState;
+        await delay(40, undefined, { signal });
+      }
+    }
+    const env = args.env ?? "prod";
+    // Check read permission and pagination support before emitting work.
+    await listPage(`${api}/v1/runs?limit=1&compact=true`, signal);
+    signal.throwIfAborted();
+    acknowledged = "unknown";
+    const sent = await requestJson(`${api}/e/${encodeURIComponent(mcpEventKey())}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Inngest-Env": env },
+      body: JSON.stringify({ name: args.name, data: args.data ?? {}, id: eventId }),
+      signal,
+    });
+    if (sent?.ids?.length !== 1 || sent.ids[0] !== eventId) throw new Error("Engine did not acknowledge this event ID");
+    acknowledged = true;
+    while (true) {
+      const matched: { id: string; status: string }[] = [];
+      let cursor: string | undefined;
+      do {
+        const query = queryString({ eventId, env, compact: "true", cursor });
+        const page = await listPage(`${api}/v1/runs?${query}`, signal);
+        // The engine also matches secondary batch members whose primary eventId differs.
+        for (const run of page.data) {
+          observed.set(run.id, run);
+          matched.push(run);
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      if (matched.length && matched.every(run => TERMINAL_STATUSES.has(run.status))) {
+        const runs = [];
+        // Bound fan-out while preserving list order and the shared deadline.
+        const width = 8;
+        for (let i = 0; i < matched.length; i += width) {
+          signal.throwIfAborted();
+          const details = await Promise.all(matched.slice(i, i + width).map(async run => {
+            const detail = await getRun(run.id);
+            observed.set(run.id, { ...run, status: detail.status });
+            return detail;
+          }));
+          if (details.some(detail => !TERMINAL_STATUSES.has(detail.status))) break; // Replayed since the list read.
+          runs.push(...details);
+        }
+        if (runs.length === matched.length) return { eventId, acknowledged, runs, timedOut: false };
+      }
+      await delay(40, undefined, { signal });
+    }
+  } catch (error) {
+    pending.abort(); // Cancel sibling trace requests if one failed.
+    if (parent?.aborted) throw error;
+    if (acknowledged === "unknown" && error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 408) {
+      // The event endpoint rejected the POST. A later polling failure cannot undo an acknowledgment.
+      throw new Error(`Event ${eventId} rejected. ${error.message}`);
+    }
+    if (!deadline.aborted && !acknowledged) throw error;
+    if (args.runId) return { timedOut: true, timeoutMs, lastState };
+    return {
+      eventId, acknowledged, runs: [...observed.values()],
+      ...(deadline.aborted ? { timedOut: true, timeoutMs }
+        : { waitError: error instanceof Error ? error.message : String(error) }),
+      guidance: acknowledged === false ? "Preflight timed out. No event was sent."
+        : acknowledged === "unknown" ? "Delivery uncertain. Retry with this same event ID within 24 hours."
+        : "Event accepted. Check existing runs before retrying.",
+    };
   }
-  return { timedOut: true, timeoutMs, lastState: last };
 }
 
 export async function handleMcpRequest(
   req: JsonRpcRequest,
-  baseUrl: string
+  baseUrl: string,
+  signal?: AbortSignal,
 ): Promise<Record<string, any> | null> {
+  const apiJson = (url: string, init?: RequestInit) => requestJson(url, { ...init, signal });
   const api = baseUrl.replace(/\/$/, "");
   const id = req.id ?? null;
 
-  if (req.method === "notifications/initialized" || req.method === "initialized") {
+  if (req.method === "notifications/cancelled" || req.method === "notifications/initialized" || req.method === "initialized") {
     return null;
   }
 
@@ -298,7 +425,7 @@ export async function handleMcpRequest(
         },
         serverInfo: {
           name: "vein-mcp",
-          version: "0.4.2",
+          version: MCP_VERSION,
         },
       },
     };
@@ -325,8 +452,7 @@ export async function handleMcpRequest(
       } else if (uri === "vein://functions") {
         data = await apiJson(`${api}/v1/functions`);
       } else if (uri === "vein://runs/failed") {
-        const runs = (await apiJson(`${api}/v1/runs`)) as { data: any[] };
-        data = { data: (runs.data ?? []).filter((r) => r.status === "FAILED") };
+        data = await listPage(`${api}/v1/runs?status=FAILED&compact=true`, signal);
       } else {
         return {
           jsonrpc: "2.0",
@@ -352,7 +478,9 @@ export async function handleMcpRequest(
 
   if (req.method === "tools/call") {
     const toolName = req.params?.name as string;
-    const args = (req.params?.arguments ?? {}) as Record<string, any>;
+    const args = req.params?.arguments === undefined ? {} : req.params.arguments;
+    const invalid = validateCall(toolName, args);
+    if (invalid) return { jsonrpc: "2.0", id, error: { code: -32602, message: invalid } };
     try {
       let result: unknown;
       switch (toolName) {
@@ -360,7 +488,7 @@ export async function handleMcpRequest(
           result = await apiJson(`${api}/health`);
           break;
         case "vein_metrics": {
-          const res = await fetch(`${api}/metrics`, { headers: mcpHeaders() });
+          const res = await fetch(`${api}/metrics`, { headers: adminHeaders(), signal });
           const raw = await res.text();
           if (!res.ok) throw new Error(`HTTP ${res.status} from ${api}/metrics: ${raw.slice(0, 200)}`);
           const parsed: Record<string, number> = {};
@@ -406,21 +534,12 @@ export async function handleMcpRequest(
             }),
           });
           break;
-        case "vein_list_events": {
-          const evs = (await apiJson(`${api}/v1/events`)) as { data: any[] };
-          let list = evs.data ?? [];
-          if (args.name) {
-            list = list.filter((e) => e.name.includes(args.name));
-          }
-          result = { data: list.slice(0, args.limit ?? 25) };
-          break;
-        }
+        case "vein_list_events":
+        case "vein_search_runs":
         case "vein_list_runs": {
-          const runs = (await apiJson(`${api}/v1/runs`)) as { data: any[] };
-          let list = runs.data ?? [];
-          if (args.status) list = list.filter((r) => r.status === args.status);
-          if (args.functionId) list = list.filter((r) => r.functionId.includes(args.functionId));
-          result = { data: list.slice(0, args.limit ?? 25) };
+          const endpoint = toolName === "vein_list_events" ? "events" : "runs";
+          const query = queryString({ limit: 25, ...args, compact: "true" });
+          result = await listPage(`${api}/v1/${endpoint}?${query}`, signal);
           break;
         }
         case "vein_inspect_run":
@@ -432,89 +551,37 @@ export async function handleMcpRequest(
           });
           break;
         case "vein_replay_failed":
-          result = await apiJson(`${api}/v1/runs/replay-failed`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              functionId: args.functionId ?? "",
-              ...(args.env ? { env: args.env } : {}),
-            }),
-          });
-          break;
+        case "vein_delete_env":
         case "vein_cancel_run":
+        case "vein_cancel_function": {
           if (args.runId) {
-            result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}/cancel`, {
-              method: "POST",
-            });
-          } else if (args.functionId) {
-            result = await apiJson(`${api}/v1/runs/cancel-fn`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                functionId: args.functionId,
-                ...(args.env ? { env: args.env } : {}),
-              }),
-            });
-          } else {
-            throw new Error("Provide either runId or functionId");
-          }
-          break;
-        case "vein_cancel_function":
-          result = await apiJson(`${api}/v1/runs/cancel-fn`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              functionId: args.functionId,
-              ...(args.env ? { env: args.env } : {}),
-            }),
-          });
-          break;
-        case "vein_wait_for_run":
-          result = await waitForRunTerminal(api, args.runId, args.timeoutMs ?? 15_000);
-          break;
-        case "vein_trigger_and_wait": {
-          const timeoutMs = args.timeoutMs ?? 15_000;
-          const headers: Record<string, string> = { "Content-Type": "application/json" };
-          if (args.env) headers["X-Inngest-Env"] = args.env;
-          const sent = await apiJson(`${api}/e/${encodeURIComponent(mcpEventKey())}`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              name: args.name,
-              data: args.data ?? {},
-              ...(args.id ? { id: args.id } : {}),
-            }),
-          });
-          const eventId = sent?.ids?.[0];
-          if (!eventId) {
-            result = { sent, runs: [] };
+            result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}/cancel`, { method: "POST" });
             break;
           }
-          const targetEnv = args.env || "prod";
-          const deadline = Date.now() + timeoutMs;
-          let matched: any[] = [];
-          while (Date.now() < deadline) {
-            const allRuns = (await apiJson(`${api}/v1/runs`)) as { data: any[] };
-            matched = (allRuns.data ?? []).filter(
-              (r) => r.eventId === eventId && (!r.env || r.env === targetEnv)
-            );
-            if (matched.length > 0 && matched.every((r) => TERMINAL_STATUSES.has(r.status))) {
-              break;
-            }
-            if (matched.length === 0 && Date.now() > deadline - timeoutMs + 500) {
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 40));
-          }
-          const detailed = await Promise.all(
-            matched.map((r) => apiJson(`${api}/v1/runs/${encodeURIComponent(r.id)}`))
-          );
-          result = { eventId, runs: detailed };
+          const action = toolName === "vein_replay_failed" ? "replay-failed"
+            : toolName === "vein_delete_env" ? "delete-env" : "cancel-fn";
+          result = await apiJson(`${api}/v1/${args.dryRun ? "preview" : "bulk"}/${action}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ functionId: args.functionId, env: args.env }),
+          });
           break;
         }
+        case "vein_wait_for_run":
+        case "vein_trigger_and_wait":
+          result = await waitForRuns(api, args, signal);
+          break;
         case "vein_diagnose_run": {
           const run = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
-          const steps: any[] = run.steps ?? [];
+          const completedSteps = [];
+          const failedSteps = [];
+          for (const [id, value] of Object.entries(run.steps ?? {})) {
+            if (value && typeof value === "object" && "error" in value && value.error) {
+              failedSteps.push({ id, error: value.error });
+            } else {
+              completedSteps.push({ id, hasData: value !== null && value !== undefined });
+            }
+          }
           result = {
             runId: run.id ?? args.runId,
             functionId: run.functionId,
@@ -523,7 +590,8 @@ export async function handleMcpRequest(
             maxAttempts: run.maxAttempts,
             error: run.error ?? null,
             output: run.output ?? null,
-            completedSteps: steps.map((s: any) => ({ id: s.id ?? s.stepId, op: s.op, hasData: s.data !== undefined })),
+            completedSteps,
+            failedSteps,
             replayable: run.status === "FAILED" || run.status === "CANCELLED",
             replayHint: `Call vein_replay_run({ runId: "${run.id ?? args.runId}" }) after fixing the handler.`,
           };
@@ -538,14 +606,6 @@ export async function handleMcpRequest(
               topic: args.topic,
               data: args.data,
             }),
-          });
-          break;
-        case "vein_search_runs":
-          result = await apiJson(`${api}/v1/runs/search/${encodeURIComponent(args.query)}`);
-          break;
-        case "vein_delete_env":
-          result = await apiJson(`${api}/v1/envs/${encodeURIComponent(args.env)}`, {
-            method: "DELETE",
           });
           break;
         default:
@@ -582,10 +642,31 @@ export async function handleMcpRequest(
 }
 
 export async function runMcpStdioServer(baseUrl: string): Promise<void> {
-  const proc = (globalThis as any).process;
+  const proc = process;
+  const active = new Map<string | number, AbortController>();
+  async function dispatch(req: JsonRpcRequest) {
+    if (req.method === "notifications/cancelled") {
+      active.get(req.params?.requestId)?.abort();
+      return;
+    }
+    const id = req.id;
+    if (id == null) return;
+    if (active.has(id)) {
+      proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32600, message: "Duplicate request id" } }) + "\n");
+      return;
+    }
+    const controller = new AbortController();
+    active.set(id, controller);
+    try {
+      const resp = await handleMcpRequest(req, baseUrl, controller.signal);
+      if (resp && !controller.signal.aborted) proc.stdout.write(JSON.stringify(resp) + "\n");
+    } finally {
+      active.delete(id);
+    }
+  }
   let buffer = "";
   proc.stdin.setEncoding("utf8");
-  proc.stdin.on("data", async (chunk: string) => {
+  proc.stdin.on("data", (chunk: string) => {
     buffer += chunk;
     const lines = buffer.split("\n");
     buffer = lines.pop() ?? "";
@@ -594,10 +675,9 @@ export async function runMcpStdioServer(baseUrl: string): Promise<void> {
       if (!trimmed) continue;
       try {
         const req = JSON.parse(trimmed) as JsonRpcRequest;
-        const resp = await handleMcpRequest(req, baseUrl);
-        if (resp) {
-          proc.stdout.write(JSON.stringify(resp) + "\n");
-        }
+        void dispatch(req).catch(() => {
+          proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } }) + "\n");
+        });
       } catch (err: any) {
         proc.stdout.write(
           JSON.stringify({

@@ -219,7 +219,7 @@ test("connect enforces poll bounds and commits sibling steps with offset sleeps"
   expect((await ack(2, "wrong")).ok).toBe(true);
   const read = (i: number) => rows("SELECT * FROM runs WHERE id=?", runs[i].runId)[0] as { run_after_ms: number; steps_json: string; status: string };
   expect(read(0).run_after_ms).toBe(Date.parse(stamp));
-  expect(JSON.parse(read(0).steps_json)).toMatchObject({ a: { ok: true }, b: 2 });
+  expect(JSON.parse(read(0).steps_json)).toMatchObject({ a: { data: { ok: true } }, b: { data: 2 } });
   expect(read(1).run_after_ms).toBeGreaterThan(Date.now() + 50000);
   expect(read(2).status).toBe("FAILED");
 }, 15000);

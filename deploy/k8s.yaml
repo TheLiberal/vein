@@ -1,3 +1,4 @@
+# Replace the unreleased GHCR image with your own published build. See docs/HOSTING.md.
 # Kubernetes StatefulSet + Service for Vein (single-node SQLite WAL with PVC + Prometheus scraping)
 # Usage:
 #   kubectl create secret generic vein-secrets \

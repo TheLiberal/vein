@@ -1,3 +1,4 @@
+import { SDK_HEADER } from "./version.js";
 import type { Inngest } from "./client.js";
 import type { InngestFunction } from "./function.js";
 import { _INTERNAL_CONNECT_DISPATCH, createServeHandler } from "./serve.js";
@@ -72,7 +73,7 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
       appVersion: app.client.appVersion ?? "",
       env,
       framework: "vein-connect",
-      sdk: "vein:v0.3.0",
+      sdk: SDK_HEADER,
       deployType: "connect",
       functions: app.functions.map((fn) => fn.getConfig(app.client.id, "connect://")),
     };

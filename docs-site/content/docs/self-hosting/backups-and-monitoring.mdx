@@ -1,39 +1,39 @@
 ---
 title: Backups, DR & Monitoring
-description: Configure 1-env-var continuous SQLite WAL replication to S3 or Cloudflare R2 via Litestream, run automated restore drills, and monitor Vein with Prometheus /metrics and Grafana alerts.
+description: Configure continuous SQLite WAL replication to S3 or Cloudflare R2 via Litestream, run automated restore drills, and monitor Vein with Prometheus /metrics and Grafana alerts.
 ---
 
-Vein is built for **zero-data-loss production operations** with continuous point-in-time recovery (PITR) and native Prometheus telemetry.
+## Container backups
 
-## 1-Env-Var Built-In Litestream Replication (`VEIN_BACKUP_S3_URL`)
+The image with these backup settings is unreleased. [Build the container from this checkout](/docs/self-hosting/deploy#build-the-container-image) before following this guide.
 
-The official container image (`ghcr.io/theliberal/vein:latest`) bundles **Litestream `v0.3.13`** inside `deploy/Dockerfile` and wires it automatically in `deploy/entrypoint.sh`.
-
-Set a single environment variable (`VEIN_BACKUP_S3_URL`) plus your S3/R2 credentials:
+The container runs Litestream v0.3.13 when you set `VEIN_BACKUP_S3_URL`. Backups are asynchronous. A crash can lose writes that have not yet reached object storage.
 
 ```bash
 VEIN_BACKUP_S3_URL=s3://my-vein-backups/prod/vein.db
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
-# Optional for Cloudflare R2 or DigitalOcean Spaces:
-LITESTREAM_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+# For Cloudflare R2, replace ACCOUNT_ID. Omit the endpoint for AWS S3.
+VEIN_BACKUP_S3_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
+VEIN_BACKUP_S3_REGION=auto
 ```
 
-### What `deploy/entrypoint.sh` Does Automatically
-1. If `VEIN_BACKUP_S3_URL` is **unset**, Vein executes `/usr/local/bin/vein` directly with zero sidecar overhead.
-2. If `VEIN_BACKUP_S3_URL` is **set**, the entrypoint generates `/tmp/litestream.yml` with `sync-interval: 1s`, runs:
-   ```sh
-   litestream restore -if-db-not-exists -if-replica-exists -config "$CFG" "$DB_PATH"
-   ```
-   so a brand-new container or replacement host automatically restores the latest state from object storage before accepting traffic, and then launches Vein under `litestream replicate -exec "/usr/local/bin/vein $*"`.
+For `deploy/docker-compose.yml`, use `VEIN_BACKUP_S3_ACCESS_KEY_ID`, `VEIN_BACKUP_S3_SECRET_ACCESS_KEY` and, for temporary credentials, `VEIN_BACKUP_S3_SESSION_TOKEN`. Compose maps these to the container's AWS variables so it never imports unrelated host AWS credentials. Coolify and Dokploy use the standard AWS variable names shown above.
+
+Use the provider's signing region for other S3-compatible services. R2 defaults to `auto`. For a second replica set `VEIN_BACKUP_S3_URL_2`, `VEIN_BACKUP_S3_SECONDARY_ENDPOINT`, `VEIN_BACKUP_S3_2_REGION`, `VEIN_BACKUP_S3_2_ACCESS_KEY_ID` and `VEIN_BACKUP_S3_2_SECRET_ACCESS_KEY`. Omit the secondary endpoint for AWS S3. Each endpoint applies only to its own replica. An explicit `VEIN_BACKUP_RESTORE_URL` using S3 uses the primary settings.
+
+On cold boot the entrypoint checks for backups before launching Vein under Litestream. Set `VEIN_EXPECT_EXISTING_DB=1` after the first backup to refuse startup with an empty database. WAL sync defaults to 10 seconds (`VEIN_BACKUP_SYNC_INTERVAL`), snapshots to 6 hours and retention to 30 days.
 
 ### Bare-Metal / VPS Litestream Config (`deploy/litestream.yml`)
 
-For systemd VPS deployments replicating to **Cloudflare R2** ($0 egress, 30-day retention, 6-hour full snapshots):
+Use the source-built engine with the VPS installer. The v0.4.2 release ignores `VEIN_LITESTREAM` and can checkpoint WAL independently. First [build the compatible engine](/docs/self-hosting/deploy#build-a-compatible-engine), stop the service, install `bin/vein` as `/usr/local/bin/vein`, and confirm `/usr/local/bin/vein --help` lists `--litestream`.
+
+Set `VEIN_LITESTREAM=1` in the engine environment and run Litestream separately with the following config for systemd VPS deployments replicating to **Cloudflare R2** ($0 egress, 30-day retention, 6-hour full snapshots):
 
 ```yaml
 dbs:
   - path: /var/lib/vein/vein.db
+    max-checkpoint-page-count: 0
     replicas:
       - type: s3
         bucket: ${R2_BUCKET}
@@ -42,7 +42,7 @@ dbs:
         region: auto
         access-key-id: ${R2_ACCESS_KEY_ID}
         secret-access-key: ${R2_SECRET_ACCESS_KEY}
-        sync-interval: 1s
+        sync-interval: 10s
         retention: 720h
         snapshot-interval: 6h
 ```

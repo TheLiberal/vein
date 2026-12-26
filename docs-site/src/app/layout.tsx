@@ -9,7 +9,7 @@ export const metadata: Metadata = {
     template: "%s | Vein Docs",
   },
   description:
-    "Zero-GC durable execution written in Blood. Drop-in replacement for Inngest with an O(1)-type TypeScript SDK, built-in Inspector UI, CLI, and 14-tool MCP server.",
+    "Zero-GC durable execution written in Blood. Drop-in replacement for Inngest with an O(1)-type TypeScript SDK, built-in Inspector UI, CLI, and 19-tool MCP server.",
   icons: {
     icon: "/favicon-64.png",
   },

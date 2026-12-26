@@ -250,12 +250,12 @@ test "scheduling invalid child selector resolves the invoke step without suspend
         let _ = st.db.exec(r#"UPDATE functions SET concurrency_json='[{"limit":1,"key":"unsupported()"}]' WHERE id='child'"#)?
         let runs = st.claim_due_runs(1001, 10)?
         assert runs.len() == 1
-        assert st.invoke_child_with_steps(runs[0].id, runs[0].claim_gen, "{}", "invoke", "child", "{}", 1002)?
+        assert st.invoke_child_with_steps(runs[0].id, runs[0].claim_gen, "{}", "invoke", "child", std.json.Value.Null, 0, 1002)?
         assert st.db.query_params("SELECT id FROM runs WHERE status='QUEUED' AND steps_json LIKE '%InvalidConcurrencyKey%'", [])?.rows.len() == 1
         let _ = st.db.exec(r#"UPDATE functions SET concurrency_json='[]', throttle_json='{"limit":1,"period":"1h","key":"unsupported()"}' WHERE id='child'"#)?
         let again = st.claim_due_runs(1003, 10)?
         assert again.len() == 1
-        assert st.invoke_child_with_steps(again[0].id, again[0].claim_gen, "{}", "throttle", "child", "{}", 1004)?
+        assert st.invoke_child_with_steps(again[0].id, again[0].claim_gen, "{}", "throttle", "child", std.json.Value.Null, 0, 1004)?
         assert st.db.query_params("SELECT id FROM runs WHERE status='QUEUED' AND steps_json LIKE '%InvalidThrottleKey%'", [])?.rows.len() == 1
         let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"inngest/function.failed"}"#)?, 1003)?
         assert st.db.query_params("SELECT id FROM runs", [])?.rows.len() == 1
@@ -462,7 +462,7 @@ test "scheduling invoked children remain exempt from singleton admission" {
         assert st.register_app(reg, 10)? == 2
         let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"start"}"#)?, 20)?
         let runs = st.claim_due_runs(21, 10)?
-        assert st.invoke_child_with_steps(runs[0].id, runs[0].claim_gen, "{}", "invoke", "child", "{}", 22)?
+        assert st.invoke_child_with_steps(runs[0].id, runs[0].claim_gen, "{}", "invoke", "child", std.json.Value.Null, 0, 22)?
         repair_legacy_owners(mut st.db, 10000)?
         assert st.register_app(reg.replace("5", "6"), 30)? == 2
         let child = cell_str(st.db.query_params("SELECT id FROM runs WHERE parent_run_id<>''", [])?, 0, 0)

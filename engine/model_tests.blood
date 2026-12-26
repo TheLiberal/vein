@@ -161,7 +161,7 @@ priv fn replay_trace(trace: [Action])
             .Cancel => { assert st.cancel_run(root, now)? == 1 }
             .Replay => { assert st.replay_run(root, now)? }
             .WaitForEvent => { assert st.wait_for_event_with_steps(root, expected.generation, "{}", "event", "go", "", now + 1, now)? }
-            .InvokeChild => { assert st.invoke_child_with_steps(root, expected.generation, "{}", "invoke", "job", "{}", now)? }
+            .InvokeChild => { assert st.invoke_child_with_steps(root, expected.generation, "{}", "invoke", "job", std.json.Value.Null, 0, now)? }
             .Tick => st.tick_timers(now)?
             .ChildDone => {
                 let runs = st.claim_due_runs(now, 1)?

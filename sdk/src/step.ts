@@ -1,5 +1,13 @@
+import { durationMs } from "./duration.js";
+import { copyInput } from "./callback-input.js";
+import { isRecord, wireEvents } from "./inputs.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
+  describeError,
+  safeInstanceOf,
+  readRetryAfter,
+  isTerminalError,
   StepError,
   StepInterrupt,
   type StepOpcode,
@@ -14,17 +22,132 @@ import type {
   WaitForEventOpts,
 } from "./types.js";
 
-function normalizeStepId(idOrOptions: StepIdOrOptions): { id: string; name: string } {
-  if (typeof idOrOptions === "string") {
-    return { id: idOrOptions, name: idOrOptions };
+// Replay scheduling must keep advancing when tests freeze the workflow clock.
+const fallbackTimer = globalThis.setTimeout.bind(globalThis);
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => {
+    let channel: MessageChannel;
+    try {
+      // Some Edge runtimes expose a constructor stub that always throws.
+      channel = new MessageChannel();
+    } catch {
+      fallbackTimer(resolve, 0);
+      return;
+    }
+    const { port1, port2 } = channel;
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      resolve();
+    };
+    try {
+      port2.postMessage(null);
+    } catch {
+      port1.close();
+      port2.close();
+      fallbackTimer(resolve, 0);
+    }
+  });
+}
+
+// Capture inputs now, but surface preparation errors through the same step
+// error path as a rejected network operation.
+function snapshot<T>(prepare: () => T): () => T {
+  try {
+    const value = prepare();
+    return () => value;
+  } catch (error) {
+    return () => { throw error; };
   }
-  return { id: idOrOptions.id, name: idOrOptions.name ?? idOrOptions.id };
+}
+
+// Keep runtime options such as Bun proxy, Node dispatcher and Next cache
+// settings on the fetch call. Request alone does not retain those options.
+function captureFetch(input: string | URL | Request, init?: RequestInit): [string | URL | Request, RequestInit?] {
+  if (!init) return [input instanceof Request ? new Request(input) : copyInput(input)];
+  const options: RequestInit & Record<string, unknown> = { ...init };
+  // RequestInit is a Web IDL dictionary. Its properties can be inherited
+  // getters, including runtime-specific network routing options.
+  for (const key of [
+    "method", "headers", "body", "signal", "credentials", "redirect", "mode", "cache",
+    "referrer", "referrerPolicy", "integrity", "keepalive", "priority", "duplex", "window",
+    "proxy", "tls", "dispatcher", "next", "cf", "unix", "decompress", "verbose",
+  ]) {
+    if (!Object.hasOwn(options, key) && key in init) options[key] = Reflect.get(init, key);
+  }
+  // Copy mutable option bags but retain opaque handles such as dispatchers,
+  // signals, sockets and streams by identity.
+  for (const key of ["next", "proxy", "tls", "cf"]) {
+    if (Object.hasOwn(options, key)) options[key] = copyInput(options[key]);
+  }
+  if (options.headers) options.headers = new Headers(options.headers);
+  const body = options.body;
+  if (ArrayBuffer.isView(body)) {
+    options.body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
+  } else if (body instanceof ArrayBuffer) {
+    options.body = body.slice(0);
+  } else if (body instanceof URLSearchParams) {
+    options.body = new URLSearchParams(body);
+  } else if (body instanceof FormData) {
+    const form = new FormData();
+    body.forEach((value, key) => form.append(key, value));
+    options.body = form;
+  }
+  if (input instanceof Request) {
+    // Apply overrides before transferring a body. A replacement leaves the
+    // original request reusable. Forward runtime extensions separately.
+    const request = new Request(input, options);
+    const { method, headers, body, ...extensions } = options;
+    return [request, extensions];
+  }
+  return [copyInput(input), options];
+}
+
+// Both module loaders must observe the same async scope.
+const storageKey = Symbol.for("@vein-dev/sdk/step/v1");
+const registry = globalThis as typeof globalThis & { [storageKey]?: AsyncLocalStorage<StepRunnerContext> };
+const activeStep = registry[storageKey] ??= new AsyncLocalStorage<StepRunnerContext>();
+
+function requireNonBlank(value: unknown, field: string): asserts value is string {
+  if (typeof value !== "string" || !value.trim()) throw new NonRetriableError(`${field} must be a non-blank string`);
+}
+
+function normalizeStepId(idOrOptions: StepIdOrOptions): { id: string; name: string } {
+  const id = typeof idOrOptions === "string" ? idOrOptions : idOrOptions?.id;
+  requireNonBlank(id, "Step ID");
+  return { id, name: typeof idOrOptions === "string" ? id : idOrOptions.name ?? id };
+}
+
+function deadlineString(date: Date): string {
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 0 || date.getUTCFullYear() > 9999) {
+    throw new NonRetriableError("Invalid step deadline");
+  }
+  return new Date(date.getTime()).toISOString();
 }
 
 function durationToString(d: TimeStr | number | Date): string {
-  if (d instanceof Date) return d.toISOString();
-  if (typeof d === "number") return `${Math.max(0, Math.floor(d))}ms`;
-  return String(d);
+  if (d instanceof Date) return deadlineString(d);
+  if (typeof d === "number") {
+    if (!Number.isSafeInteger(Math.floor(d))) throw new NonRetriableError("Invalid step duration");
+    return `${Math.max(0, Math.floor(d))}ms`;
+  }
+  // Accept the engine's compound units and convert decimal segments to milliseconds.
+  if (typeof d !== "string") throw new NonRetriableError("Invalid step duration");
+  const text = d.trim();
+  const ms = durationMs(text);
+  if (ms === undefined) throw new NonRetriableError("Invalid step duration");
+  return /^\d+[a-z]+$/.test(text) ? text : `${Math.round(ms)}ms`;
+}
+
+function validEnvelope(entry: unknown): boolean {
+  return isRecord(entry) && Object.keys(entry).length === 1 &&
+    (Object.hasOwn(entry, "data") ||
+     (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string"));
+}
+
+export function validStepMap(steps: unknown): boolean {
+  return isRecord(steps) && Object.values(steps).every(validEnvelope);
 }
 
 export interface StepRunnerContext {
@@ -35,13 +158,26 @@ export interface StepRunnerContext {
   replayCount?: number;
 }
 
+export interface StepCodec {
+  encode(id: string, data: unknown): Promise<unknown>;
+  decode(id: string, data: unknown): Promise<any>;
+  event(event: EventPayload): Promise<EventPayload>;
+}
+
+export const handlerFailureId = "__vein:handler";
+
 export interface StepTurnController {
+  setSteps(steps: Record<string, any>): void;
+  setCodec(codec: StepCodec): void;
   step: StepTools;
   /**
    * Resolves with a `StepInterrupt` once all unmemoized step operations
    * initiated in the current synchronous/microtask turn have settled.
    */
   turnInterrupt: Promise<StepInterrupt>;
+  /** Preserve writes already released before the handler settled. */
+  readonly started: Promise<StepOpcode[]> | undefined;
+  batchResult(ops: StepOpcode[], handlerError?: unknown): StepInterrupt;
   /** Cancel the turn watcher when the handler finishes normally without new steps. */
   dispose(): void;
 }
@@ -56,56 +192,222 @@ export interface StepTurnController {
  *   so the Blood engine commits every parallel step in a single `206` round-trip.
  */
 export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
+  return makeStepTurn(ctx, true);
+}
+
+function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnController {
   const seenCounts = new Map<string, number>();
-  const pendingOpcodes: StepOpcode[] = [];
-  const pendingTasks: Promise<void>[] = [];
-  let noRetry = false;
+  const pendingTasks: Promise<StepOpcode>[] = [];
+  let started: Promise<StepOpcode[]> | undefined;
+  let releaseTasks!: () => void;
+  const ready = new Promise<void>(resolve => { releaseTasks = resolve; });
+  let batchClosed = false;
+  const terminalFailures = new Set<string>();
+  let retryAfter: string | undefined;
+  let retryDeadline: number | undefined;
   let flushScheduled = false;
   let disposed = false;
   let resolveTurn!: (interrupt: StepInterrupt) => void;
 
-  const turnInterrupt = new Promise<StepInterrupt>((resolve) => {
+  let rejectTurn!: (error: unknown) => void;
+  const turnInterrupt = new Promise<StepInterrupt>((resolve, reject) => {
+    rejectTurn = reject;
     resolveTurn = resolve;
   });
+
+  // Ordinary memoized work always resumes before a control continuation.
+  let pendingControl: StepOpcode | undefined;
+  const controlContinuations: Array<() => void> = [];
 
   function scheduleFlush() {
     if (flushScheduled || disposed) return;
     flushScheduled = true;
-    // Allow all synchronous calls in `Promise.all([...])` to register before flushing
-    queueMicrotask(async () => {
-      if (disposed) return;
-      if (pendingTasks.length > 0) {
-        await Promise.allSettled(pendingTasks);
-      }
-      if (!disposed && pendingOpcodes.length > 0) {
-        resolveTurn(new StepInterrupt(pendingOpcodes, noRetry));
-      }
+    void Promise.resolve().then(flush).catch(error => {
+      disposed = true;
+      rejectTurn(error);
     });
   }
 
+  async function flush() {
+    while (!disposed) {
+      const observed = replayQueue;
+      await observed;
+      // Let sibling microtasks register replay reads before starting writes.
+      await yieldToEventLoop();
+      if (disposed) return;
+      if (observed !== replayQueue) continue;
+      // Drain completed controls in registration order, including those
+      // discovered during replay after a sibling requested a new sleep.
+      const resume = controlContinuations.shift();
+      if (!resume) break;
+      resume();
+    }
+    if (disposed) return;
+    // Fresh callbacks can unlock more ready work on replay. Only block
+    // on a sleep, wait or child once all runnable branches have drained.
+    if (!pendingTasks.length && !pendingControl) {
+      flushScheduled = false;
+      return;
+    }
+    if (pendingTasks.length) {
+      started = Promise.all(pendingTasks);
+      releaseTasks();
+    }
+    const opcodes = started ? await started : [pendingControl!];
+    if (disposed) return;
+    disposed = true;
+    resolveTurn(batchResult(opcodes));
+  }
+
+  function batchResult(opcodes: StepOpcode[], handlerError?: unknown) {
+    // The engine commits successes before processing errors. User IDs cannot
+    // collide with the reserved ID for a rejected handler.
+    if (handlerError !== undefined) {
+      opcodes = [...opcodes, recordFailure(handlerFailureId, "Handler", handlerError)];
+    }
+    // Both consumers use the first failure. Prioritize the error that stops
+    // retries, preserving registration order within each group.
+    const noRetry = terminalFailures.size > 0;
+    if (noRetry) {
+      opcodes.sort((a, b) => Number(terminalFailures.has(b.id)) - Number(terminalFailures.has(a.id)));
+    }
+    return new StepInterrupt(opcodes, noRetry, retryAfter, retryDeadline);
+  }
+
+  function control(op: StepOpcode) {
+    if (!managed) throw new StepInterrupt([op]);
+    // The engine commits only the first control from a turn.
+    if (batchClosed || pendingControl) return;
+    pendingControl = op;
+    scheduleFlush();
+  }
+
+  function resumeControl<T>(read: () => T | Promise<T>): Promise<T> {
+    // Capture registration order before decoding. A caught child failure must
+    // resume in the same position as a successful child result.
+    return new Promise<T>((resolve, reject) => {
+      // Reserve the slot synchronously even when reading an error envelope.
+      const outcome = (async () => read())().then(
+        value => () => resolve(value),
+        error => () => reject(error)
+      );
+      controlContinuations.push(() => { void outcome.then(complete => complete()); });
+      scheduleFlush();
+    });
+  }
+
+  function enqueue(task: () => Promise<StepOpcode>) {
+    // Only execute the first wave of fresh callbacks. A branch whose prerequisite
+    // succeeded on a previous attempt must not claim the next occurrence before
+    // a sibling has retried its failed prerequisite.
+    if (batchClosed) return;
+    if (!pendingTasks.length) void Promise.resolve().then(() => { batchClosed = true; });
+    // Register the continuation in the caller's async context. The flush
+    // releases the batch only after replay validation has finished.
+    pendingTasks.push(ready.then(task));
+    scheduleFlush();
+  }
+
+  function recordFailure(id: string, name: string, err: unknown): StepOpcode {
+    if (isTerminalError(err)) {
+      terminalFailures.add(id);
+    }
+    const error = describeError(err);
+    const { seconds, deadlineMs } = readRetryAfter(err, error.name);
+    if (deadlineMs !== undefined) retryDeadline = Math.max(retryDeadline ?? deadlineMs, deadlineMs);
+    if (seconds && Number(seconds) > Number(retryAfter ?? 0)) retryAfter = seconds;
+    return { op: "StepError", id, name, error };
+  }
+
+  let fetchCount = 0;
   function nextId(rawId: string): string {
     const count = seenCounts.get(rawId) ?? 0;
     seenCounts.set(rawId, count + 1);
-    return count === 0 ? rawId : `${rawId}:${count}`;
+    // Escape the reserved namespace too, so no user ID aliases a generated key.
+    if (count === 0 && !rawId.startsWith("__vein:")) return rawId;
+    return `__vein:step:${count}:${rawId}`;
+  }
+
+  // Release all queued replay results together in registration order. This keeps
+  // duplicate IDs stable regardless of WebCrypto completion order.
+  let replayQueue = Promise.resolve();
+  let decoding = false;
+  const decoders: Array<() => Promise<() => void>> = [];
+  function replay<T>(decode: () => T | Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      decoders.push(async () => {
+        try {
+          const value = await decode();
+          return () => resolve(value);
+        } catch (error) {
+          // Protocol errors belong to the awaiting handler. Authentication and
+          // malformed-envelope failures must abort even when the handler catches.
+          if (managed && !safeInstanceOf(error, StepError) && !disposed) {
+            disposed = true;
+            rejectTurn(error);
+          }
+          return () => reject(error);
+        }
+      });
+      if (decoding) return;
+      decoding = true;
+      replayQueue = replayQueue.then(async () => {
+        const release: Array<() => void> = [];
+        while (decoders.length && !disposed) {
+          const batch = decoders.splice(0);
+          release.push(...await Promise.all(batch.map(run => run())));
+        }
+        decoding = false;
+        if (disposed) return;
+        for (const complete of release) complete();
+      });
+    });
   }
 
   function hasMemoized(id: string): boolean {
     return Object.prototype.hasOwnProperty.call(ctx.memoizedSteps, id);
   }
 
+  let codec: StepCodec | undefined;
   function unwrapMemoized(id: string): any {
-    const val = ctx.memoizedSteps[id];
-    if (val && typeof val === "object" && "error" in val && val.error) {
-      const errObj = val.error;
-      throw new StepError(errObj.message ?? "Step failed", id, errObj);
-    }
-    if (val && typeof val === "object" && "data" in val && Object.keys(val).length === 1) {
-      return val.data;
-    }
-    return val;
+    const entry = ctx.memoizedSteps[id];
+    if (!validEnvelope(entry)) throw new NonRetriableError(`Invalid step envelope for ${id}`);
+    if (Object.hasOwn(entry, "data")) return entry.data;
+    throw new StepError(entry.error.message, id, entry.error);
+  }
+
+  function replayData(id: string) {
+    return replay(() => {
+      const data = unwrapMemoized(id);
+      return codec ? codec.decode(id, data) : data;
+    });
+  }
+
+  function replaySleep(id: string) {
+    const validate = () => {
+      if (unwrapMemoized(id) !== null) throw new NonRetriableError("Invalid sleep result");
+    };
+    return resumeControl(() => replay(validate));
   }
 
   const neverResolve = <T>(): Promise<T> => new Promise<T>(() => {});
+
+  function executeRun<T>(id: string, name: string, fn: () => unknown): Promise<T> {
+    const execute = async () => {
+      const result = await activeStep.run(ctx, fn);
+      return JSON.parse(JSON.stringify(result) ?? "null");
+    };
+    if (!managed) return execute();
+    enqueue(async () => {
+      try {
+        const serialized = await execute();
+        return { op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized };
+      } catch (err) {
+        return recordFailure(id, name, err);
+      }
+    });
+    return neverResolve<T>();
+  }
 
   const stepTools: StepTools = {
     async run<T>(
@@ -113,72 +415,48 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       fn: (...args: any[]) => Promise<T> | T,
       ...input: any[]
     ): Promise<StepReturn<Awaited<T>>> {
+      if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
 
       if (hasMemoized(id)) {
-        return unwrapMemoized(id);
+        return replayData(id);
       }
 
-      const task = (async () => {
-        try {
-          const result = await fn(...input);
-          const serialized = result === undefined ? null : JSON.parse(JSON.stringify(result));
-          pendingOpcodes.push({ op: "StepRun", id, name, data: serialized });
-        } catch (err) {
-          if (
-            err instanceof NonRetriableError ||
-            (err instanceof Error && (err as any).noRetry === true)
-          ) {
-            noRetry = true;
-          }
-          const errObj =
-            err instanceof Error
-              ? { name: err.name, message: err.message, stack: err.stack }
-              : { name: "Error", message: String(err) };
-          pendingOpcodes.push({ op: "StepError", id, name, error: errObj });
-        }
-      })();
-
-      pendingTasks.push(task);
-      scheduleFlush();
-      return neverResolve<StepReturn<Awaited<T>>>();
+      if (batchClosed) return neverResolve<never>();
+      const args = snapshot(() => copyInput(input));
+      return executeRun<StepReturn<Awaited<T>>>(id, name, () => fn(...args()));
     },
 
     async sleep(idOrOptions: StepIdOrOptions, duration: TimeStr | number): Promise<void> {
+      if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
-      if (hasMemoized(id)) return;
+      if (hasMemoized(id)) return replaySleep(id);
 
-      pendingOpcodes.push({
+      control({
         op: "Sleep",
         id,
         name,
         opts: { duration: durationToString(duration) },
       });
-      scheduleFlush();
       return neverResolve<void>();
     },
 
     async sleepUntil(idOrOptions: StepIdOrOptions, time: Date | string | number): Promise<void> {
+      if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
-      if (hasMemoized(id)) return;
+      if (hasMemoized(id)) return replaySleep(id);
 
-      const iso =
-        time instanceof Date
-          ? time.toISOString()
-          : typeof time === "number"
-            ? new Date(time).toISOString()
-            : String(time);
+      const iso = deadlineString(time instanceof Date ? time : new Date(time));
 
-      pendingOpcodes.push({
+      control({
         op: "Sleep",
         id,
         name,
         opts: { duration: iso },
       });
-      scheduleFlush();
       return neverResolve<void>();
     },
 
@@ -186,28 +464,35 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       idOrOptions: StepIdOrOptions,
       opts: WaitForEventOpts
     ): Promise<TEvent | null> {
+      if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
+      const expectedEvent = opts?.event;
+      requireNonBlank(expectedEvent, "Wait event name");
       if (hasMemoized(id)) {
-        return ctx.memoizedSteps[id] ?? null;
+        return resumeControl(() => replay(async () => {
+          const event = unwrapMemoized(id);
+          if (!codec || event === null) return event;
+          if (event?.name !== expectedEvent) throw new NonRetriableError("Unexpected encrypted wait event type");
+          return await codec.event(event) as TEvent;
+        }));
       }
 
       const ifExpr =
         opts.if ??
         (opts.match != null ? `event.${opts.match} == async.${opts.match}` : undefined);
 
-      pendingOpcodes.push({
+      control({
         op: "WaitForEvent",
         id,
         name,
         opts: {
-          event: opts.event,
+          event: expectedEvent,
           timeout: durationToString(opts.timeout),
           // Older engines only read "if". Tell newer engines which grammar to use.
           ...(ifExpr != null ? { if: ifExpr, conditionKind: opts.if != null ? "if" : "match" } : {}),
         },
       });
-      scheduleFlush();
       return neverResolve<TEvent | null>();
     },
 
@@ -215,46 +500,41 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       idOrOptions: StepIdOrOptions,
       payload: EventPayload | EventPayload[]
     ): Promise<{ ids: string[] }> {
+      if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const occ = seenCounts.get(rawId) ?? 0;
       const id = nextId(rawId);
       if (hasMemoized(id)) {
-        return unwrapMemoized(id);
+        return replayData(id);
       }
 
-      const task = (async () => {
-        try {
-          const rawPayloads = Array.isArray(payload) ? payload : [payload];
-          const payloads = rawPayloads.map((p, idx) => {
-            if (typeof p.id === "string" && p.id.trim().length > 0) {
-              return p;
-            }
-            if (ctx.runId && typeof ctx.replayCount === "number") {
-              return {
-                ...p,
-                id: `${ctx.runId}:g${ctx.replayCount}:${encodeURIComponent(rawId)}#${occ}:${idx}`,
-              };
-            }
+      if (batchClosed) return neverResolve<never>();
+      const captured = snapshot(() => wireEvents(payload));
+      const send = () => {
+        const rawPayloads = captured();
+        const payloads = rawPayloads.map((p, idx) => {
+          if (typeof p.id === "string" && p.id.trim().length > 0) {
             return p;
-          });
-          const res = await ctx.sendEvents(payloads);
-          pendingOpcodes.push({ op: "StepRun", id, name, data: res });
-        } catch (err) {
-          if (
-            err instanceof NonRetriableError ||
-            (err instanceof Error && (err as any).noRetry === true)
-          ) {
-            noRetry = true;
           }
-          const errObj =
-            err instanceof Error
-              ? { name: err.name, message: err.message, stack: err.stack }
-              : { name: "Error", message: String(err) };
-          pendingOpcodes.push({ op: "StepError", id, name, error: errObj });
+          if (ctx.runId && typeof ctx.replayCount === "number") {
+            return {
+              ...p,
+              id: `${ctx.runId}:g${ctx.replayCount}:${encodeURIComponent(rawId)}#${occ}:${idx}`,
+            };
+          }
+          return p;
+        });
+        return ctx.sendEvents(payloads);
+      };
+      if (!managed) return send();
+      enqueue(async () => {
+        try {
+          const res = await send();
+          return { op: "StepRun", id, name, data: codec ? await codec.encode(id, res) : res };
+        } catch (err) {
+          return recordFailure(id, name, err);
         }
-      })();
-      pendingTasks.push(task);
-      scheduleFlush();
+      });
       return neverResolve<{ ids: string[] }>();
     },
 
@@ -262,59 +542,86 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
       idOrOptions: StepIdOrOptions,
       opts: InvokeOpts<TFn>
     ): Promise<any> {
+      if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
-      if (hasMemoized(id)) {
-        return unwrapMemoized(id);
-      }
-
-      const targetFn = opts.function as any;
+      if (codec) throw new NonRetriableError("Encrypted step.invoke is unsupported");
+      const targetFn = opts?.function as any;
+      const resolveId = targetFn?.id;
       const fnId =
         typeof targetFn === "string"
           ? targetFn
-          : typeof targetFn?.id === "function"
-            ? targetFn.id(ctx.appId)
-            : targetFn?.opts?.id ?? String(targetFn);
+          : typeof resolveId === "function"
+            ? resolveId.call(targetFn, ctx.appId)
+            : targetFn?.opts?.id;
+      requireNonBlank(fnId, "Invoked function ID");
+      if (hasMemoized(id)) return resumeControl(() => replayData(id));
 
-      pendingOpcodes.push({
+      // Validate before deferring to a sibling control. Only serialize the
+      // payload when this invocation is actually going to be dispatched.
+      const timeoutValue = opts.timeout;
+      if (timeoutValue !== undefined && typeof timeoutValue !== "string" && typeof timeoutValue !== "number") throw new NonRetriableError("Invocation timeout must be a duration");
+      const timeout = timeoutValue === undefined ? undefined : durationToString(timeoutValue);
+      if (managed && (batchClosed || pendingControl)) return neverResolve<never>();
+      const { data = {}, user, v } = opts;
+      control({
         op: "InvokeFunction",
         id,
         name,
         opts: {
           function_id: fnId,
-          payload: {
-            data: opts.data ?? {},
-            ...(opts.user ? { user: opts.user } : {}),
-            ...(opts.v ? { v: opts.v } : {}),
-          },
-          ...(opts.timeout ? { timeout: durationToString(opts.timeout) } : {}),
+          payload: JSON.parse(JSON.stringify({ data, user, v })),
+          ...(timeout !== undefined ? { timeout } : {}),
         },
       });
-      scheduleFlush();
       return neverResolve<any>();
     },
 
     async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-      return globalThis.fetch(input, init);
+      // A nested durable step would wait for its own parent to flush.
+      if (activeStep.getStore() === ctx) return globalThis.fetch(input, init);
+      if (disposed) return neverResolve<Response>();
+      const id = `__vein:fetch:${fetchCount++}`;
+      const memoized = hasMemoized(id);
+      if (!memoized && batchClosed) return neverResolve<Response>();
+      const request = memoized ? undefined : snapshot(() => captureFetch(input, init));
+      const saved = !request ? await replayData(id) : await executeRun(id, "fetch", async () => {
+        const response = await globalThis.fetch(...request());
+        const body = response.body === null ? null : Array.from(new Uint8Array(await response.arrayBuffer()));
+        return { status: response.status, statusText: response.statusText,
+          headers: Array.from(response.headers.entries()), body, url: response.url,
+          redirected: response.redirected, type: response.type };
+      });
+      const response = new Response(saved.body === null ? null : new Uint8Array(saved.body), saved);
+      return Object.defineProperties(response, {
+        url: { value: saved.url }, redirected: { value: saved.redirected }, type: { value: saved.type },
+      });
     },
 
     ai: {
-      async infer(id: string, opts: Record<string, any>): Promise<any> {
-        return stepTools.run(id, async () => opts);
+      infer<T>(id: string, opts: { run: () => T | Promise<T> }) {
+        return stepTools.run(id, (bound: typeof opts) => bound.run(), opts);
       },
       async wrap<T>(
         id: string,
         fn: (...args: any[]) => Promise<T> | T,
         ...args: any[]
-      ): Promise<Awaited<T>> {
-        return stepTools.run(id, fn, ...args) as Promise<Awaited<T>>;
+      ): Promise<StepReturn<Awaited<T>>> {
+        return stepTools.run(id, fn, ...args);
       },
     },
   };
 
   return {
+    setSteps(steps) {
+      if (!validStepMap(steps)) throw new NonRetriableError("Invalid step map");
+      ctx.memoizedSteps = steps;
+    },
+    setCodec(value) { codec = value; },
     step: stepTools,
     turnInterrupt,
+    get started() { return started; },
+    batchResult,
     dispose() {
       disposed = true;
     },
@@ -322,5 +629,5 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
 }
 
 export function createStepTools(ctx: StepRunnerContext): StepTools {
-  return createStepTurn(ctx).step;
+  return makeStepTurn(ctx, false).step;
 }

@@ -1,0 +1,248 @@
+const $ = (s) => document.querySelector(s);
+const local = location.origin === "http://127.0.0.1:4317";
+const view = $("#view"),
+  dialog = $("dialog"),
+  form = $("form");
+let token = "",
+  state,
+  selected;
+const money = (c) =>
+  (c / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+const operation = () => crypto.randomUUID();
+async function api(path, body = {}) {
+  const res = await fetch(
+    (local ? "" : "https://vein-cloud-control.fly.dev") + "/" + path,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + token,
+      },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!res.ok)
+    throw Error(
+      {
+        401: "Check your organization token.",
+        402: "Top up your balance before provisioning.",
+        409: "That name is already in use.",
+        425: "Wait for the cell to become active before creating a key.",
+      }[res.status] ?? "Could not confirm the change. Refresh and retry.",
+    );
+  return res.json();
+}
+function report(e) {
+  $("#error").textContent = e.message;
+}
+function modal(title, content, action, submit) {
+  $("dialog h2").textContent = title;
+  $("#fields").innerHTML = content;
+  const button = $("footer button:last-child");
+  button.hidden = !action;
+  button.textContent = action;
+  const op = operation();
+  dialog.showModal();
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    button.disabled = true;
+    try {
+      const result = await submit(new FormData(form), op);
+      dialog.close();
+      await load();
+      if (result?.key)
+        modal(
+          "Save your event key",
+          "<p>Copy this key now. You won’t see it again.</p><code>" +
+            result.key +
+            "</code>",
+        );
+      if (result?.url) location.assign(result.url);
+    } catch (e) {
+      dialog.close();
+      report(e);
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+$("footer .quiet").onclick = () => dialog.close();
+dialog.onclose = () => {
+  if (!dialog.open) $("#fields").replaceChildren();
+};
+async function load() {
+  $("#error").textContent = "";
+  if (!local && !token) {
+    view.innerHTML =
+      '<h1>Sign in</h1><p>Use your organization token to manage Vein Cloud.</p><form id="login"><input type="password" aria-label="Organization token" required><button>Connect</button></form>';
+    $("#login").onsubmit = (e) => {
+      e.preventDefault();
+      token = $("#login input").value;
+      load();
+    };
+    return;
+  }
+  try {
+    state = await api("overview");
+    render();
+  } catch (e) {
+    token = "";
+    if (!local) await load();
+    report(e);
+  }
+}
+function render() {
+  if (!state) return;
+  const page = location.hash.slice(1) || "overview";
+  document
+    .querySelectorAll("nav a")
+    .forEach((a) => a.toggleAttribute("aria-current", a.hash === "#" + page));
+  $("#mode").textContent = local ? "Local demo" : "Stripe test mode";
+  const { tenants, keys, balance, ledger } = state;
+  const tenant = tenants.find((t) => t.id === selected) ?? tenants[0];
+  selected = tenant?.id;
+  const picker = tenant
+    ? "<label>Tenant<select>" +
+      tenants
+        .map(
+          (t) =>
+            '<option value="' +
+            t.id +
+            '" ' +
+            (t === tenant ? "selected" : "") +
+            ">" +
+            t.name +
+            "</option>",
+        )
+        .join("") +
+      "</select></label>"
+    : "<p>Create a tenant in Overview first.</p>";
+  if (page === "billing") {
+    view.innerHTML =
+      '<h1>Billing</h1><article class="row"><div><p>Prepaid balance</p><h1>' +
+      money(balance) +
+      '</h1></div><button id="pay">Top up</button></article><p>' +
+      (local
+        ? "Simulated payments only. No card is charged."
+        : "Checkout uses the Vein Stripe sandbox.") +
+      "</p><article><h2>Recent activity</h2>" +
+      ledger
+        .map(
+          (l) =>
+            '<p class="row">' +
+            ({
+              reserve: "Cell reservation",
+              release: "Reservation released",
+              adjust: "Payment adjustment",
+            }[l.kind] ?? "Top-up") +
+            " · " +
+            new Date(l.created_at).toLocaleString() +
+            "<code>" +
+            money(l.cents) +
+            "</code></p>",
+        )
+        .join("") +
+      "</article>";
+    $("#pay").onclick = () =>
+      modal(
+        "Top up credits",
+        '<label>Amount<select name="amount"><option value="2900">$29</option><option value="5800">$58</option><option value="14500">$145</option></select></label>',
+        local ? "Simulate payment" : "Open Checkout",
+        (f, operation) =>
+          api("checkout", {
+            cents: Number(f.get("amount")),
+            operation,
+          }),
+      );
+  } else if (page === "keys") {
+    view.innerHTML =
+      "<h1>API keys</h1><article>" +
+      picker +
+      (tenant
+        ? '<button id="issue">Create key</button>' +
+          keys
+            .filter((k) => k.tenant === selected)
+            .map(
+              (k) =>
+                '<p class="row"><code>' +
+                k.id +
+                "</code>" +
+                (k.revoked_at
+                  ? "Revoked"
+                  : '<button class="quiet" data-id="' +
+                    k.id +
+                    '">Revoke</button>') +
+                "</p>",
+            )
+            .join("")
+        : "") +
+      "</article>";
+    if (tenant)
+      $("#issue").onclick = () =>
+        modal(
+          "Create event key",
+          "<p>Allow event ingestion for " + tenant.name + ".</p>",
+          "Create",
+          () => api("issue", { id: tenant.id }),
+        );
+    document
+      .querySelectorAll("[data-id]")
+      .forEach(
+        (b) =>
+          (b.onclick = () =>
+            modal(
+              "Revoke key?",
+              "<p>Clients using this key will lose access immediately.</p>",
+              "Revoke key",
+              () => api("revoke", { id: tenant.id, keyId: b.dataset.id }),
+            )),
+      );
+  } else if (page === "quickstart") {
+    view.innerHTML =
+      '<h1>Quickstart</h1><p>Install the SDK and set VEIN_EVENT_KEY to a key from API keys. Reuse the same event ID on retries.</p><pre>bun add @vein-dev/sdk</pre><pre>import { Inngest } from "@vein-dev/sdk"\n\nconst app = new Inngest({\n  id: "store",\n  baseUrl: "https://api.vein.run",\n  eventKey: process.env.VEIN_EVENT_KEY\n})\n\nawait app.send({\n  id: "order-42",\n  name: "order/placed",\n  data: { order: 42 }\n})</pre>';
+  } else {
+    view.innerHTML =
+      '<div class="row"><h1>Tenants</h1><button id="new">New tenant</button></div><p>Local durability · Asynchronous disaster recovery</p>' +
+      (tenants
+        .map(
+          (t) =>
+            "<article><h2>" +
+            t.name +
+            "</h2><code>" +
+            t.id +
+            "</code><dl>" +
+            Object.entries({
+              Cell: t.host.toUpperCase(),
+              Epoch: t.epoch,
+              Lease: t.active ? "Active" : "Pending",
+              Backup: t.backup_at
+                ? new Date(t.backup_at).toLocaleString()
+                : "Unverified",
+              Credentials: "v" + t.credential_version,
+            })
+              .map(
+                ([k, v]) => "<div><dt>" + k + "</dt><dd>" + v + "</dd></div>",
+              )
+              .join("") +
+            "</dl></article>",
+        )
+        .join("") ||
+        "<article><h2>No tenants yet</h2><p>Create your first isolated workflow engine. Each tenant has a private database and credentials.</p></article>");
+    $("#new").onclick = () =>
+      modal(
+        "New tenant",
+        '<label>Name<input name="name" required maxlength="48" pattern="[a-zA-Z0-9_ \\-]+" placeholder="Production"></label><p>Reserve $29 from your ' +
+          money(balance) +
+          " balance.</p>",
+        "Reserve $29",
+        (f, operation) => api("provision", { name: f.get("name"), operation }),
+      );
+  }
+  if ($("main select"))
+    $("main select").onchange = (e) => {
+      selected = e.target.value;
+      render();
+    };
+}
+window.onhashchange = render;
+load();

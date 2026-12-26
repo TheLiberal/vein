@@ -1,5 +1,4 @@
-# One-click Render Blueprint for Vein (Blood Durable Execution Engine)
-# Deploy URL: https://render.com/deploy?repo=https://github.com/TheLiberal/vein
+# Replace the unreleased GHCR image with your own published build. See docs/HOSTING.md.
 services:
   - type: web
     name: vein-engine
