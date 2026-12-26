@@ -15,6 +15,8 @@ const routes = {
     "/alerts",
     "/inspect",
     "/replay",
+    "/environments",
+    "/sources",
     "/signing-key",
     "/sync",
     "/team/role",

@@ -1,5 +1,6 @@
 import {
   Slots,
+  drained,
   rolling,
   snapshot,
   idle,
@@ -82,7 +83,7 @@ type Cell = {
   epoch: number;
   slot: number;
   serving: boolean;
-  generation: number;
+
   last: number;
   suspended: boolean;
   hobby: boolean;
@@ -96,8 +97,36 @@ type Cell = {
   ingress: string;
   version: number;
   file: string;
+  ceiling: number;
+  parked?: Set<string>;
+  generation: string;
 };
 let upgrading = false;
+const policies = new Map<
+  string,
+  {
+    epoch: number;
+    archived: string | null;
+    revision: string | null;
+    concurrency: number | null;
+    per_minute: number | null;
+  }
+>();
+export function ceiling(policy?: {
+  concurrency: number | null;
+  per_minute: number | null;
+}) {
+  return Math.min(policy?.concurrency ?? 300, policy?.per_minute ?? 300);
+}
+export function unitName(cell: Pick<Cell, "id" | "epoch" | "generation">) {
+  return `vein-cloud-${cell.id}-${cell.epoch}-${cell.generation}`;
+}
+export function parkRun(ids: Set<string>, run: string, max: number) {
+  if (!(isId(run) || /^vein_\d{1,20}$/.test(run))) return 400;
+  if (ids.size >= max || ids.has(run)) return 429;
+  ids.add(run);
+  return 202;
+}
 const cells = new Map<string, Cell>();
 export async function credentials(
   id: string,
@@ -178,6 +207,24 @@ export async function assignSlot(dir: string, uid: number, assign = lchown) {
     }
   }
   await assign(dir, uid, uid);
+}
+// v0.5.0 stops local lease polling on SIGTERM. Close the outbound gate first.
+// Only requests held before dispatch may still be RUNNING at shutdown. The
+// engine requeues their claims without consuming a retry when closing sockets.
+export function callbacksFinished(file: string, parked: ReadonlySet<string>) {
+  let db: Database | undefined;
+  try {
+    db = new Database(file, { readonly: true });
+    return db
+      .query<{ id: string }, []>("select id from runs where status='RUNNING'")
+      .all()
+      .every((row) => parked.has(row.id));
+  } catch {
+    // A busy catalog must not interrupt lease renewal or authorize a restart.
+    return false;
+  } finally {
+    db?.close();
+  }
 }
 async function run(
   id: string,
@@ -297,6 +344,8 @@ async function run(
     const gateway = "http://10.77." + slot + ".1";
     const hasSystemd = existsSync("/run/systemd/system");
     const secrets = {
+      VEIN_MAX_CONCURRENCY: String(ceiling(policies.get(id))),
+      VEIN_SHUTDOWN_DRAIN_MS: "500",
       VEIN_SIGNING_KEY: grant.signing,
       VEIN_EVENT_KEY: grant.event,
       VEIN_ADMIN_TOKEN: grant.admin,
@@ -341,7 +390,8 @@ async function run(
       event: grant.event,
       admin: grant.admin,
       signing: grant.signing,
-      generation: 0,
+      generation: uuid(),
+      ceiling: ceiling(policies.get(id)),
       ingress: grant.ingress,
       version: latest.version,
       serving: false,
@@ -352,7 +402,7 @@ async function run(
       busy: 0,
       file,
     });
-    const unit = "vein-cloud-" + id + "-" + epoch;
+    let unit = unitName(cells.get(id)!);
     const cell = cells.get(id)!;
     let engine = "/usr/local/bin/vein",
       attempted = "",
@@ -445,10 +495,16 @@ async function run(
       child = undefined;
     };
     const runtime = {
-      active: () => lease.active() && cells.get(id) === cell,
+      active: () => lease.active() && cells.get(id) === cell && !expired(id),
       stop,
       snapshot: () => snapshot(file, pending + ".snapshot", uid),
       start: async (path: string) => {
+        if (expired(id)) throw Error("archived");
+        cell.generation = uuid();
+        unit = unitName(cell);
+        cell.ceiling = ceiling(policies.get(id));
+        secrets.VEIN_MAX_CONCURRENCY = String(cell.ceiling);
+        cell.parked = undefined;
         child = launch(path);
       },
       healthy: async () => {
@@ -482,7 +538,7 @@ async function run(
       lastIdleCheck = 0;
     const transitionTo = async () => {
       lastIdleCheck = Date.now();
-      cell.generation++;
+
       cell.serving = false;
       while (cell.busy && lease.active()) await Bun.sleep(50);
       if (!lease.active()) throw Error("fenced");
@@ -514,6 +570,10 @@ async function run(
         }
         await runtime.start(engine);
         if (!(await runtime.healthy())) throw Error("restart failed");
+      } else if (cell.ceiling !== ceiling(policies.get(id))) {
+        await stop();
+        await runtime.start(engine);
+        if (!(await runtime.healthy())) throw Error("policy restart failed");
       } else if (
         cell.desired &&
         cell.desired !== attempted &&
@@ -548,6 +608,7 @@ async function run(
           upgrading = false;
         }
       }
+      cell.parked = undefined;
       cell.serving = lease.active() && !cell.suspended;
     };
     try {
@@ -562,6 +623,7 @@ async function run(
       while (
         lease.active() &&
         !failed &&
+        !expired(id) &&
         (transition ||
           !child ||
           (child.exitCode === null && child.signalCode === null)) &&
@@ -621,6 +683,7 @@ async function run(
             if (
               (child &&
                 (cell.suspended ||
+                  cell.ceiling !== ceiling(policies.get(id)) ||
                   (cell.hobby &&
                     Date.now() - cell.last > 900000 &&
                     Date.now() - lastIdleCheck > 60000) ||
@@ -630,7 +693,24 @@ async function run(
                     !upgrading))) ||
               (!child && !cell.suspended && (cell.wake || !cell.hobby))
             ) {
-              transition = transitionTo()
+              transition = (async () => {
+                if (
+                  child &&
+                  !cell.suspended &&
+                  (cell.ceiling !== ceiling(policies.get(id)) ||
+                    (cell.desired && cell.desired !== attempted))
+                ) {
+                  cell.parked ??= new Set();
+                  while (
+                    runtime.active() &&
+                    !cell.suspended &&
+                    !(await drained(file, uid, cell.parked))
+                  )
+                    await Bun.sleep(500);
+                  if (!runtime.active()) throw Error("fenced");
+                }
+                await transitionTo();
+              })()
                 .catch(() => {
                   failed = true;
                 })
@@ -682,6 +762,7 @@ async function run(
       }
     } finally {
       cells.delete(id);
+      policies.delete(id);
       const stopped = stopReplica(replica);
       await transition;
       while (cell.busy || measuring) await Bun.sleep(50);
@@ -700,6 +781,9 @@ async function run(
   } finally {
     if (safe) await release();
   }
+}
+function expired(id: string) {
+  return !!policies.get(id)?.archived;
 }
 function leaseStillHeld(cell: Cell) {
   return cells.get(cell.id) === cell && cell.lease.active();
@@ -774,7 +858,10 @@ export const sockets: Bun.WebSocketHandler<Session> = {
 export async function sessionRequest(
   req: Request,
   server: Pick<Bun.Server<Session>, "upgrade">,
-  cell: Pick<Cell, "id" | "epoch" | "version" | "ingress" | "signing">,
+  cell: Pick<
+    Cell,
+    "id" | "epoch" | "version" | "ingress" | "signing" | "parked"
+  >,
   held: () => boolean,
   origin: string,
 ) {
@@ -838,6 +925,8 @@ export async function sessionRequest(
   if (mint) return fail(204);
   const call: Session["call"] = async (endpoint, data) => {
     if (!active()) throw Error();
+    if (cell.parked && endpoint === "/v1/connect/poll")
+      return Response.json({ runs: [], repoll: true });
     const tooLarge = () =>
       Response.json({ error: "Request body exceeds 1 MiB" }, { status: 413 });
     const body = data === undefined ? undefined : JSON.stringify(data);
@@ -971,6 +1060,38 @@ if (import.meta.main && process.argv[2] === "stage") {
 } else if (import.meta.main) {
   const slots = Number(env("SLOTS"));
   if (!Number.isInteger(slots) || slots < 1 || slots > 254) throw Error();
+  // Only the local egress proxy can resolve a namespace address to its active assignment.
+  Bun.serve({
+    hostname: "127.0.0.1",
+    port: 9093,
+    fetch(req) {
+      const ip = new URL(req.url).pathname.slice(1);
+      const cell = Array.from(cells.values()).find(
+        (c) => ip === "10.77." + c.slot + ".2",
+      );
+      const policy = cell && policies.get(cell.id);
+      if (
+        !cell ||
+        !leaseStillHeld(cell) ||
+        expired(cell.id) ||
+        policy?.epoch !== cell.epoch
+      )
+        return new Response(null, { status: 403 });
+      const run = req.headers.get("x-inngest-run-id");
+      if (cell.parked && run) {
+        return new Response(null, {
+          status: parkRun(cell.parked, run, cell.ceiling),
+        });
+      }
+      // During a drain the running engine can still have its old fan-out in flight.
+      return Response.json({
+        ...policy,
+        generation: cell.generation,
+        concurrency: Math.max(cell.ceiling, policy.concurrency ?? 300),
+        per_minute: Math.max(cell.ceiling, policy.per_minute ?? 300),
+      });
+    },
+  });
   Bun.serve<Session>({
     websocket: sockets,
     idleTimeout: 30,
@@ -980,7 +1101,8 @@ if (import.meta.main && process.argv[2] === "stage") {
     async fetch(req, server) {
       const path = new URL(req.url).pathname;
       const cell = cells.get(path.split("/").at(-1)!);
-      if (!cell?.lease.active()) return new Response(null, { status: 503 });
+      if (!cell?.lease.active() || expired(cell.id))
+        return new Response(null, { status: 503 });
       const { id, slot, epoch, event } = cell;
       const ip = "10.77." + slot + ".2";
       if (
@@ -1027,6 +1149,12 @@ if (import.meta.main && process.argv[2] === "stage") {
         return new Response(null, { status: 403 });
       if (req.headers.get("x-vein-cell-epoch") !== String(epoch))
         return new Response(null, { status: 421 });
+      if (
+        sync &&
+        req.headers.has("x-vein-revision") &&
+        req.headers.get("x-vein-revision") !== policies.get(id)?.revision
+      )
+        return new Response(null, { status: 425 });
       if (!leaseStillHeld(cell) || slot !== cell.slot)
         return new Response(null, { status: 503 });
       cell.last = Date.now();
@@ -1120,6 +1248,7 @@ if (import.meta.main && process.argv[2] === "stage") {
     started = new Set<string>();
   for (;;) {
     const assignments = await rpc("assignments", {}).catch(() => []);
+    for (const policy of assignments) policies.set(policy.tenant, policy);
     for (const {
       tenant,
       epoch,
@@ -1140,6 +1269,7 @@ if (import.meta.main && process.argv[2] === "stage") {
       if (suspended) continue;
       const key = prefix(tenant, epoch);
       if (
+        expired(tenant) ||
         started.has(key) ||
         cells.has(tenant) ||
         (!process.env.GRANT_URL &&

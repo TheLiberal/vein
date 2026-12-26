@@ -1,3 +1,4 @@
+import { Environments } from "../control-plane/envs";
 import { allowed } from "../control-plane/teams";
 import { beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -18,6 +19,7 @@ import {
 import { Alerts, destination, DeliveryError } from "../control-plane/alerts";
 import {
   Slots,
+  drained,
   idle,
   sample,
   rolling,
@@ -69,6 +71,14 @@ test("plan quantities, region aliases, one free cell and no phantom release cred
   expect((await real.provision("free", "a", op, undefined, "fra")).tenant).toBe(
     tenant,
   );
+  expect(
+    (await new Environments(real).assignments("fra")).find(
+      (r) => r.tenant === tenant,
+    ),
+  ).toMatchObject({ hobby: true, suspended: false });
+  await expect(
+    real.db.transaction((q) => real.reserve(q, "free", "preview", uuid())),
+  ).rejects.toMatchObject({ status: 402 });
   await expect(real.provision("free", "b", uuid())).rejects.toMatchObject({
     status: 402,
   });
@@ -487,6 +497,8 @@ test("snapshot includes WAL, idle excludes timers, durable usage retries", async
     await sample(file, id, 1, 1, async () => {});
     db.exec("insert into runs values('a','prod','RUNNING','{}')");
     expect(await idle(file)).toBe(false);
+    expect(await drained(file, process.getuid!(), new Set())).toBeFalse();
+    expect(await drained(file, process.getuid!(), new Set(["a"]))).toBeTrue();
     db.exec(`update runs set status='FAILED',steps_json='{"x":1}'`);
     expect(await idle(file)).toBe(true);
     db.exec("insert into cron_state values(1)");

@@ -84,7 +84,7 @@ async function lock(q: Query, owner: string) {
   ]);
   const [p] = await q(
     `select *,paid_until>now() and not exists(select 1 from invoice_adjustments where invoice=paid_invoice and (refunded or disputed)) active,
- (select count(*)::int from tenants where owner=$1 and reservation!='released') used,
+ (select count(*)::int from tenants join cell_placement on tenant=id where owner=$1 and reservation!='released') used,
  (select coalesce(sum(-cents),0)::int from billing_ledger l where owner=$1 and reference like 'reserve:%' and not exists(select 1 from billing_ledger x where x.reference='release:'||split_part(l.reference,':',2)) and created_at>=date_trunc('month',now() at time zone 'UTC') at time zone 'UTC') spent
  from plans where owner=$1 for update`,
     [owner],

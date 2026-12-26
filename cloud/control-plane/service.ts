@@ -66,40 +66,50 @@ export class Service {
         /^[\w -]{1,48}$/.test(name),
       400,
     );
-    const tenant = await this.db.transaction(async (q) => {
-      await q("select id from accounts where id=$1 for update", [owner]);
-      const [prior] = await q(
-        "select t.*,e.host from tenants t join epochs e on t.id=e.tenant and e.epoch=1 where owner=$1 and operation=$2",
-        [owner, operation],
-      );
-      if (prior) {
-        requireThat(
-          prior.host === host &&
-            prior.name === name &&
-            prior.reservation !== "released",
-        );
-        return prior.id;
-      }
-      const funding = await reserve(q, owner);
-      await this.capacity(q, host);
-      const id = uuid();
-      if (funding === "prepaid")
-        await q("insert into billing_ledger values($1,$2,-2900)", [
-          "reserve:" + id,
-          owner,
-        ]);
-      await q(
-        "insert into tenants(id,owner,name,operation,funding) values($1,$2,$3,$4,$5)",
-        [id, owner, name, operation, funding],
-      );
-      if (this.simulate)
-        await q("update tenants set reservation='captured' where id=$1", [id]);
-      await q("insert into epochs values($1,1,$2)", [id, host]);
-      await q("insert into cell_placement values($1,1)", [id]);
-      await audit(q, owner, actor, "provision", id);
-      return id;
-    });
+    const tenant = await this.db.transaction((q) =>
+      this.reserve(q, owner, name, operation, actor, host),
+    );
     return { tenant, token: await this.snapshot(tenant) };
+  }
+  async reserve(
+    q: Query,
+    owner: string,
+    name: string,
+    operation: string,
+    actor = "bootstrap",
+    host = "iad",
+  ) {
+    await q("select id from accounts where id=$1 for update", [owner]);
+    const [prior] = await q(
+      "select t.*,e.host from tenants t join epochs e on t.id=e.tenant and e.epoch=1 where owner=$1 and operation=$2",
+      [owner, operation],
+    );
+    if (prior) {
+      requireThat(
+        prior.host === host &&
+          prior.name === name &&
+          prior.reservation !== "released",
+      );
+      return prior.id;
+    }
+    const funding = await reserve(q, owner);
+    await this.capacity(q, host);
+    const id = uuid();
+    if (funding === "prepaid")
+      await q("insert into billing_ledger values($1,$2,-2900)", [
+        "reserve:" + id,
+        owner,
+      ]);
+    await q(
+      "insert into tenants(id,owner,name,operation,funding) values($1,$2,$3,$4,$5)",
+      [id, owner, name, operation, funding],
+    );
+    if (this.simulate)
+      await q("update tenants set reservation='captured' where id=$1", [id]);
+    await q("insert into epochs values($1,1,$2)", [id, host]);
+    await q("insert into cell_placement values($1,1)", [id]);
+    await audit(q, owner, actor, "provision", id);
+    return id;
   }
   async releaseExpired() {
     const stale = await this.db.query(
@@ -166,7 +176,7 @@ export class Service {
   ) {
     return this.db.transaction(async (q) => {
       const [t] = await q(
-        "select * from tenants where id=$1 and owner=$2 for update",
+        "select * from tenants where id=$1 and owner=$2 and not exists(select from environments where cell=$1 and archived is not null) for update",
         [id, owner],
       );
       requireThat(t, 404);
@@ -212,7 +222,7 @@ export class Service {
   }
   async locked(q: Query, id: string, renewal = false) {
     const [r] = await q(
-      `select t.owner,p.epoch,e.host,t.credential_version version,(t.reservation='held' and t.reserved_at<clock_timestamp()-interval '15 minutes') timed_out from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 for update of ${renewal ? "p" : "t,p"}`,
+      `select t.owner,p.epoch,e.host,t.credential_version version,(t.reservation='held' and t.reserved_at<clock_timestamp()-interval '15 minutes') timed_out from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 and not exists(select from environments where cell=t.id and archived is not null) for update of ${renewal ? "p" : "t,p"}`,
       [id],
     );
     requireThat(r, 404);

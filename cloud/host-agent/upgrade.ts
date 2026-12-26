@@ -100,6 +100,30 @@ export async function snapshot(
     await rm(dir, { recursive: true, force: true });
   }
 }
+export async function drained(
+  file: string,
+  uid: number,
+  parked: ReadonlySet<string>,
+) {
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      import.meta.path,
+      "drained",
+      file,
+      String(uid),
+      JSON.stringify([...parked]),
+    ],
+    {
+      env: { PATH: process.env.PATH },
+      stdout: "ignore",
+      stderr: "ignore",
+      timeout: 3000,
+      killSignal: "SIGKILL",
+    },
+  );
+  return (await child.exited) === 0;
+}
 export async function idle(file: string, uid = process.getuid!()) {
   const child = Bun.spawn(
     [process.execPath, import.meta.path, "idle", file, String(uid)],
@@ -328,7 +352,7 @@ export async function copyReplica(
 }
 if (
   import.meta.main &&
-  ["scan", "idle", "snapshot"].includes(process.argv[2])
+  ["scan", "idle", "snapshot", "drained"].includes(process.argv[2])
 ) {
   const uid = Number(process.argv[4]),
     file = process.argv[3];
@@ -364,6 +388,12 @@ if (
       db.close();
     }
     process.exit(0);
+  }
+  if (process.argv[2] === "drained") {
+    const { callbacksFinished } = await import("./agent");
+    process.exit(
+      callbacksFinished(file, new Set(JSON.parse(process.argv[5]))) ? 0 : 2,
+    );
   }
   if (process.argv[2] === "idle") process.exit(isIdle(file) ? 0 : 2);
   const source = new Database(file, { readonly: true });
