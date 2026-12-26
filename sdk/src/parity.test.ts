@@ -1807,3 +1807,30 @@ test("HTTP asctime retry dates use GMT even without an explicit timezone", async
   expect(delay).toBeGreaterThanOrEqual(Math.ceil((target - Date.now()) / 1000));
   expect(delay).toBeLessThanOrEqual(Math.ceil((target - before) / 1000));
 });
+
+test("invalid wait and invoke targets fail before writes, pending controls or replay", async () => {
+  const client = new Inngest({ id: "app", isDev: true });
+  let calls = 0;
+  for (const target of ["", "  ", { id: () => "" }, undefined]) {
+    for (const kind of ["wait", "invoke"]) {
+      const fn = client.createFunction({ id: "task" }, { event: "go" }, ({ step }) =>
+        Promise.all([
+          step.run("write", () => ++calls),
+          step.sleep("pending", "1h"),
+          kind === "wait"
+            ? step.waitForEvent("bad", { event: target as string, timeout: "1m" })
+            : step.invoke("bad", { function: target }),
+        ]));
+      const { POST } = serve({ client, functions: [fn] });
+      for (const steps of [{}, { bad: { data: null } }]) {
+        const res = await POST(post({ name: "go" }, steps));
+        expect(res.status).toBe(400);
+        expect(res.headers.get("x-inngest-no-retry")).toBe("true");
+        const out = await new TestEngine({ function: fn, steps }).execute();
+        expect(out.error).toBeInstanceOf(NonRetriableError);
+        expect(out.turns).toBe(1);
+        expect(calls).toBe(0);
+      }
+    }
+  }
+});

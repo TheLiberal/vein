@@ -109,9 +109,13 @@ const storageKey = Symbol.for("@vein-dev/sdk/step/v1");
 const registry = globalThis as typeof globalThis & { [storageKey]?: AsyncLocalStorage<StepRunnerContext> };
 const activeStep = registry[storageKey] ??= new AsyncLocalStorage<StepRunnerContext>();
 
+function requireNonBlank(value: unknown, field: string): asserts value is string {
+  if (typeof value !== "string" || !value.trim()) throw new NonRetriableError(`${field} must be a non-blank string`);
+}
+
 function normalizeStepId(idOrOptions: StepIdOrOptions): { id: string; name: string } {
   const id = typeof idOrOptions === "string" ? idOrOptions : idOrOptions?.id;
-  if (typeof id !== "string" || !id.trim()) throw new NonRetriableError("Step ID must be a non-blank string");
+  requireNonBlank(id, "Step ID");
   return { id, name: typeof idOrOptions === "string" ? id : idOrOptions.name ?? id };
 }
 
@@ -463,7 +467,8 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       if (disposed) return neverResolve<never>();
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
-      const expectedEvent = opts.event;
+      const expectedEvent = opts?.event;
+      requireNonBlank(expectedEvent, "Wait event name");
       if (hasMemoized(id)) {
         return resumeControl(() => replay(async () => {
           const event = unwrapMemoized(id);
@@ -540,17 +545,17 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const { id: rawId, name } = normalizeStepId(idOrOptions);
       const id = nextId(rawId);
       if (codec) throw new NonRetriableError("Encrypted step.invoke is unsupported");
-      if (hasMemoized(id)) return resumeControl(() => replayData(id));
-
-      if (managed && (batchClosed || pendingControl)) return neverResolve<never>();
-      const targetFn = opts.function as any;
+      const targetFn = opts?.function as any;
       const fnId =
         typeof targetFn === "string"
           ? targetFn
           : typeof targetFn?.id === "function"
             ? targetFn.id(ctx.appId)
-            : targetFn?.opts?.id ?? String(targetFn);
+            : targetFn?.opts?.id;
+      requireNonBlank(fnId, "Invoked function ID");
+      if (hasMemoized(id)) return resumeControl(() => replayData(id));
 
+      if (managed && (batchClosed || pendingControl)) return neverResolve<never>();
       control({
         op: "InvokeFunction",
         id,
