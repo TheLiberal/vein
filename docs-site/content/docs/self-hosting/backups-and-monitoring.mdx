@@ -82,7 +82,7 @@ Vein natively exposes Prometheus text exposition format (`text/plain; version=0.
 | `vein_up` | `gauge` | — | `1` when the Vein engine and SQLite WAL store are healthy, `0` otherwise. |
 | `vein_apps_total` | `gauge` | — | Total registered apps synced with Vein. |
 | `vein_functions_total` | `gauge` | — | Total registered durable functions. |
-| `vein_events_total` | `counter` | — | Total ingested events stored in SQLite WAL. |
+| `vein_events_total` | `counter` | — | Counts accepted event writes, including redeliveries of the same event ID. On upgrade, the counter starts at the number of retained events. Pruning and environment deletion leave it unchanged. |
 | `vein_steps_total` | `counter` | — | Total memoized durable steps stored. |
 | `vein_runs_total` | `gauge` | `status` | Current run count partitioned by `status="queued\|sleeping\|running\|completed\|failed\|cancelled"`. |
 

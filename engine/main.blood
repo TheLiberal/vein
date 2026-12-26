@@ -92,6 +92,20 @@ priv struct Cli {
     app_url: Option<str>,
 }
 
+priv fn realtime_cursor(query: str) -> Option<i64> {
+    let cursor: i64 = 0
+    let seen = false
+    for part in query.split("&") {
+        let fields = part.split("=")
+        if fields.len() == 0 || (fields[0] != "after" && fields[0] != "after_id") { continue }
+        if seen || fields.len() != 2 { return .None }
+        cursor = std.num.parse_i64(fields[1]) ?? -1
+        if cursor < 0 { return .None }
+        seen = true
+    }
+    .Some(cursor)
+}
+
 priv fn json_response(status: u16, body: str) -> http.Response {
     http.Response.bytes(status, std.bytes.of_str(body))
         .with_header("Content-Type", "application/json; charset=utf-8")
@@ -592,8 +606,7 @@ priv layer VeinApp(
                 let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
                     _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON event payload\",\"status\":400}"), cell_epoch)
                 }
-                let batch_items: Vec<std.json.Value> = []
-                match parsed {
+                let batch_len = match parsed {
                     .List { items } => {
                         for i in 0..items.len() {
                             if !validate_event_object(items[i]) {
@@ -602,8 +615,8 @@ priv layer VeinApp(
                                     cell_epoch,
                                 )
                             }
-                            batch_items.push(items[i].clone())
                         }
+                        items.len()
                     }
                     .Object { .. } => {
                         if !validate_event_object(parsed) {
@@ -612,7 +625,7 @@ priv layer VeinApp(
                                 cell_epoch,
                             )
                         }
-                        batch_items.push(parsed.clone())
+                        1u64
                     }
                     _ => {
                         return with_epoch_header(
@@ -621,7 +634,7 @@ priv layer VeinApp(
                         )
                     }
                 }
-                if batch_items.len() == 0 {
+                if batch_len == 0 {
                     return with_epoch_header(move json_response(200u16, "{\"ids\":[],\"status\":200}"), cell_epoch)
                 }
                 // Retry transient Busy lock contention OUTSIDE store_lock with a tight per-request
@@ -646,15 +659,17 @@ priv layer VeinApp(
                             match (try st.begin_tx()) {
                                 .Err(e) => (false, .Err(e))
                                 .Ok(()) => {
-                                    let out: Vec<str> = Vec.with_capacity<str>(batch_items.len())
+                                    let out: Vec<str> = Vec.with_capacity<str>(batch_len)
                                     let aborted = false
                                     let err_opt: Option<bsqlite.Error> = .None
-                                    for i in 0..batch_items.len() {
+                                    let rules = Map.new<str, std.json.Value>()
+                                    for i in 0..batch_len {
                                         if (i & 63u64) == 0u64 && !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
                                             aborted = true
                                             break
                                         }
-                                        match (try st.ingest_event_in_tx(batch_items[i].clone(), env_hdr.clone(), ts_now)) {
+                                        let event: view std.json.Value = parsed.at_view(i) ?? parsed
+                                        match (try st.ingest_cached(event, env_hdr, ts_now, mut rules)) {
                                             .Ok(id) => {
                                                 if is_blank_unicode(id.clone()) {
                                                     err_opt = .Some(bsqlite.Error.Usage)
@@ -706,7 +721,7 @@ priv layer VeinApp(
                         .Err(e) => return with_epoch_header(move storage_unavailable_response(e), cell_epoch)
                     }
                 }
-                if ids.len() != batch_items.len() {
+                if ids.len() != batch_len {
                     return with_epoch_header(
                         move json_response(500u16, "{\"error\":\"Event persistence count mismatch\",\"status\":500}"),
                         cell_epoch,
@@ -730,13 +745,13 @@ priv layer VeinApp(
             }
             R_FN_REGISTER | R_FN_REGISTER_POST => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
-                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, true) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, true) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: provide VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
                     )
                 }
-                let parsed = try { std.json.decode<std.json.Value>(raw.clone())? } catch {
+                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch {
                     _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid JSON registration payload\",\"status\":400}"), cell_epoch)
                 }
                 let app_url = match parsed.get_view("url") {
@@ -776,9 +791,9 @@ priv layer VeinApp(
                             .Err("fenced")
                         } else {
                             try {
-                                .Ok(st.register_app_in_env(raw.clone(), env_hdr.clone(), ts_now)?)
+                                .Ok(st.register_app_in_env(raw, env_hdr, .None)?)
                             } catch {
-                                std.json.Bad { .. } => .Err("bad_json")
+                                std.json.Bad { expected, .. } => .Err("invalid registration: $expected")
                                 bsqlite.Error.Busy => .Err("busy")
                                 e => .Err("db:${bsqlite.error_text(e)}")
                             }
@@ -800,8 +815,8 @@ priv layer VeinApp(
                                 }
                                 std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
                                 backoff_ms = std.num.min(backoff_ms * 2, 50)
-                            } else if msg == "bad_json" {
-                                break json_response(400u16, "{\"error\":\"Invalid JSON registration payload\",\"status\":400}")
+                            } else if msg.starts_with("invalid registration:") {
+                                break json_response(400u16, "{\"error\":${json_quote(msg)},\"status\":400}")
                             } else {
                                 break json_response(503u16, "{\"error\":\"Storage unavailable: $msg\",\"status\":503}")
                             }
@@ -843,7 +858,7 @@ priv layer VeinApp(
                         } else if msg == "bad_json" {
                             json_response(502u16, "{\"error\":\"Invalid registration JSON from app\",\"status\":502}")
                         } else {
-                            json_response(502u16, "{\"error\":\"App sync failed: $msg\",\"status\":502}")
+                            json_response(502u16, "{\"error\":${json_quote(msg)},\"status\":502}")
                         }
                     }
                 }
@@ -939,20 +954,22 @@ priv layer VeinApp(
                         _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Replay payload must be a JSON object\",\"status\":400}"), cell_epoch)
                     }
                 }
-                let (fenced, res): (bool, Result<bool, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                let (fenced, res): (bool, Result<ReplayResult, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                        (true, .Ok(false))
+                        (true, .Ok(.Missing))
                     } else {
-                        (false, try { st.replay_run_with_event(id.clone(), ev_override.clone(), ts_now)? })
+                        (false, try { st.replay_outcome(id.clone(), ev_override.clone(), ts_now)? })
                     }
                 })
                 if fenced { return fenced_response(cell_epoch, observed_epoch) }
                 match res {
-                    .Ok(true) => {
+                    .Ok(.Queued) => {
                         waker.wake()
                         json_response(200u16, "{\"status\":\"replayed\"}")
                     }
-                    .Ok(false) => json_response(404u16, "{\"error\":\"Run not found\",\"status\":404}")
+                    .Ok(.InvalidSelector) => json_response(409u16, r#"{"error":"Correct invalid function keys before replay","status":409}"#)
+                    .Ok(.Skipped) => json_response(409u16, r#"{"error":"Singleton key already active","status":409}"#)
+                    .Ok(.Missing) => json_response(404u16, "{\"error\":\"Run not found\",\"status\":404}")
                     .Err(e) => storage_unavailable_response(e)
                 }
             }
@@ -989,7 +1006,7 @@ priv layer VeinApp(
                     return with_epoch_header(move json_response(200u16, "{\"runs\":[]}"), cell_epoch)
                 }
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
-                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: connect poll requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -1009,16 +1026,20 @@ priv layer VeinApp(
                     .None => req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "")
                 }
                 let env_filter = if env_raw.is_empty() { "prod" } else { env_raw }
-                let limit = match parsed.get_view("limit") { .Some(v) => v.as_i64() ?? 16, .None => 16 }
-                let (fenced, runs_res): (bool, Result<Vec<RunRecord>, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                let requested = match parsed.get_view("limit") { .Some(v) => v.as_i64() ?? 0, .None => 16 }
+                if requested <= 0 {
+                    return with_epoch_header(move json_response(400u16, r#"{"error":"limit must be a positive integer"}"#), cell_epoch)
+                }
+                let limit = std.num.min(requested, 100)
+                let (fenced, runs_res): (bool, Result<(Vec<RunRecord>, bool), bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
                     if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
-                        (true, .Ok([]))
+                        (true, .Ok(([], false)))
                     } else {
-                        (false, try { st.claim_connect_runs(app_id.clone(), env_filter.clone(), 0, limit)? })
+                        (false, try { st.poll_connect_runs(app_id.clone(), env_filter.clone(), 0, limit)? })
                     }
                 })
                 if fenced { return fenced_response(cell_epoch, observed_epoch) }
-                let runs: Vec<RunRecord> = match runs_res {
+                let (runs, deferred) = match runs_res {
                     .Ok(v) => v
                     .Err(e) => return with_epoch_header(move storage_unavailable_response(e), cell_epoch)
                 }
@@ -1027,11 +1048,11 @@ priv layer VeinApp(
                 out.push_str("{\"runs\":[")
                 for i in 0..runs.len() {
                     if i > 0 { out.push_str(",") }
-                    let r = runs[i].clone()
+                    let r: view RunRecord = runs[i]
                     let ct = "${r.claim_gen}"
                     out.push_str("{\"runId\":${json_quote(r.id.clone())},\"fnId\":${json_quote(r.fn_id.clone())},\"claimGen\":${r.claim_gen},\"leaseToken\":${r.claim_gen},\"claimToken\":${json_quote(ct)},\"payload\":${build_execution_payload(r, prod_mode)}}")
                 }
-                out.push_str("]}")
+                if deferred && runs.len() == 0 { out.push_str("],\"repoll\":true}") } else { out.push_str("]}") }
                 let body = try { out.to_str()? } catch { _ => "{\"runs\":[]}" }
                 json_response(200u16, body)
             }
@@ -1039,7 +1060,7 @@ priv layer VeinApp(
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch {
                     _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid UTF-8 ack body\",\"status\":400}"), cell_epoch)
                 }
-                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: connect ack requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -1135,7 +1156,7 @@ priv layer VeinApp(
                                     let synthetic_resp = http.ClientResponse {
                                         status,
                                         headers: headers.clone(),
-                                        body: std.bytes.of_str(resp_body.clone()),
+                                        body: std.bytes.of_str(resp_body),
                                     }
                                     if (try st.begin_tx()) is .Err(_) {
                                         2
@@ -1233,7 +1254,7 @@ priv layer VeinApp(
             }
             R_RT_PUBLISH => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
-                if !check_worker_auth(req, raw.clone(), admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: realtime publish requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -1255,7 +1276,7 @@ priv layer VeinApp(
                     .None => "default"
                 }
                 let data_json = match parsed.get_view("data") {
-                    .Some(v) => { let own = v.to_owned(); "$own" }
+                    .Some(v) => { "$v" }
                     .None => "null"
                 }
                 let (fenced, res): (bool, Result<(), bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
@@ -1283,8 +1304,12 @@ priv layer VeinApp(
                 }
                 let rt_env = req.header("x-inngest-env") ?? (req.header("X-Inngest-Env") ?? "prod")
                 let channel = req.param(0) ?? "default"
+                let after_id = realtime_cursor(std.text.from_utf8_lossy(req.query())) ?? -1
+                if after_id < 0 {
+                    return with_epoch_header(move json_response(400u16, r#"{"error":"invalid realtime cursor"}"#), cell_epoch)
+                }
                 let res: Result<str, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.list_realtime_json(rt_env.clone(), channel.clone(), 0)? }
+                    try { st.list_realtime_json(rt_env, channel, after_id)? }
                 })
                 match res {
                     .Ok(body) => json_response(200u16, body)

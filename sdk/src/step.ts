@@ -194,7 +194,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
 
       const ifExpr =
         opts.if ??
-        (opts.match ? `event.${opts.match} == async.${opts.match}` : undefined);
+        (opts.match != null ? `event.${opts.match} == async.${opts.match}` : undefined);
 
       pendingOpcodes.push({
         op: "WaitForEvent",
@@ -203,7 +203,8 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
         opts: {
           event: opts.event,
           timeout: durationToString(opts.timeout),
-          ...(ifExpr ? { if: ifExpr } : {}),
+          // Older engines only read "if". Tell newer engines which grammar to use.
+          ...(ifExpr != null ? { if: ifExpr, conditionKind: opts.if != null ? "if" : "match" } : {}),
         },
       });
       scheduleFlush();

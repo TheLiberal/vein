@@ -13,23 +13,41 @@ namespace vein
 // - Numbers & booleans & null
 // - String concatenation with `+`
 
-priv fn lookup_json_path(root: std.json.Value, path: str) -> Option<std.json.Value> {
-    let parts = path.split(".")
-    let cur = root.clone()
-    for part in parts {
-        let key = part.trim()
-        if key.is_empty() { continue }
-        match cur.get_view(key) {
-            .Some(v) => { cur = v.to_owned() }
-            .None => return .None
+// Grouping keys historically permit JSON names such as tenant-id. Keep the
+// boolean grammar strict so subtraction cannot be mistaken for a field.
+priv fn valid_path(path: str, key_context: bool) -> bool {
+    if !(path == "event" || path == "async" || path.starts_with("event.") || path.starts_with("async.") || path.starts_with("data.")) { return false }
+    let first = true
+    let parts: u64 = 1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == 46u8 {
+            if first || parts >= 64 { return false }
+            parts = parts + 1
+            first = true
+        } else {
+            if !(key_context && (c == 36u8 || c == 45u8 || c >= 128u8 || (c >= 48u8 && c <= 57u8))) && !(c == 95u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (!first && c >= 48u8 && c <= 57u8)) { return false }
+            first = false
         }
     }
-    .Some(cur)
+    !first
+}
+
+priv fn lookup_part(root: std.json.Value, parts: Vec<str>, i: u64) -> Option<std.json.Value> {
+    match root.get_view(parts[i]) {
+        .Some(v) => if i + 1 == parts.len() { .Some(v.to_owned()) } else { lookup_part(v, parts, i + 1) }
+        .None => .None
+    }
+}
+
+priv fn lookup_json_path(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    lookup_part(root, path.split("."), 0)
 }
 
 /// Resolve a dotted path like `event.data.orgId` or `async.data.id` against event and optional async_event.
 pub fn resolve_path(path: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> Option<std.json.Value> {
     let p = path.trim()
+    if !valid_path(p, true) { return .None }
     if p == "event" {
         return .Some(event_val.clone())
     }
@@ -126,6 +144,7 @@ priv fn find_top_op1(s: str, target: u8) -> Option<u64> {
     let bytes = std.bytes.of_str(s)
     let n = bytes.len()
     let depth: i64 = 0
+    let nested: u64 = 0
     let in_sq = false
     let in_dq = false
     for i in 0..n {
@@ -135,6 +154,8 @@ priv fn find_top_op1(s: str, target: u8) -> Option<u64> {
         else if !in_sq && !in_dq {
             if c == 40u8 || c == 91u8 { depth = depth + 1 }
             else if c == 41u8 || c == 93u8 { depth = depth - 1 }
+            else if depth == 0 && target == 58u8 && c == 63u8 { nested = nested + 1 }
+            else if depth == 0 && target == 58u8 && c == 58u8 && nested > 0 { nested = nested - 1 }
             else if depth == 0 && c == target {
                 return .Some(i)
             }
@@ -145,13 +166,17 @@ priv fn find_top_op1(s: str, target: u8) -> Option<u64> {
 
 /// Evaluate a CEL expression to a string value (used for concurrency keys, debounce keys, idempotency, etc.).
 pub fn eval_expr_str(expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> str {
-    eval_expr_str_at(0, expr, event_val, async_val) ?? ""
+    eval_expr_str_at(0, expr, event_val, async_val, true, true) ?? ""
 }
 
-priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> str fails { std.Malformed } {
+priv fn valid_key_expr(expr: str) -> bool {
+    (try eval_expr_str_at(0, expr, .Null, .None, false, true)).is_ok()
+}
+
+priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>, evaluate: bool, key_context: bool) -> str fails { std.Malformed } {
     if depth >= 64 { fail std.Malformed { at: depth } }
     let s = strip_outer_parens(expr, depth)?
-    if s.is_empty() { return "" }
+    if s.is_empty() { fail std.Malformed { at: 0 } }
 
     // Ternary: cond ? a : b
     if find_top_op1(s, 63u8) is .Some(q_pos) {
@@ -160,11 +185,10 @@ priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async
         if find_top_op1(rest.clone(), 58u8) is .Some(c_pos) {
             let then_part: view str = rest[0..c_pos]
             let else_part: view str = rest[(c_pos + 1)..rest.len()]
-            if eval_expr_bool_at(depth + 1, cond_part.clone(), event_val, async_val)? {
-                return eval_expr_str_at(depth + 1, then_part.clone(), event_val, async_val)?
-            } else {
-                return eval_expr_str_at(depth + 1, else_part.clone(), event_val, async_val)?
-            }
+            let cond = eval_expr_bool_at(depth + 1, cond_part.clone(), event_val, async_val, evaluate, key_context)?
+            let yes = eval_expr_str_at(depth + 1, then_part.clone(), event_val, async_val, evaluate && cond, key_context)?
+            let no = eval_expr_str_at(depth + 1, else_part.clone(), event_val, async_val, evaluate && !cond, key_context)?
+            return if cond { yes } else { no }
         }
     }
 
@@ -172,8 +196,8 @@ priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async
     if find_top_op1(s, 43u8) is .Some(plus_pos) {
         let lhs: view str = s[0..plus_pos]
         let rhs: view str = s[(plus_pos + 1)..s.len()]
-        let out = eval_expr_str_at(depth + 1, lhs.clone(), event_val, async_val)?
-        out.push(eval_expr_str_at(depth + 1, rhs.clone(), event_val, async_val)?)
+        let out = eval_expr_str_at(depth + 1, lhs.clone(), event_val, async_val, evaluate, key_context)?
+        out.push(eval_expr_str_at(depth + 1, rhs.clone(), event_val, async_val, evaluate, key_context)?)
         return out
     }
 
@@ -181,6 +205,9 @@ priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async
     if s.len() >= 2 {
         let bytes = std.bytes.of_str(s)
         if (bytes[0] == 39u8 && bytes[bytes.len() - 1] == 39u8) || (bytes[0] == 34u8 && bytes[bytes.len() - 1] == 34u8) {
+            for i in 1..(s.len() - 1) {
+                if bytes[i] == bytes[0] || bytes[i] == 92u8 { fail std.Malformed { at: i } }
+            }
             return s[1..(s.len() - 1)].clone()
         }
     }
@@ -192,83 +219,255 @@ priv fn eval_expr_str_at(depth: u64, expr: str, event_val: std.json.Value, async
 
     // Path lookup
     if s.starts_with("event.") || s.starts_with("async.") || s.starts_with("data.") || s == "event" || s == "async" {
+        if !valid_path(s, key_context) { fail std.Malformed { at: 0 } }
+        if !evaluate { return "" }
         match resolve_path(s, event_val, async_val) {
             .Some(v) => return json_val_to_key_str(v)
-            .None => return ""
+            .None => {
+                if key_context { return "" }
+                fail std.Malformed { at: 0 }
+            }
         }
     }
 
-    s
+    if (try std.json.decode<std.json.Value>(s)) is .Ok(number) {
+        if number.as_f64().is_some() { return s }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+// Keep JSON types in comparisons. Key rendering intentionally flattens null and
+// empty strings, but a filter must distinguish those values from each other.
+priv fn comparison_value(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>, evaluate: bool, ordered: bool) -> std.json.Value fails { std.Malformed } {
+    let s = strip_outer_parens(expr, depth)?
+    if find_top_op1(s, 63u8) is .Some(q) {
+        let rest = s[(q + 1)..s.len()].clone()
+        let colon = find_top_op1(rest, 58u8) ?? fail std.Malformed { at: q }
+        let cond = eval_expr_bool_at(depth + 1, s[0..q].clone(), event_val, async_val, evaluate, false)?
+        let yes = comparison_value(depth + 1, rest[0..colon].clone(), event_val, async_val, evaluate && cond, ordered)?
+        let no = comparison_value(depth + 1, rest[(colon + 1)..rest.len()].clone(), event_val, async_val, evaluate && !cond, ordered)?
+        return if cond { yes } else { no }
+    }
+    if valid_path(s, false) {
+        if !evaluate { return .Str { value: "" } }
+        return resolve_path(s, event_val, async_val) ?? fail std.Malformed { at: 0 }
+    }
+    if !s.is_empty() && (s.byte(0) == 45u8 || (s.byte(0) >= 48u8 && s.byte(0) <= 57u8)) {
+        let num = std.json.decode<std.json.Value>(s) ?? fail std.Malformed { at: 0 }
+        if num is .Number { .. } { return num }
+        fail std.Malformed { at: 0 }
+    }
+    // Unsupported literal types are invalid even in a short-circuited branch.
+    if ordered { fail std.Malformed { at: 0 } }
+    if find_top_op1(s, 43u8) is .Some(pos) {
+        let left = comparison_value(depth + 1, s[0..pos].clone(), event_val, async_val, evaluate, false)?
+        let right = comparison_value(depth + 1, s[(pos + 1)..s.len()].clone(), event_val, async_val, evaluate, false)?
+        let out = left.as_str() ?? fail std.Malformed { at: pos }
+        out.push(right.as_str() ?? fail std.Malformed { at: pos })
+        return .Str { value: out }
+    }
+    if s == "null" { return .Null }
+    if s == "true" || s == "false" { return .Bool { value: s == "true" } }
+    .Str { value: eval_expr_str_at(depth, s, event_val, async_val, evaluate, false)? }
+}
+
+priv fn equal_operands(depth: u64, s: str, pos: u64, event_val: std.json.Value, async_val: Option<std.json.Value>, evaluate: bool, key_context: bool) -> bool fails { std.Malformed } {
+    let lhs = s[0..pos].trim()
+    let rhs = s[(pos + 2)..s.len()].trim()
+    // Stored grouping selectors compare rendered keys, including missing == null.
+    // Preserve their partitions across upgrades without coercing filter operands.
+    if key_context {
+        let left = eval_expr_str_at(depth, lhs, event_val, async_val, evaluate, true)?
+        let right = eval_expr_str_at(depth, rhs, event_val, async_val, evaluate, true)?
+        return left == right
+    }
+    let left = comparison_value(depth, lhs, event_val, async_val, evaluate, false)?
+    let right = comparison_value(depth, rhs, event_val, async_val, evaluate, false)?
+    same_value(left, right)?
+}
+
+priv fn same_value(left: std.json.Value, right: std.json.Value) -> bool fails { std.Malformed } {
+    if left is .Number { .. } && right is .Number { .. } {
+        return numeric_order(left, right)? == 0
+    }
+    left == right
+}
+
+priv fn numeric_order(left: std.json.Value, right: std.json.Value) -> i64 fails { std.Malformed } {
+    if left.as_i64() is .Some(l) {
+        if right.as_i64() is .Some(r) { return if l < r { -1 } else if l > r { 1 } else { 0 } }
+    }
+    let l = decimal_parts(left)?
+    let r = decimal_parts(right)?
+    if l.sign != r.sign { return if l.sign < r.sign { -1 } else { 1 } }
+    if l.sign == 0 { return 0 }
+    if l.magnitude != r.magnitude { return if l.magnitude < r.magnitude { -l.sign } else { l.sign } }
+    for i in 0..std.num.max(l.digits.len(), r.digits.len()) {
+        let a = if i < l.digits.len() { l.digits[i] } else { 48u8 }
+        let b = if i < r.digits.len() { r.digits[i] } else { 48u8 }
+        if a != b { return if a < b { -l.sign } else { l.sign } }
+    }
+    0
+}
+
+// Compare exact JSON number text without rounding large identifiers through f64.
+// Magnitude counts decimal places before the point after removing leading zeros.
+priv struct DecimalParts {
+    sign: i64,
+    magnitude: i64,
+    digits: Vec<u8>,
+}
+
+priv fn decimal_parts(v: std.json.Value) -> DecimalParts fails { std.Malformed } {
+    let s = match v {
+        .Number { value } => value.text.clone()
+        _ => fail std.Malformed { at: 0 }
+    }
+    let digits: Vec<u8> = []
+    let magnitude: i64 = 0
+    let fraction = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 45u8 { continue }
+        if c == 46u8 { fraction = true; continue }
+        if c == 69u8 || c == 101u8 {
+            let start = if s.byte(i + 1) == 43u8 { i + 2 } else { i + 1 }
+            let exponent = std.num.parse_i64(s[start..s.len()]) ?? fail std.Malformed { at: i }
+            if exponent < -1000000000 || exponent > 1000000000 { fail std.Malformed { at: i } }
+            magnitude = magnitude + exponent
+            break
+        }
+        if !fraction { magnitude = magnitude + 1 }
+        if digits.is_empty() && c == 48u8 { magnitude = magnitude - 1 } else { digits.push(c) }
+    }
+    let sign: i64 = if digits.is_empty() { 0 } else if s.starts_with("-") { -1 } else { 1 }
+    DecimalParts { sign, magnitude, digits }
+}
+
+priv fn ordered_operands(depth: u64, s: str, pos: u64, event_val: std.json.Value, async_val: Option<std.json.Value>, evaluate: bool, key_context: bool) -> bool fails { std.Malformed } {
+    let inclusive = pos + 1 < s.len() && s.byte(pos + 1) == 61u8
+    let start = if inclusive { pos + 2 } else { pos + 1 }
+    if key_context {
+        let l = std.num.parse_f64(eval_expr_str_at(depth, s[0..pos].clone(), event_val, async_val, evaluate, true)?) ?? 0.0
+        let r = std.num.parse_f64(eval_expr_str_at(depth, s[start..s.len()].clone(), event_val, async_val, evaluate, true)?) ?? 0.0
+        if l == r { return inclusive }
+        return if s.byte(pos) == 62u8 { l > r } else { l < r }
+    }
+    let left = comparison_value(depth, s[0..pos].clone(), event_val, async_val, evaluate, true)?
+    let right = comparison_value(depth, s[start..s.len()].clone(), event_val, async_val, evaluate, true)?
+    if !evaluate { return false }
+    let order = numeric_order(left, right)?
+    if order == 0 { return inclusive }
+    if s.byte(pos) == 62u8 { order > 0 } else { order < 0 }
+}
+
+// Older SDKs encode waitForEvent.match as a symmetric equality. Only this
+// waiter wire format permits arbitrary key segments in a boolean expression.
+priv fn wait_match_path(expr: str) -> Option<str> {
+    if !expr.starts_with("event.") { return .None }
+    let pos = find_top_op2(expr, 61u8, 61u8) ?? return .None
+    let lhs = expr[0..pos].trim()
+    let rhs = expr[(pos + 2)..expr.len()].trim()
+    if valid_path(lhs, true) && rhs.starts_with("async.") && lhs[6..lhs.len()] == rhs[6..rhs.len()] {
+        return .Some(lhs.clone())
+    }
+    .None
+}
+
+priv fn eval_wait_filter(expr: str, event_val: std.json.Value, incoming: std.json.Value) -> bool {
+    if wait_match_path(expr) is .Some(lhs) {
+        return eval_match_expr(lhs, event_val, incoming)
+    }
+    eval_expr_bool(expr, event_val, .Some(incoming.clone()))
 }
 
 /// Evaluate a CEL boolean expression (used for trigger `if`, `cancelOn.if`, `waitForEvent.if`).
 pub fn eval_expr_bool(expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> bool {
-    eval_expr_bool_at(0, expr, event_val, async_val) ?? false
+    eval_expr_bool_at(0, expr, event_val, async_val, true, false) ?? false
 }
 
-priv fn eval_expr_bool_at(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>) -> bool fails { std.Malformed } {
+// A missing field or failed conversion can be resolved by a decisive sibling.
+// Recheck failed operands without reading data so malformed syntax always propagates.
+priv fn optional_condition(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>, evaluate: bool, key_context: bool) -> Option<bool> fails { std.Malformed } {
+    if !evaluate {
+        let _ = eval_expr_bool_at(depth, expr, event_val, async_val, false, key_context)?
+        return .None
+    }
+    try {
+        .Some(eval_expr_bool_at(depth, expr, event_val, async_val, true, key_context)?)
+    } catch {
+        _ => {
+            let _ = eval_expr_bool_at(depth, expr, event_val, async_val, false, key_context)?
+            .None
+        }
+    }
+}
+
+priv fn eval_expr_bool_at(depth: u64, expr: str, event_val: std.json.Value, async_val: Option<std.json.Value>, evaluate: bool, key_context: bool) -> bool fails { std.Malformed } {
     if depth >= 64 { fail std.Malformed { at: depth } }
     let s = strip_outer_parens(expr, depth)?
-    if s.is_empty() { return true }
+    if s.is_empty() { fail std.Malformed { at: 0 } }
 
+    // A ternary binds less tightly than ||. Check both branches for syntax.
+    if find_top_op1(s, 63u8) is .Some(q) {
+        let rest = s[(q + 1)..s.len()].clone()
+        let colon = find_top_op1(rest, 58u8) ?? fail std.Malformed { at: q }
+        let cond = eval_expr_bool_at(depth + 1, s[0..q].clone(), event_val, async_val, evaluate, key_context)?
+        let yes = eval_expr_bool_at(depth + 1, rest[0..colon].clone(), event_val, async_val, evaluate && cond, key_context)?
+        let no = eval_expr_bool_at(depth + 1, rest[(colon + 1)..rest.len()].clone(), event_val, async_val, evaluate && !cond, key_context)?
+        return if cond { yes } else { no }
+    }
+
+    // Always validate syntax, but skip field lookups and conversions in guarded branches.
     // Logical OR: ||
     if find_top_op2(s, 124u8, 124u8) is .Some(pos) {
         let lhs: view str = s[0..pos]
         let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_bool_at(depth + 1, lhs.clone(), event_val, async_val)? || eval_expr_bool_at(depth + 1, rhs.clone(), event_val, async_val)?
+        let left = optional_condition(depth + 1, lhs.clone(), event_val, async_val, evaluate, key_context)?
+        let right = eval_expr_bool_at(depth + 1, rhs.clone(), event_val, async_val, evaluate && left != .Some(true), key_context)?
+        if !evaluate { return false }
+        if left == .Some(true) || right == true { return true }
+        if left.is_none() { fail std.Malformed { at: pos } }
+        return right
     }
 
     // Logical AND: &&
     if find_top_op2(s, 38u8, 38u8) is .Some(pos) {
         let lhs: view str = s[0..pos]
         let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_bool_at(depth + 1, lhs.clone(), event_val, async_val)? && eval_expr_bool_at(depth + 1, rhs.clone(), event_val, async_val)?
+        let left = optional_condition(depth + 1, lhs.clone(), event_val, async_val, evaluate, key_context)?
+        let right = eval_expr_bool_at(depth + 1, rhs.clone(), event_val, async_val, evaluate && left != .Some(false), key_context)?
+        if !evaluate { return false }
+        if left == .Some(false) || right == false { return false }
+        if left.is_none() { fail std.Malformed { at: pos } }
+        return right
     }
 
-    // Equality: ==
     if find_top_op2(s, 61u8, 61u8) is .Some(pos) {
-        let lhs: view str = s[0..pos]
-        let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_str_at(depth + 1, lhs.clone(), event_val, async_val)? == eval_expr_str_at(depth + 1, rhs.clone(), event_val, async_val)?
+        return equal_operands(depth + 1, s, pos, event_val, async_val, evaluate, key_context)?
     }
-
-    // Inequality: !=
     if find_top_op2(s, 33u8, 61u8) is .Some(pos) {
-        let lhs: view str = s[0..pos]
-        let rhs: view str = s[(pos + 2)..s.len()]
-        return eval_expr_str_at(depth + 1, lhs.clone(), event_val, async_val)? != eval_expr_str_at(depth + 1, rhs.clone(), event_val, async_val)?
+        return !equal_operands(depth + 1, s, pos, event_val, async_val, evaluate, key_context)?
     }
 
     // Numeric comparisons: >=, <=, >, <
-    if find_top_op2(s, 62u8, 61u8) is .Some(pos) {
-        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
-        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 2)..s.len()].clone(), event_val, async_val)?) ?? 0.0
-        return l >= r
-    }
-    if find_top_op2(s, 60u8, 61u8) is .Some(pos) {
-        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
-        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 2)..s.len()].clone(), event_val, async_val)?) ?? 0.0
-        return l <= r
-    }
     if find_top_op1(s, 62u8) is .Some(pos) {
-        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
-        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 1)..s.len()].clone(), event_val, async_val)?) ?? 0.0
-        return l > r
+        return ordered_operands(depth + 1, s, pos, event_val, async_val, evaluate, key_context)?
     }
     if find_top_op1(s, 60u8) is .Some(pos) {
-        let l = std.num.parse_f64(eval_expr_str_at(depth + 1, s[0..pos].clone(), event_val, async_val)?) ?? 0.0
-        let r = std.num.parse_f64(eval_expr_str_at(depth + 1, s[(pos + 1)..s.len()].clone(), event_val, async_val)?) ?? 0.0
-        return l < r
+        return ordered_operands(depth + 1, s, pos, event_val, async_val, evaluate, key_context)?
     }
 
     // Logical NOT: !
     if s.starts_with("!") {
-        return !eval_expr_bool_at(depth + 1, s[1..s.len()].clone(), event_val, async_val)?
+        return !eval_expr_bool_at(depth + 1, s[1..s.len()].clone(), event_val, async_val, evaluate, key_context)?
     }
 
     // has(path)
     if s.starts_with("has(") && s.ends_with(")") {
         let inner: view str = s[4..(s.len() - 1)]
+        if !valid_path(inner.trim(), key_context) { fail std.Malformed { at: 0 } }
+        if !evaluate { return false }
         match resolve_path(inner.clone(), event_val, async_val) {
             .Some(v) => return !(v is .Null)
             .None => return false
@@ -278,26 +477,26 @@ priv fn eval_expr_bool_at(depth: u64, expr: str, event_val: std.json.Value, asyn
     if s == "true" { return true }
     if s == "false" { return false }
 
-    // Truthy path lookup
-    let val = eval_expr_str_at(depth + 1, s, event_val, async_val)?
-    !val.is_empty() && val != "false" && val != "0"
+    if key_context {
+        let val = eval_expr_str_at(depth + 1, s, event_val, async_val, evaluate, true)?
+        return !val.is_empty() && val != "false" && val != "0"
+    }
+    if !valid_path(s, false) { fail std.Malformed { at: 0 } }
+    if !evaluate { return false }
+    match resolve_path(s, event_val, async_val) {
+        .Some(v) => v.as_bool() ?? fail std.Malformed { at: 0 }
+        .None => fail std.Malformed { at: 0 }
+    }
 }
 
 /// Evaluate `match: "data.workflowId"` shorthand between original event and incoming async event.
 pub fn eval_match_expr(match_path: str, event_val: std.json.Value, async_val: std.json.Value) -> bool {
     let p = match_path.trim()
-    let left_path = if p.starts_with("event.") { p.clone() } else { "event.$p" }
-    let right_path = if p.starts_with("event.") {
-        let tail: view str = p[6..p.len()]
-        "async.$tail"
-    } else if p.starts_with("async.") {
-        p.clone()
-    } else {
-        "async.$p"
-    }
-    let l = eval_expr_str(left_path, event_val, .Some(async_val.clone()))
-    let r = eval_expr_str(right_path, event_val, .Some(async_val.clone()))
-    !l.is_empty() && l == r
+    let path = if p.starts_with("event.") { p.clone() } else { "event.$p" }
+    let left = resolve_path(path, event_val, .None) ?? return false
+    let right = resolve_path(path, async_val, .None) ?? return false
+    if left is .Null || left.as_str() == .Some("") { return false }
+    same_value(left, right) ?? false
 }
 
 test "cel expression evaluation" {

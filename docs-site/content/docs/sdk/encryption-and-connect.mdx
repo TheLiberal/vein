@@ -114,5 +114,5 @@ process.on("SIGTERM", async () => {
 | `apps` | `ConnectAppConfig[]` | **Required** | Array of `{ client, functions }` pairs to register and execute |
 | `baseUrl` | `string` | `apps[0].client.getBaseUrl()` | Base URL of the Vein Blood engine |
 | `adminToken` | `string` | unset | Required for polling and acknowledgements when the engine sets `VEIN_ADMIN_TOKEN` |
-| `maxWorkerConcurrency` | `number` | `16` | Maximum runs claimed per poll batch |
+| `maxWorkerConcurrency` | `number` | `16` | Maximum runs claimed per poll batch, an integer from 1 to 100. Use multiple workers for greater concurrency. |
 | `pollIntervalMs` | `number` | `50` | Sleep interval in milliseconds when no runs are queued |
