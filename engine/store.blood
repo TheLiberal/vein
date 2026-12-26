@@ -224,13 +224,18 @@ priv fn Store.wake_waiting_parent(
 ) needs { std.sys.Fs } fails { bsqlite.Error } {
     if parent_id.is_empty() || parent_step.is_empty() { return }
     let pq: Vec<bsqlite.OwnedVal> = [txt(parent_id.clone()), txt(child_id.clone())]
-    let prs = s.db.query_params("SELECT steps_json FROM runs WHERE id = ? AND status = 'WAITING' AND waiting_child_id = ?", pq.view_of())?
+    let prs = s.db.query_params("SELECT steps_json, invoke_deadline_ms FROM runs WHERE id = ? AND status = 'WAITING' AND waiting_child_id = ?", pq.view_of())?
     if prs.rows.len() > 0 {
         let psteps = cell_str(prs, 0, 0)
         if !steps_json_has_key(psteps.clone(), parent_step.clone()) {
-            let next_steps = merge_step_json(psteps, parent_step, wrapped_val)
+            // A late child completion must observe the deadline even before the next timer tick.
+            let deadline = cell_i64(prs, 0, 1)
+            let outcome = if deadline > 0 && deadline <= ts_now {
+                "{\"error\":{\"name\":\"TimeoutError\",\"message\":\"Invoked function timed out\"}}"
+            } else { wrapped_val }
+            let next_steps = merge_step_json(psteps, parent_step, outcome)
             let up: Vec<bsqlite.OwnedVal> = [txt(next_steps), num(ts_now), txt(parent_id), txt(child_id)]
-            let _ = s.db.exec_params("UPDATE runs SET waiting_child_id = '', steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING' AND waiting_child_id = ?", up.view_of())?
+            let _ = s.db.exec_params("UPDATE runs SET waiting_child_id = '', invoke_deadline_ms = 0, steps_json = ?, status = 'QUEUED', run_after_ms = ? WHERE id = ? AND status = 'WAITING' AND waiting_child_id = ?", up.view_of())?
         }
     }
 }
@@ -485,6 +490,7 @@ CREATE TABLE IF NOT EXISTS run_claims (
     let runs_ti = db.query_params("PRAGMA table_info(runs)", ti_params.view_of())?
     let old_token = false
     let old_time = false
+    let has_invoke_deadline = false
     let has_child = false
     let has_replay_count = false
     let has_claimed_at = false
@@ -495,6 +501,7 @@ CREATE TABLE IF NOT EXISTS run_claims (
         let col_name = cell_str(runs_ti, i, 1)
         if col_name == "lease_token" { old_token = true }
         if col_name == "leased_at_ms" { old_time = true }
+        if col_name == "invoke_deadline_ms" { has_invoke_deadline = true }
         if col_name == "waiting_child_id" { has_child = true }
         if col_name == "replay_count" { has_replay_count = true }
         if col_name == "claimed_at_ms" { has_claimed_at = true }
@@ -507,6 +514,8 @@ CREATE TABLE IF NOT EXISTS run_claims (
         let _ = db.exec("ALTER TABLE runs ADD COLUMN waiting_child_id TEXT NOT NULL DEFAULT '';")?
         let _ = db.exec("UPDATE runs SET waiting_child_id = COALESCE((SELECT c.id FROM runs c WHERE c.parent_run_id = runs.id AND c.status NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY c.created_at_ms DESC LIMIT 1), '') WHERE status = 'WAITING' AND id NOT IN (SELECT run_id FROM event_waiters)")?
     }
+    if !has_invoke_deadline { let _ = db.exec("ALTER TABLE runs ADD COLUMN invoke_deadline_ms INTEGER NOT NULL DEFAULT 0;")? }
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_invoke_deadline ON runs(invoke_deadline_ms) WHERE status = 'WAITING' AND waiting_child_id != '' AND invoke_deadline_ms > 0;")?
     if !has_replay_count { let _ = db.exec("ALTER TABLE runs ADD COLUMN replay_count INTEGER NOT NULL DEFAULT 0;")? }
     if !has_claimed_at { let _ = db.exec("ALTER TABLE runs ADD COLUMN claimed_at_ms INTEGER NOT NULL DEFAULT 0;")? }
     if !has_claim_gen { let _ = db.exec("ALTER TABLE runs ADD COLUMN claim_gen INTEGER NOT NULL DEFAULT 0;")? }
@@ -633,7 +642,7 @@ pub fn Store.next_wakeup_ms(mut s: Store, stale_lease_ms: i64) -> Option<i64>
         }
     }
 
-    let r3 = s.db.query_params("SELECT MIN(expires_at_ms) FROM event_waiters", ep.view_of())?
+    let r3 = s.db.query_params("SELECT MIN(expiry) FROM (SELECT MIN(expires_at_ms) AS expiry FROM event_waiters UNION ALL SELECT MIN(invoke_deadline_ms) FROM runs WHERE status = 'WAITING' AND waiting_child_id != '' AND invoke_deadline_ms > 0)", ep.view_of())?
     if r3.rows.len() > 0 {
         if r3.cell(0, 0) is .Some(v) {
             match v {
@@ -1813,6 +1822,7 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
 {
     // Read-only peek so idle ticks never acquire a SQLite write lock
     let p_w: Vec<bsqlite.OwnedVal> = [num(ts_now)]
+    let has_invocation = s.db.query_params("SELECT 1 FROM runs WHERE status = 'WAITING' AND waiting_child_id != '' AND invoke_deadline_ms > 0 AND invoke_deadline_ms <= ? LIMIT 1", p_w.view_of())?.rows.len() > 0
     let has_exp_waiter = s.db.query_params("SELECT 1 FROM event_waiters WHERE expires_at_ms <= ? LIMIT 1", p_w.view_of())?.rows.len() > 0
     let p_st: Vec<bsqlite.OwnedVal> = [num(ts_now)]
     let has_start_to = s.db.query_params("SELECT 1 FROM runs WHERE status IN ('QUEUED', 'DEBOUNCING', 'BATCHING') AND started_at_ms = 0 AND start_timeout_at_ms > 0 AND start_timeout_at_ms <= ? LIMIT 1", p_st.view_of())?.rows.len() > 0
@@ -1820,7 +1830,7 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
     let has_fin_to = s.db.query_params("SELECT 1 FROM runs WHERE status IN ('QUEUED', 'RUNNING', 'SLEEPING', 'WAITING') AND finish_timeout_ms > 0 AND started_at_ms > 0 AND (started_at_ms + finish_timeout_ms) <= ? LIMIT 1", p_ft.view_of())?.rows.len() > 0
     let p_cr: Vec<bsqlite.OwnedVal> = [num(ts_now)]
     let has_cron = s.db.query_params("SELECT 1 FROM cron_state WHERE next_fire_ms <= ? LIMIT 1", p_cr.view_of())?.rows.len() > 0
-    if !has_exp_waiter && !has_start_to && !has_fin_to && !has_cron {
+    if !has_invocation && !has_exp_waiter && !has_start_to && !has_fin_to && !has_cron {
         return
     }
     let _ = s.db.exec("BEGIN IMMEDIATE")?
@@ -1849,6 +1859,15 @@ pub fn Store.tick_timers(mut s: Store, ts_now: i64)
         }
         let dp: Vec<bsqlite.OwnedVal> = [txt(wid)]
         let _ = s.db.exec_params("DELETE FROM event_waiters WHERE id = ?", dp.view_of())?
+    }
+
+    // Expiring the parent wait does not cancel the independently running child.
+    let expired = s.db.query_params(
+        "SELECT c.id, p.id, c.parent_step_id FROM runs p JOIN runs c ON c.id = p.waiting_child_id WHERE p.status = 'WAITING' AND p.waiting_child_id != '' AND p.invoke_deadline_ms > 0 AND p.invoke_deadline_ms <= ?",
+        exp_p.view_of(),
+    )?
+    for i in 0..expired.rows.len() {
+        s.wake_waiting_parent(cell_str(expired, i, 0), cell_str(expired, i, 1), cell_str(expired, i, 2), "", ts_now)?
     }
 
     // 1.5. Enforce timeouts.start (only for runs that have never started!) and timeouts.finish (including QUEUED after crash requeue)
@@ -2610,7 +2629,7 @@ pub fn Store.wait_for_event_with_steps(mut s: Store, run_id: str, claim_gen: i64
 }
 
 /// Enqueue a child function run for `step.invoke` (within the parent's env) and suspend the parent until completion, guarded by `claim_gen`.
-pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen: i64, cur_steps_json: str, step_id: str, target_fn_id: str, payload: std.json.Value, ts_now: i64) -> bool
+pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen: i64, cur_steps_json: str, step_id: str, target_fn_id: str, payload: std.json.Value, deadline: i64, ts_now: i64) -> bool
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { bsqlite.Error }
 {
@@ -2631,9 +2650,9 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
         return s.save_steps_and_requeue(parent_run_id, claim_gen, next_steps, ts_now)?
     }
     let child_run_id = new_id()
-    let up: Vec<bsqlite.OwnedVal> = [txt(child_run_id.clone()), txt(cur_steps_json), txt(parent_run_id.clone()), num(claim_gen)]
+    let up: Vec<bsqlite.OwnedVal> = [txt(child_run_id.clone()), num(deadline), txt(cur_steps_json), txt(parent_run_id.clone()), num(claim_gen)]
     let changed = s.db.exec_params(
-        "UPDATE runs SET waiting_child_id = ?, steps_json = ?, status = 'WAITING', claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",
+        "UPDATE runs SET waiting_child_id = ?, invoke_deadline_ms = ?, steps_json = ?, status = 'WAITING', claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",
         up.view_of(),
     )?
     if changed == 0 { return false }

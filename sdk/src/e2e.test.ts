@@ -98,6 +98,7 @@ const childFn = vein.createFunction(
   { id: "child-worker" },
   { event: "test/child-unused" },
   async ({ event, step }) => {
+    if (event.data.slow) await step.sleep("delay", "2s");
     const res = await step.run("compute", async () => ({
       greeting: `hello ${event.data.who}`,
       user: event.user, version: event.v,
@@ -116,6 +117,18 @@ const parentInvokeFn = vein.createFunction(
       user: { id: "operator" }, v: "v2",
     });
     return { parentSaw: childResult.greeting, user: childResult.user, version: childResult.version };
+  }
+);
+
+const invokeTimeoutFn = vein.createFunction(
+  { id: "invoke-timeout", retries: 0 }, { event: "test/invoke-timeout" },
+  async ({ step }) => {
+    try {
+      await step.invoke("slow-child", { function: childFn, data: { slow: true }, timeout: "100ms" });
+      return "unexpected success";
+    } catch (error: any) {
+      return [error.name, error.cause?.name, error.stepId];
+    }
   }
 );
 
@@ -220,6 +233,20 @@ async function waitFor<T>(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
+const registeredFunctions = [
+  multiStepFn,
+  downstreamFn,
+  childFn,
+  parentInvokeFn,
+  invokeTimeoutFn,
+  waitForEventFn,
+  flakyFn,
+  nonRetriableFn,
+  cancelableFn,
+  debouncedFn,
+  idempotentFn,
+];
+
 beforeAll(async () => {
   tempDir = mkdtempSync(join(tmpdir(), "vein-e2e-"));
   const dbPath = join(tempDir, "vein.db");
@@ -252,18 +279,7 @@ beforeAll(async () => {
   const handler = serve({
     streaming: "force",
     client: vein,
-    functions: [
-      multiStepFn,
-      downstreamFn,
-      childFn,
-      parentInvokeFn,
-      waitForEventFn,
-      flakyFn,
-      nonRetriableFn,
-      cancelableFn,
-      debouncedFn,
-      idempotentFn,
-    ],
+    functions: registeredFunctions,
   });
 
   appServer = Bun.serve({
@@ -284,7 +300,7 @@ beforeAll(async () => {
     body: JSON.stringify({ url: APP_URL }),
   });
   const syncJson = (await syncRes.json()) as { synced: number };
-  expect(syncJson.synced).toBe(10);
+  expect(syncJson.synced).toBe(registeredFunctions.length);
 });
 
 afterAll(() => {
@@ -298,7 +314,7 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
     const h = (await fetch(`${VEIN_URL}/health`).then((r) => r.json())) as any;
     expect(h.engine).toBe("vein");
     expect(h.language).toBe("blood");
-    expect(h.functions).toBe(10);
+    expect(h.functions).toBe(registeredFunctions.length);
 
     const ui = await fetch(`${VEIN_URL}/`).then((r) => r.text());
     expect(ui).toContain("VEIN");
@@ -344,6 +360,15 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
     });
 
     expect(parentRun.output).toEqual({ parentSaw: "hello Blood", user: { id: "operator" }, version: "v2" });
+  });
+
+  test("step.invoke resumes the parent with a catchable timeout", async () => {
+    await vein.send({ name: "test/invoke-timeout", data: {} });
+    const run = await waitFor(async () => {
+      const runs = await fetch(`${VEIN_URL}/v1/runs`).then(r => r.json());
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-invoke-timeout" && r.status === "COMPLETED");
+    });
+    expect(run.output).toEqual(["StepError", "TimeoutError", "slow-child"]);
   });
 
   test("step.waitForEvent suspends and wakes on matching CEL event", async () => {

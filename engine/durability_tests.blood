@@ -100,7 +100,7 @@ test "bad 206 responses fail explicitly and never suspend a sibling control" {
 test "child result, cancellation and finish timeout preserve parent steps and clear waiters" {
     provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty } {
         std.sim.TapeCtrl.seed(22)
-        for mode in ["output", "timeout", "cancel", "bulk", "delete"] {
+        for mode in ["output", "timeout", "cancel", "bulk", "delete", "deadline", "late"] {
             let st = Store.open_memory()?
             defer Store.close(move st)
             let env = if mode == "delete" { "other" } else { "prod" }
@@ -109,11 +109,17 @@ test "child result, cancellation and finish timeout preserve parent steps and cl
             let root = st.claim_due_runs(1000, 1)?
             assert root.len() == 1
             let id = root[0].id.clone()
-            assert st.invoke_child_with_steps(id, root[0].claim_gen, r#"{"saved":42}"#, "call", "child", std.json.Value.Null, 1010)?
+            let deadline = if mode == "deadline" || mode == "late" { 1025 } else { 0 }
+            assert st.invoke_child_with_steps(id, root[0].claim_gen, r#"{"saved":42}"#, "call", "child", std.json.Value.Null, deadline, 1010)?
             let child = st.claim_due_runs(1020, 1)?
             assert child.len() == 1
             let run = child[0].clone()
-            if mode == "output" {
+            if mode == "deadline" {
+                st.tick_timers(1024)?
+                assert st.claim_due_runs(1024, 1)?.len() == 0
+                st.tick_timers(1025)?
+            }
+            if mode == "output" || deadline > 0 {
                 let resp = http.ClientResponse { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("plain text") }
                 execute_batch(mut st, [.Response { run: run.clone(), resp }], [], 1030)?
             } else {
@@ -133,7 +139,7 @@ test "child result, cancellation and finish timeout preserve parent steps and cl
                 assert resumed.len() == 1 && resumed[0].id == id
                 let steps = resumed[0].steps_json.clone()
                 assert steps_json_has_key(steps, "saved") && steps_json_has_key(steps, "call")
-                assert steps.contains(if mode == "output" { "plain text" } else { "CancelledError" })
+                assert steps.contains(if mode == "output" { "plain text" } else if deadline > 0 { "TimeoutError" } else { "CancelledError" })
             }
             assert !st.complete_run_fast(run.id, run.claim_gen, id, "call", "null", 1200)?
         }

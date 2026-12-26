@@ -108,6 +108,7 @@ const summary = await step.invoke("summarize-architecture", {
 ```
 
 - The Blood engine creates a linked child run (`InvokeFunction` opcode), suspends the parent run with zero RAM, and wakes the parent with the child's serialized output (or error) as soon as the child completes.
+- An optional `timeout` limits how long the parent waits. At the deadline the parent receives a catchable `StepError` with `cause.name === "TimeoutError"`. The child keeps running and its eventual result cannot replace the timeout.
 - TypeScript infers the return type of `step.invoke` directly from the target `InngestFunction`'s handler return type.
 
 ## `step.fetch` & `step.ai`

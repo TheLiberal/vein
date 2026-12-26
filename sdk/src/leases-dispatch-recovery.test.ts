@@ -1043,6 +1043,8 @@ test("upgrading an active Connect lease preserves its generation and renewal tim
     legacy.exec(`
       ALTER TABLE runs RENAME COLUMN claim_gen TO lease_token;
       ALTER TABLE runs RENAME COLUMN claimed_at_ms TO leased_at_ms;
+      DROP INDEX idx_invoke_deadline;
+      ALTER TABLE runs DROP COLUMN invoke_deadline_ms;
       ALTER TABLE runs DROP COLUMN waiting_child_id;
       INSERT INTO runs (id, fn_id, app_url, event_id, event_json, events_json, status,
                         run_after_ms, created_at_ms, started_at_ms, leased_at_ms, lease_token)
@@ -1055,8 +1057,8 @@ test("upgrading an active Connect lease preserves its generation and renewal tim
   await spawnVein(port, path);
   const migrated = new Database(path, { readonly: true });
   try {
-    expect(migrated.query("SELECT status, claim_gen, claimed_at_ms, started_at_ms FROM runs WHERE id = 'old'").get())
-      .toEqual({ status: "RUNNING", claim_gen: 17, claimed_at_ms: now, started_at_ms: 1 });
+    expect(migrated.query("SELECT status, claim_gen, claimed_at_ms, started_at_ms, invoke_deadline_ms FROM runs WHERE id = 'old'").get())
+      .toEqual({ status: "RUNNING", claim_gen: 17, claimed_at_ms: now, started_at_ms: 1, invoke_deadline_ms: 0 });
   } finally {
     migrated.close();
   }

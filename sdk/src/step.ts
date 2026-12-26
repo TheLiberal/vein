@@ -536,7 +536,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
             ...(opts.user ? { user: opts.user } : {}),
             ...(opts.v ? { v: opts.v } : {}),
           })),
-          ...(opts.timeout ? { timeout: durationToString(opts.timeout) } : {}),
+          ...(opts.timeout !== undefined ? { timeout: durationToString(opts.timeout) } : {}),
         },
       });
       return neverResolve<any>();
