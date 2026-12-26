@@ -232,14 +232,25 @@ async function api(req: Request, ip?: string) {
       typeof b.ip === "string" ? b.ip : undefined,
     );
     const [row] = await db.query(
-      `select t.owner, p.host, p.epoch, l.session
+      `select e.host, p.epoch, l.session, l.ready
        from tenants t
        join cell_placement p on p.tenant = t.id
-       join leases l on l.tenant = t.id and l.epoch = p.epoch and l.host = p.host
-       where t.id = $1 and t.owner = $2 and l.expires > clock_timestamp()`,
+       join epochs e using (tenant, epoch)
+       join leases l using (tenant, epoch)
+       where t.id = $1 and t.owner = $2 and t.reservation = 'captured'
+         and l.expires > clock_timestamp()
+         and not exists (
+           select 1 from environments v
+           where v.cell = t.id and (v.archived is not null or v.expires <= clock_timestamp())
+         )
+         and not exists (
+           select 1 from recovery r
+           where r.tenant = t.id and r.epoch = p.epoch
+         )`,
       [b.id, owner],
     );
     requireThat(row, 404);
+    requireThat(row.ready && row.session, 503);
     const hostOrigin = service.hosts[row.host];
     requireThat(hostOrigin && new URL(hostOrigin).protocol === "https:", 503);
     if (quorum) await quorum.verify(b.id, row.epoch, row.host, row.session);
