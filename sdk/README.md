@@ -22,6 +22,6 @@ Use `TestEngine` to simulate an entire workflow. In test environments without `M
 
 ## Durable I/O
 
-When registering a send or child invocation, the SDK copies plain objects, arrays, dates and URLs. Keep custom class instances immutable until the step settles so middleware and JSON serialization can use their original methods. Fetch retains live handles such as abort signals, body streams and dispatchers.
+Direct and durable sends capture the JSON representation at registration. Send middleware receives JSON values, including strings for dates. The SDK serializes middleware output before encrypting event data. For other step arguments, the SDK copies plain objects, arrays, dates and URLs. Keep custom class instances immutable until the step settles. Fetch retains live handles such as abort signals, body streams and dispatchers.
 
 `step.fetch(input, init)` buffers and replays status, headers and body. Inside a step callback, fetch runs directly and the enclosing step memoizes its result. Keep responses small and fetch calls in deterministic order. Use `step.ai.infer("summary", { run: () => provider.generate(prompt) })` or `step.ai.wrap` for client-side inference. Your worker calls the provider and memoizes the JSON result. Vein does not offload inference. Use idempotency keys for external writes because a crash before persistence can repeat a request.

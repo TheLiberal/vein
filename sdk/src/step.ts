@@ -1,4 +1,4 @@
-import { copyInput, isRecord } from "./inputs.js";
+import { copyInput, isRecord, wireEvents } from "./inputs.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
@@ -56,13 +56,22 @@ function captureFetch(input: string | URL | Request, init?: RequestInit): [strin
   const target = input instanceof Request ? new Request(input) : copyInput(input);
   if (!init) return [target];
   const options: RequestInit & Record<string, unknown> = { ...init };
+  // RequestInit is a Web IDL dictionary. Its properties can be inherited
+  // getters, including runtime-specific network routing options.
+  for (const key of [
+    "method", "headers", "body", "signal", "credentials", "redirect", "mode", "cache",
+    "referrer", "referrerPolicy", "integrity", "keepalive", "priority", "duplex", "window",
+    "proxy", "tls", "dispatcher", "next", "cf", "unix", "decompress", "verbose",
+  ]) {
+    if (!Object.hasOwn(options, key) && key in init) options[key] = Reflect.get(init, key);
+  }
   // Copy mutable option bags but retain opaque handles such as dispatchers,
   // signals, sockets and streams by identity.
   for (const key of ["next", "proxy", "tls", "cf"]) {
     if (Object.hasOwn(options, key)) options[key] = copyInput(options[key]);
   }
-  if (init.headers) options.headers = new Headers(init.headers);
-  const body = init.body;
+  if (options.headers) options.headers = new Headers(options.headers);
+  const body = options.body;
   if (ArrayBuffer.isView(body)) {
     options.body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
   } else if (body instanceof ArrayBuffer) {
@@ -451,7 +460,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       }
 
       if (batchClosed) return neverResolve<never>();
-      const captured = snapshot(() => copyInput(Array.isArray(payload) ? payload : [payload]));
+      const captured = snapshot(() => wireEvents(payload));
       const send = () => {
         const rawPayloads = captured();
         const payloads = rawPayloads.map((p, idx) => {

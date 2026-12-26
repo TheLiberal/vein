@@ -1,4 +1,4 @@
-import { copyInput } from "./inputs.js";
+import { wireEvents } from "./inputs.js";
 import { initializeMiddleware } from "./middleware.js";
 import { InngestFunction } from "./function.js";
 import type { InngestMiddleware } from "./middleware.js";
@@ -162,7 +162,7 @@ export class Inngest<
 
   /** @internal Shared with the in-memory test transport. */
   public async sendWithTransport(payload: EventPayload | EventPayload[], transport: typeof globalThis.fetch = this.fetchImpl, fn?: InngestFunction.Any) {
-    let payloads = copyInput(Array.isArray(payload) ? payload : [payload]);
+    let payloads = wireEvents(payload);
 
     // Run onSendEvent middleware hooks
     const initializedSendHooks: Array<

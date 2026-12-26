@@ -1,3 +1,4 @@
+import { wireEvents } from "./inputs.js";
 import { NonRetriableError } from "./errors.js";
 import { InngestMiddleware } from "./middleware.js";
 import type { EventPayload } from "./types.js";
@@ -72,7 +73,7 @@ export function encryptionMiddleware(opts: EncryptionMiddlewareOptions): Inngest
     init: () => ({
       onSendEvent: () => ({
         encryptPayloads: async ({ payloads }) => ({
-          payloads: await Promise.all(payloads.map(async p => {
+          payloads: await Promise.all(wireEvents(payloads).map(async p => {
             const id = p.id?.trim() ? p.id : crypto.randomUUID();
             return { ...p, id, data: await encrypt(p.data ?? {}, aad("event.data", p.name, id)) };
           })),

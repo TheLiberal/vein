@@ -1117,10 +1117,17 @@ test("durable fetch keeps Bun proxy routing with captured headers and body", asy
   try {
     const client = new Inngest({ id: "app" });
     const fn = client.createFunction({ id: "task", retries: 0 }, { event: "start" }, async ({ step }) => {
-      const init = { proxy: proxy.url.href, method: "POST", headers: { "x-value": "original" }, body: "payload" };
+      let route = proxy.url.href;
+      class Options {
+        get proxy() { return route; }
+        get method() { return "POST"; }
+        get body() { return "payload"; }
+        headers = { "x-value": "original" };
+      }
+      const init = new Options();
       const response = step.fetch("http://example.invalid/path", init);
       init.headers["x-value"] = "changed";
-      init.proxy = "";
+      route = "";
       return (await response).text();
     });
     const out = await new TestEngine({ function: fn }).execute();
@@ -1141,7 +1148,10 @@ test("direct and durable sends preserve redaction and capture reused data", asyn
     sent.push(...events);
     return Response.json({ ids: events.map((e: any) => e.id ?? crypto.randomUUID()) });
   } });
-  const hidden = Object.defineProperty({ internal: "private field" }, "toJSON", { value: () => "redacted" });
+  const hidden = Object.defineProperties({ internal: "private field" }, {
+    redact: { value: true },
+    toJSON: { value() { return this.redact ? "redacted" : this.internal; } },
+  });
   const event = { name: "send", data: { account: new Account(), hidden, nested: { n: 0 } } };
   const sends = [];
   for (let i = 0; i < 3; i++) {
@@ -1175,4 +1185,40 @@ test("AI callbacks and explicit step arguments retain their registration values"
   });
   const result = await new TestEngine({ function: fn }).execute();
   expect(result.result).toEqual([0, 0, 0, 1, 1, 1, 2, 2, 2]);
+});
+
+test("event serializers run before encryption and cannot replace ciphertext", async () => {
+  const sent: any[] = [];
+  const client = new Inngest({
+    id: "app", isDev: true,
+    middleware: [encryptionMiddleware({ key: crypto.getRandomValues(new Uint8Array(32)) }),
+      new InngestMiddleware({ name: "serializer", init: () => ({ onSendEvent: () => ({
+        transformInput: ({ payloads }) => ({ payloads: payloads.map(p => ({
+          ...p, toJSON: () => ({ name: p.name, id: p.id, data: p.data }),
+        })) }),
+      }) }) })],
+    fetch: async (_, init) => {
+      const [wire] = JSON.parse(String(init?.body));
+      sent.push(wire);
+      return Response.json({ ids: [wire.id] });
+    },
+  });
+  const event = { name: "start", data: { secret: "private" }, toJSON() {
+    return { name: "start", data: { secret: "private" } };
+  } };
+  await client.send(event);
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ event: received, step }) => {
+    await step.sendEvent("emit", event);
+    return received.data;
+  });
+  const { POST } = serve({ client, functions: [fn] });
+  const res = await POST(post(sent[0]));
+  expect(res.status).toBe(206);
+  expect(sent).toHaveLength(2);
+  for (const wire of sent) {
+    expect(wire.data.__vein_enc_v1).toBe(true);
+    expect(JSON.stringify(wire)).not.toContain("private");
+  }
+  const [op] = await res.json();
+  expect(await (await POST(post(sent[0], { emit: { data: op.data } }))).json()).toEqual({ secret: "private" });
 });
