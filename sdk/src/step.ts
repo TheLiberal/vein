@@ -19,6 +19,8 @@ import type {
   WaitForEventOpts,
 } from "./types.js";
 
+// Replay scheduling must keep advancing when tests freeze the workflow clock.
+const scheduleTurn = globalThis.setTimeout.bind(globalThis);
 const fetchStep = { id: "fetch", name: "fetch" };
 // Both module loaders must observe the same async scope.
 const storageKey = Symbol.for("@vein-dev/sdk/step/v1");
@@ -105,11 +107,9 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   function scheduleFlush() {
     if (flushScheduled || disposed) return;
     flushScheduled = true;
-    queueMicrotask(() => {
-      void flush().catch(error => {
-        disposed = true;
-        rejectTurn(error);
-      });
+    void Promise.resolve().then(flush).catch(error => {
+      disposed = true;
+      rejectTurn(error);
     });
   }
 
@@ -118,7 +118,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       const observed = replayQueue;
       await observed;
       // Let sibling microtasks register replay reads before starting writes.
-      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      await new Promise<void>(resolve => scheduleTurn(resolve, 0));
       if (disposed) return;
       if (observed !== replayQueue) continue;
       // Earlier completed controls can produce ready work alongside a later
@@ -175,7 +175,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     // succeeded on a previous attempt must not claim the next occurrence before
     // a sibling has retried its failed prerequisite.
     if (batchClosed) return;
-    if (!pendingTasks.length) queueMicrotask(() => { batchClosed = true; });
+    if (!pendingTasks.length) void Promise.resolve().then(() => { batchClosed = true; });
     pendingTasks.push(task);
     scheduleFlush();
   }

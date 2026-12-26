@@ -863,3 +863,28 @@ test("TestEngine rejects empty or malformed fixtures before initialization", asy
   }
   expect(calls).toBe(0);
 });
+
+test("TestEngine settles run and sleep with global timers and queueMicrotask paused", async () => {
+  const client = new Inngest({ id: "app" });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, async ({ step }) => {
+    const value = await step.run("load", () => 42);
+    await step.sleep("delay", "7d");
+    return value;
+  });
+  const { setTimeout, queueMicrotask } = globalThis;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+    Object.assign(globalThis, { setTimeout: () => 0, queueMicrotask: () => {} });
+    const result = await Promise.race([
+      new TestEngine({ function: fn }).execute(),
+      new Promise<never>((_, reject) => {
+        watchdog = setTimeout(() => reject(new Error("Replay waited on fake timers")), 500);
+      }),
+    ]);
+    expect(result.result).toBe(42);
+    expect(result.sleeps).toHaveLength(1);
+  } finally {
+    Object.assign(globalThis, { setTimeout, queueMicrotask });
+    clearTimeout(watchdog);
+  }
+});
