@@ -14,7 +14,7 @@ import {
   region,
   replica,
 } from "../control-plane/plans";
-import { Alerts, destination } from "../control-plane/alerts";
+import { Alerts, destination, DeliveryError } from "../control-plane/alerts";
 import {
   Slots,
   idle,
@@ -719,8 +719,8 @@ test("fair delivery, capped rules and terminal retry states", async () => {
     sent.push(url.pathname);
     const run = JSON.parse(body).event.run;
     if (url.pathname === "/" + noisy && run === "run0")
-      throw new Response(null, { status: 410 });
-    if (run === "run1") throw Error("temporary");
+      throw new DeliveryError(410);
+    if (run === "run1") throw new DeliveryError(999);
   });
   expect(sent).toContain("/" + quiet);
   const lookup = async (run: string) =>
@@ -774,3 +774,42 @@ test("reject symlinks, hard links and FIFOs before SQLite reads or snapshots", a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+if (process.platform === "linux" && process.getuid?.() === 0)
+  test("slot snapshot recreates missing WAL sidecar under cell UID and publishes privately", async () => {
+    const { chmod, chown, mkdir, copyFile, stat } =
+      await import("node:fs/promises");
+    const root = await mkdtemp(tmpdir() + "/vein-slot-");
+    const uid = 60001,
+      file = root + "/cell/vein.db";
+    try {
+      await chmod(root, 0o711);
+      await mkdir(root + "/cell", { mode: 0o700 });
+      await chown(root + "/cell", uid, uid);
+      const db = new Database(root + "/source", { create: true });
+      try {
+        db.exec(
+          "pragma journal_mode=wal; create table data(v integer); insert into data values(42)",
+        );
+        for (const suffix of ["", "-wal"]) {
+          await copyFile(root + "/source" + suffix, file + suffix);
+          await chown(file + suffix, uid, uid);
+        }
+      } finally {
+        db.close();
+      }
+      await snapshot(file, root + "/snapshot", uid);
+      expect((await stat(file + "-shm")).uid).toBe(uid);
+      const out = await stat(root + "/snapshot");
+      expect(out.uid).toBe(0);
+      expect(out.mode & 0o777).toBe(0o600);
+      const restored = new Database(root + "/snapshot", { readonly: true });
+      try {
+        expect(restored.query("select v from data").get()).toEqual({ v: 42 });
+      } finally {
+        restored.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });

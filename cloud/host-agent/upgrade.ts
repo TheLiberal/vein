@@ -1,5 +1,14 @@
 import { Database } from "bun:sqlite";
-import { statfs, chmod, lstat, rm, rename, readFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  lchown,
+  statfs,
+  chmod,
+  lstat,
+  rm,
+  rename,
+  readFile,
+} from "node:fs/promises";
 import { isId, uuid } from "../control-plane/service";
 import { localSegment, prefix } from "./backup";
 import { replica } from "../control-plane/plans";
@@ -54,34 +63,41 @@ async function regular(file: string) {
     }
   }
 }
-export async function snapshot(file: string, destination: string) {
-  // SQLite's online snapshot includes committed WAL frames without competing
-  // with Litestream for checkpoints. Destination is outside the cell mount.
-  await regular(file);
-  const temp = destination + "." + uuid();
-  const fs = await statfs(file);
-  const needed =
-    Bun.file(file).size +
-    ((await Bun.file(file + "-wal").exists())
-      ? Bun.file(file + "-wal").size
-      : 0);
-  if (fs.bavail * fs.bsize < needed * 2 + 1024 ** 3)
-    throw Error("insufficient snapshot space");
+export async function snapshot(
+  file: string,
+  destination: string,
+  uid = process.getuid!(),
+) {
+  // The supervisor owns the parent of this temporary directory. Only the
+  // slot process opens SQLite or creates WAL sidecars in the cell directory.
+  const dir = await mkdtemp(destination + ".");
+  const temp = dir + "/snapshot";
+  const owner = process.getuid!(),
+    group = process.getgid!();
   try {
+    if (uid !== owner) await lchown(dir, uid, uid);
     const worker = Bun.spawn(
-      [process.execPath, import.meta.path, "snapshot", file, temp],
+      [process.execPath, import.meta.path, "snapshot", file, String(uid), temp],
       {
         env: { PATH: process.env.PATH },
         stdout: "ignore",
         stderr: "ignore",
         timeout: 120000,
+        killSignal: "SIGKILL",
       },
     );
-    if ((await worker.exited) !== 0) throw Error("snapshot failed");
+    const status = await worker.exited;
+    if (status === 3) throw Error("unsafe SQLite path");
+    if (status !== 0) throw Error("snapshot failed");
+    // Revoke directory access before checking or publishing the output.
+    if (uid !== owner) await lchown(dir, owner, group);
+    await chmod(dir, 0o700);
+    await regular(temp);
+    if (uid !== owner) await lchown(temp, owner, group);
     await chmod(temp, 0o600);
     await rename(temp, destination);
   } finally {
-    await rm(temp, { force: true });
+    await rm(dir, { recursive: true, force: true });
   }
 }
 export async function idle(file: string, uid = process.getuid!()) {
@@ -310,7 +326,10 @@ export async function copyReplica(
     continuationToken = page.nextContinuationToken;
   } while (continuationToken);
 }
-if (import.meta.main && ["scan", "idle"].includes(process.argv[2])) {
+if (
+  import.meta.main &&
+  ["scan", "idle", "snapshot"].includes(process.argv[2])
+) {
   const uid = Number(process.argv[4]),
     file = process.argv[3];
   if (process.getuid!() !== uid) {
@@ -322,7 +341,30 @@ if (import.meta.main && ["scan", "idle"].includes(process.argv[2])) {
     if (process.getuid!() !== uid || process.getgid!() !== uid)
       throw Error("privilege drop failed");
   }
-  await regular(file);
+  process.umask(0o077);
+  try {
+    await regular(file);
+  } catch {
+    process.exit(3);
+  }
+  if (process.argv[2] === "snapshot") {
+    const temp = process.argv[5];
+    const fs = await statfs(temp.slice(0, temp.lastIndexOf("/")));
+    const needed =
+      Bun.file(file).size +
+      ((await Bun.file(file + "-wal").exists())
+        ? Bun.file(file + "-wal").size
+        : 0);
+    if (fs.bavail * fs.bsize < needed * 2 + 1024 ** 3)
+      throw Error("insufficient snapshot space");
+    const db = new Database(file, { readonly: true });
+    try {
+      db.run("VACUUM INTO ?", [temp]);
+    } finally {
+      db.close();
+    }
+    process.exit(0);
+  }
   if (process.argv[2] === "idle") process.exit(isIdle(file) ? 0 : 2);
   const source = new Database(file, { readonly: true });
   try {
@@ -356,15 +398,6 @@ if (import.meta.main && ["scan", "idle"].includes(process.argv[2])) {
       Number(process.argv[7]),
     ),
   );
-} else if (import.meta.main && process.argv[2] === "snapshot") {
-  process.umask(0o077);
-  await regular(process.argv[3]);
-  const db = new Database(process.argv[3], { readonly: true });
-  try {
-    db.run("VACUUM INTO ?", [process.argv[4]]);
-  } finally {
-    db.close();
-  }
 } else if (import.meta.main) {
   const env = (name: string) => {
     const v = process.env[name];

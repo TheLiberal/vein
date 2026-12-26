@@ -436,7 +436,7 @@ async function run(
     const runtime = {
       active: () => lease.active() && cells.get(id) === cell,
       stop,
-      snapshot: () => snapshot(file, pending + ".snapshot"),
+      snapshot: () => snapshot(file, pending + ".snapshot", uid),
       start: async (path: string) => {
         child = launch(path);
       },

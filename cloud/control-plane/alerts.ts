@@ -40,6 +40,11 @@ export function destination(channel: string, target: string) {
   );
   return url;
 }
+export class DeliveryError extends Error {
+  constructor(readonly status: number) {
+    super("delivery rejected");
+  }
+}
 // Pin DNS for the socket and retain the original TLS SNI. Never follow redirects.
 async function post(url: URL, body: string, headers: Record<string, string>) {
   const answers = await lookup(url.hostname, { all: true, family: 4 });
@@ -62,7 +67,7 @@ async function post(url: URL, body: string, headers: Record<string, string>) {
         res.destroy();
         const status = res.statusCode ?? 500;
         if (status >= 200 && status < 300) resolve();
-        else reject(new Response(null, { status }));
+        else reject(new DeliveryError(status));
       },
     );
     out.on("error", reject);
@@ -264,7 +269,7 @@ export class Alerts {
           ]);
         } catch (error) {
           if (
-            error instanceof Response &&
+            error instanceof DeliveryError &&
             [400, 401, 403, 404, 410].includes(error.status)
           )
             await db.query(
