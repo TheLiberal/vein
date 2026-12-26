@@ -1,3 +1,5 @@
+import { begin, callback } from "./login.js";
+let org;
 const $ = (s) => document.querySelector(s);
 const local = location.origin === "http://127.0.0.1:4317";
 const view = $("#view"),
@@ -18,13 +20,15 @@ async function api(path, body = {}) {
         "Content-Type": "application/json",
         Authorization: "Bearer " + token,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ org, ...body }),
     },
   );
   if (!res.ok)
     throw Error(
       {
         401: "Check your organization token.",
+        403: "Access denied. For an existing account, sign in by email before linking a provider.",
+        429: "Too many attempts. Try again in ten minutes.",
         402: "Top up your balance before provisioning.",
         409: "That name is already in use.",
         425: "Wait for the cell to become active before creating a key.",
@@ -74,7 +78,24 @@ async function load() {
   $("#error").textContent = "";
   if (!local && !token) {
     view.innerHTML =
-      '<h1>Sign in</h1><p>Use your organization token to manage Vein Cloud.</p><form id="login"><input type="password" aria-label="Organization token" required><button>Connect</button></form>';
+      '<h1>Sign in</h1><p>Use an organization token, email link, or connected provider.</p><form id="login"><input type="password" aria-label="Organization token" required><button>Connect</button></form>';
+    view.insertAdjacentHTML(
+      "beforeend",
+      `<form id="magic"><input type="email" placeholder="Email address" aria-label="Email" required><button>Email a sign-in link</button></form>
+    <button id="github">Continue with GitHub</button> <button id="google">Continue with Google</button>`,
+    );
+    $("#magic").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api("auth/magic", { email: $("#magic input").value });
+        $("#error").textContent =
+          "Check your email for a link valid for ten minutes.";
+      } catch (e) {
+        report(e);
+      }
+    };
+    for (const name of ["google", "github"])
+      $("#" + name).onclick = () => begin(name, api).catch(report);
     $("#login").onsubmit = (e) => {
       e.preventDefault();
       token = $("#login input").value;
@@ -84,9 +105,55 @@ async function load() {
   }
   try {
     state = await api("overview");
+    if (token.startsWith("vs.") && !$("#join")) {
+      $("header div").insertAdjacentHTML(
+        "beforeend",
+        '<button id="join">Join team</button> <button id="link">Link provider</button> <button id="logout">Sign out</button>',
+      );
+      $("#join").onclick = async () => {
+        const code = prompt("Invitation code");
+        if (!code) return;
+        try {
+          org = (await api("team/accept", { token: code })).org;
+          $("header select").add(new Option(org, org, false, true));
+          await load();
+        } catch (e) {
+          report(e);
+        }
+      };
+      $("#link").onclick = () => {
+        const name = prompt("Provider (github or google)");
+        if (["github", "google"].includes(name)) begin(name, api).catch(report);
+      };
+      $("#logout").onclick = () =>
+        api("auth/logout")
+          .then(() => location.replace("/"))
+          .catch(report);
+      const picker = document.createElement("select");
+      picker.setAttribute("aria-label", "Workspace");
+      for (const row of await api("auth/orgs"))
+        picker.add(
+          new Option(
+            row.org + " (" + row.role + ")",
+            row.org,
+            false,
+            row.org === org,
+          ),
+        );
+      picker.onchange = () => {
+        org = picker.value;
+        load();
+      };
+      $("header div").prepend(picker);
+    }
     render();
   } catch (e) {
     token = "";
+    state = undefined;
+    org = undefined;
+    document
+      .querySelectorAll("header button,header select")
+      .forEach((el) => el.remove());
     if (!local) await load();
     report(e);
   }
@@ -245,4 +312,18 @@ function render() {
     };
 }
 window.onhashchange = render;
-load();
+try {
+  const result = local ? null : await callback(api);
+  if (result?.verifyEmail) {
+    await load();
+    $("#error").textContent =
+      "Check your email to finish signing up, then choose Link provider.";
+  } else if (result) {
+    token = result.token;
+    org = result.org;
+  }
+  if (!result?.verifyEmail) await load();
+} catch (e) {
+  await load();
+  report(e);
+}
