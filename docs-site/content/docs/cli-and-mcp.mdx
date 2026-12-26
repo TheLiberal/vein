@@ -120,7 +120,7 @@ For `vein_delete_env`, `vein_replay_failed`, and either form of bulk cancellatio
 
 Run lists, run searches and event lists accept `env`, `limit` (1–100, default 25) and `cursor`. Pass the returned `nextCursor` with the same filters until it is null. CLI users can pass `--cursor` to `runs` and `events`. Use `vein_inspect_run` for full payloads and traces. Wait timeouts default to 15 seconds and accept 1–300000 milliseconds.
 
-Both event tools accept a printable ASCII `env` header (`X-Inngest-Env`). After acknowledgment, if no runs appear and the registry has no matching event trigger, `vein_trigger_and_wait` returns `matchedFunctions: 0` with guidance. The event was delivered and can still wake waiting runs.
+Both event tools accept a printable ASCII `env` header (`X-Inngest-Env`). After acknowledgment, if no runs appear and the registry has no matching event trigger, `vein_trigger_and_wait` returns `matchedFunctions: 0` with guidance. The event was delivered and can still wake waiting runs. When the registry omits `env`, a matching name in another environment can keep the tool polling until timeout.
 
 `vein_trigger_and_wait` checks read access before sending. A preflight timeout reports `acknowledged: false`. If the POST loses its response, `acknowledged: "unknown"` means the event may have been accepted. Reuse the returned `eventId` as `id` in the same environment within the 24-hour deduplication window. If polling fails after the engine accepts the event, the result includes `acknowledged: true`, `eventId`, and `waitError`. A timeout returns the observed run IDs and statuses. Check those runs before resending an event.
 

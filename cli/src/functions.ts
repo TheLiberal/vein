@@ -33,7 +33,12 @@ export async function functionPage(api: string, options: {
   const rows = functions.slice(offset, offset + limit);
   return {
     data: compact ? rows.map<Registration>(({ id, name, appId, env, triggers }) => ({
-      id, name, appId, env, triggers: triggers?.map(({ event, cron }) => ({ event, cron })),
+      id, name, appId, env,
+      triggers: Array.isArray(triggers) ? triggers.flatMap(t => {
+        const event = typeof t?.event === "string" ? t.event : undefined;
+        const cron = typeof t?.cron === "string" ? t.cron : undefined;
+        return event !== undefined || cron !== undefined ? [{ event, cron }] : [];
+      }) : [],
     })) : rows,
     total: functions.length,
     nextCursor: offset + limit < functions.length ? String(offset + limit) : null,

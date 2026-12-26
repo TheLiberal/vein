@@ -769,3 +769,27 @@ test("641 live registrations are reachable exactly once across compact pages", a
   } while (cursor);
   expect(ids.sort()).toEqual(functions.map(f => f.id).sort());
 });
+
+test("compact discovery tolerates malformed trigger entries", async () => {
+  const data = [{ id: "broken", triggers: {} }, { id: "mixed", triggers: [null, 1, { event: "go" }, { cron: "* * * * *" }] }];
+  const server = Bun.serve({ port: 0, fetch: () => Response.json({ data }) });
+  try {
+    const page = await result("vein_list_functions", { compact: true }, server.url.href);
+    expect(page.data).toEqual([{ id: "broken", triggers: [] },
+      { id: "mixed", triggers: [{ event: "go" }, { cron: "* * * * *" }] }]);
+  } finally { server.stop(true); }
+});
+
+test("a prod-only listener cannot produce a preview run, even on engines omitting env", async () => {
+  const name = "prod-only/start";
+  const registration = await fetch(URL + "/fn/register", {
+    method: "POST", body: JSON.stringify({ appName: "prod-only", env: "prod", url: "connect://",
+      functions: [{ id: "prod-only-fn", triggers: [{ event: name }] }] }),
+  });
+  expect(registration.status).toBe(200);
+  const registry = await result("vein_list_functions", { search: "prod-only-fn" });
+  const reply = await result("vein_trigger_and_wait", { name, env: "preview", timeoutMs: 400 });
+  expect(reply).toMatchObject({ acknowledged: true, runs: [] });
+  if (registry.data[0].env === "prod") expect(reply.matchedFunctions).toBe(0);
+  else expect(reply.timedOut).toBe(true);
+});
