@@ -30,6 +30,8 @@ type JsonObject<T> = {
       Jsonify<Exclude<T[K], Omitted>>
 };
 
+type Flatten<T> = { [K in keyof T]: T[K] };
+
 export type Jsonify<T> = IsAny<T> extends true ? any
   : T extends string | number | boolean | null ? T
   : T extends Date ? string
@@ -38,7 +40,7 @@ export type Jsonify<T> = IsAny<T> extends true ? any
   : T extends { toJSON(): infer U } ? Jsonify<U>
   : T extends readonly unknown[]
     ? number extends T["length"] ? Jsonify<T[number]>[] : { -readonly [K in keyof T]: Jsonify<T[K]> }
-  : T extends object ? JsonObject<T>
+  : T extends object ? Flatten<JsonObject<T>>
   : T;
 
 export type StepReturn<T> = Jsonify<T>;
@@ -88,8 +90,10 @@ export interface FailureEventPayload<
       name: string;
       message: string;
       stack?: string;
+      cause?: import("./errors.js").SerializedError;
     };
     event: TEvent;
+    events?: TEvent[];
   };
   id?: string;
   ts?: number;
@@ -101,7 +105,6 @@ export interface FailureEventArgs<
   TEvent extends EventPayload = EventPayload,
 > {
   event: FailureEventPayload<TEvent>;
-  events: [FailureEventPayload<TEvent>, ...FailureEventPayload<TEvent>[]];
   error: Error;
 }
 
@@ -437,6 +440,8 @@ export type GetFunctionInput<
     >
   : BaseHandlerCtx<EventPayload>;
 
+type FunctionOutput<T> = [T] extends [never] ? null : T;
+
 export type GetFunctionOutput<TFn> = TFn extends InngestFunction<
   any,
   infer THandler,
@@ -445,7 +450,7 @@ export type GetFunctionOutput<TFn> = TFn extends InngestFunction<
   any,
   any
 >
-  ? Jsonify<Awaited<ReturnType<THandler>>>
+  ? FunctionOutput<Jsonify<Awaited<ReturnType<THandler>>>>
   : never;
 
 export type IncomingOp = Record<string, any>;

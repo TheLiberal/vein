@@ -1,3 +1,4 @@
+import { outsideHandler, withExecutingStep } from "./experimental.js";
 import { durationMs } from "./duration.js";
 import { copyInput } from "./callback-input.js";
 import { isRecord, wireEvents } from "./inputs.js";
@@ -6,6 +7,7 @@ import {
   NonRetriableError,
   describeError,
   replayedStepIds,
+  legacyDiagnostics,
   safeInstanceOf,
   readRetryAfter,
   isTerminalError,
@@ -170,6 +172,8 @@ export interface StepCodec {
 export const handlerFailureId = "__vein:handler";
 
 export interface StepTurnController {
+  readonly replaying: boolean;
+  readonly failures: Map<string, unknown>;
   setSteps(steps: Record<string, any>): void;
   setCodec(codec: StepCodec): void;
   step: StepTools;
@@ -259,10 +263,12 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     const opcodes = started ? await started : [pendingControl!];
     if (disposed) return;
     disposed = true;
-    resolveTurn(batchResult(opcodes));
+    resolveTurn(new StepInterrupt(opcodes));
   }
 
   function batchResult(opcodes: StepOpcode[], handlerError?: unknown) {
+    opcodes = opcodes.map(op => op.op === "StepError" && failures.has(op.id)
+      ? recordFailure(op.id, op.name, failures.get(op.id)) : op);
     // The engine commits successes before processing errors. User IDs cannot
     // collide with the reserved ID for a rejected handler.
     if (handlerError !== undefined) {
@@ -304,7 +310,11 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         value => () => resolve(value),
         error => () => reject(error)
       );
-      controlContinuations.push(() => { void outcome.then(complete => complete()); });
+      pendingReplays++;
+      controlContinuations.push(() => { void outcome.then(complete => {
+        pendingReplays--;
+        complete();
+      }); });
       scheduleFlush();
     });
   }
@@ -330,6 +340,14 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     if (deadlineMs !== undefined) retryDeadline = Math.max(retryDeadline ?? deadlineMs, deadlineMs);
     if (seconds && Number(seconds) > Number(retryAfter ?? 0)) retryAfter = seconds;
     return { op: "StepError", id, name, error };
+  }
+
+  // Keep raw errors private until every sibling settles and middleware
+  // has transformed the failures. Only batchResult builds wire diagnostics.
+  const failures = new Map<string, unknown>();
+  function stepFailure(id: string, name: string, error: unknown): StepOpcode {
+    failures.set(id, error ?? new Error("Step failed without an error"));
+    return { op: "StepError", id, name };
   }
 
   let fetchCount = 0;
@@ -403,7 +421,10 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   }
 
   let codec: StepCodec | undefined;
+  let remaining = 0;
+  let pendingReplays = 0;
   function unwrapMemoized(id: string): any {
+    remaining--;
     const entry = ctx.memoizedSteps[id];
     if (!validEnvelope(entry)) throw new NonRetriableError(`Invalid step envelope for ${id}`);
     if (Object.hasOwn(entry, "data")) return entry.data;
@@ -414,7 +435,12 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       throw new StepError(cause?.message ?? "Step failed", stepId, cause);
     }
     const { __veinAttempt, ...cause } = entry.error;
-    const failure = new StepError(entry.error.message, stepId, cause);
+    const failure = new StepError(stepId, cause);
+    // Retain the legacy timeout diagnostic for step.invoke callers.
+    if (failure.cause === undefined && cause.name === "TimeoutError") {
+      failure.cause = cause;
+      legacyDiagnostics.set(failure, cause);
+    }
     if (Number.isInteger(__veinAttempt)) {
       const group = decoding ? failedBatch : [];
       group.push(id);
@@ -448,7 +474,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
 
   function executeRun<T>(id: string, name: string, fn: () => unknown): Promise<T> {
     const execute = async () => {
-      const result = await activeStep.run(ctx, fn);
+      const result = await activeStep.run(ctx, () => withExecutingStep({ id, name }, () => Promise.resolve(fn())));
       return JSON.parse(JSON.stringify(result) ?? "null");
     };
     if (!managed) return execute();
@@ -457,7 +483,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         const serialized = await execute();
         return { op: "StepRun", id, name, data: codec ? await codec.encode(id, serialized) : serialized };
       } catch (err) {
-        return recordFailure(id, name, err);
+        return stepFailure(id, name, err);
       }
     });
     return neverResolve<T>();
@@ -584,10 +610,10 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       if (!managed) return send();
       enqueue(async () => {
         try {
-          const res = await send();
+          const res = await activeStep.run(ctx, send);
           return { op: "StepRun", id, name, data: codec ? await codec.encode(id, res) : res };
         } catch (err) {
-          return recordFailure(id, name, err);
+          return stepFailure(id, name, err);
         }
       });
       return neverResolve<{ ids: string[] }>();
@@ -677,11 +703,22 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
   };
 
   return {
+    get replaying() { return (remaining > 0 || pendingReplays > 0) && activeStep.getStore() !== ctx; },
+    failures,
     setSteps(steps) {
       if (!validStepMap(steps)) throw new NonRetriableError("Invalid step map");
+      remaining = Object.keys(steps).length;
       ctx.memoizedSteps = steps;
     },
-    setCodec(value) { codec = value; },
+    setCodec(value) {
+      // A codec may await transport I/O while the current batch is blocked
+      // on that same codec. It cannot schedule another durable operation.
+      codec = {
+        encode: (id, data) => outsideHandler(() => Promise.resolve(value.encode(id, data))),
+        decode: (id, data) => outsideHandler(() => Promise.resolve(value.decode(id, data))),
+        event: event => outsideHandler(() => Promise.resolve(value.event(event))),
+      };
+    },
     step: stepTools,
     turnInterrupt,
     get started() { return started; },

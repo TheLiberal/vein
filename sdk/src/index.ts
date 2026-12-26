@@ -5,6 +5,7 @@ export type { EncryptionMiddlewareOptions } from "./encryption.js";
 export { EventSchemas, fetch, Inngest } from "./client.js";
 export {
   internalEvents,
+  serializeError,
   NonRetriableError,
   RetryAfterError,
   StepError,
@@ -13,6 +14,7 @@ export {
 export type {
   NonRetriableErrorOptions,
   RetryAfterErrorOptions,
+  SerializedError,
   StepOpcode,
 } from "./errors.js";
 export { InngestFunction } from "./function.js";

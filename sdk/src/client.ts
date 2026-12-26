@@ -1,3 +1,4 @@
+import { _currentAsyncCtx, outsideHandler } from "./async-scope.js";
 import { wireEvents } from "./inputs.js";
 import { initializeMiddleware } from "./middleware.js";
 import { SDK_HEADER } from "./version.js";
@@ -121,13 +122,13 @@ export class Inngest<
     TFailureHandler extends (
       ctx: Omit<
         MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>,
-        "event" | "events"
+        keyof FailureEventArgs
       > &
         FailureEventArgs<TriggerEvent<TTrigger, TEvents>>
     ) => any = (
       ctx: Omit<
         MergeCtx<BaseHandlerCtx<TriggerEvent<TTrigger, TEvents>>, TResolvedCtx>,
-        "event" | "events"
+        keyof FailureEventArgs
       > &
         FailureEventArgs<TriggerEvent<TTrigger, TEvents>>
     ) => any,
@@ -159,13 +160,25 @@ export class Inngest<
   }
 
   public async send(
-    payload: EventPayload | EventPayload[]
+    payload: EventPayload | EventPayload[],
+    options?: { env?: string }
   ): Promise<{ ids: string[] }> {
-    return this.sendWithTransport(payload, this.fetchImpl);
+    return this.sendWithTransport(payload, this.fetchImpl, undefined, options?.env);
   }
 
   /** @internal Shared with the in-memory test transport. */
-  public async sendWithTransport(payload: EventPayload | EventPayload[], transport: typeof globalThis.fetch = this.fetchImpl, fn?: InngestFunction.Any) {
+  public async sendWithTransport(payload: EventPayload | EventPayload[], transport: typeof globalThis.fetch = this.fetchImpl, fn?: InngestFunction.Any, env = this.env) {
+    // Sending is a single transport operation. Hooks must not suspend the
+    // handler for a durable fetch after the event has already been accepted.
+    return outsideHandler(() => this.deliverEvents(payload, transport, fn, env));
+  }
+
+  private async deliverEvents(
+    payload: EventPayload | EventPayload[],
+    transport: typeof globalThis.fetch,
+    fn: InngestFunction.Any | undefined,
+    env: string | undefined
+  ) {
     let payloads = wireEvents(payload);
 
     // Run onSendEvent middleware hooks
@@ -198,7 +211,7 @@ export class Inngest<
       headers: {
         "Content-Type": "application/json",
         "X-Inngest-SDK": SDK_HEADER,
-        ...(this.env ? { "X-Inngest-Env": this.env } : {}),
+        ...(env ? { "X-Inngest-Env": env } : {}),
       },
       body: JSON.stringify(payloads),
     });
@@ -271,5 +284,7 @@ export namespace Inngest {
     TClient["createFunction"];
 }
 
-export const fetch: typeof globalThis.fetch = (...args) =>
-  globalThis.fetch(...args);
+export const fetch: typeof globalThis.fetch = (...args) => {
+  const scope = _currentAsyncCtx();
+  return scope?.inHandler && scope.step ? scope.step.fetch(...args) : globalThis.fetch(...args);
+};

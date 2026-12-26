@@ -36,16 +36,40 @@ export class RetryAfterError extends Error {
   }
 }
 
+export interface SerializedError {
+  name: string;
+  message: string;
+  stack?: string;
+  cause?: SerializedError;
+  failedStepIds?: string[];
+}
+
+type ErrorData = { message: string; name?: string; stack?: string; cause?: unknown };
+
+export function deserializeError(data: ErrorData, depth = 0): Error {
+  const err = new Error(data.message);
+  err.name = data.name || "Error";
+  err.stack = data.stack;
+  if (depth < 16 && data.cause !== undefined) {
+    const cause = data.cause;
+    err.cause = cause && typeof cause === "object" && "message" in cause && typeof cause.message === "string"
+      ? deserializeError(cause as ErrorData, depth + 1) : cause;
+  }
+  return err;
+}
+
 export class StepError extends Error {
   public readonly stepId?: string;
-  public readonly cause?: unknown;
 
-  constructor(message: string, stepId?: string, cause?: unknown) {
-    super(message);
-    this.name = "StepError";
-    this.stepId = stepId;
-    this.cause = cause;
-    Object.setPrototypeOf(this, new.target.prototype);
+  constructor(stepId: string, data: ErrorData);
+  constructor(message: string, stepId?: string, cause?: unknown);
+  constructor(first: string, second?: string | ErrorData, cause?: unknown) {
+    const data = typeof second === "object" && second ? deserializeError(second) : undefined;
+    super(data?.message ?? first);
+    this.name = data?.name ?? "StepError";
+    this.stepId = typeof second === "string" ? second : data ? first : undefined;
+    if (data) this.stack = data.stack;
+    this.cause = data ? data.cause : cause;
   }
 }
 
@@ -56,7 +80,7 @@ export interface StepOpcode {
   data?: unknown;
   opts?: Record<string, unknown>;
   replayError?: boolean;
-  error?: { name: string; message: string; stack?: string };
+  error?: SerializedError;
 }
 
 /**
@@ -89,9 +113,16 @@ export const internalEvents = {
 } as const;
 
 // Keep the storage ID private, including for repeated or escaped step names.
+export const legacyDiagnostics = new WeakMap<object, unknown>();
 export const replayedStepIds = new WeakMap<object, string[]>();
 
-export function describeError(value: unknown): { name: string; message: string; stack?: string; failedStepIds?: string[] } {
+export function serializeError(value: unknown): SerializedError {
+  return encodeError(value, new Set());
+}
+
+export const describeError = serializeError;
+
+function encodeError(value: unknown, seen: Set<unknown>): SerializedError {
   try {
     const err = value as { message?: unknown; name?: unknown; stack?: unknown } | null;
     // Validate the same values we serialize, even for stateful getters.
@@ -101,7 +132,13 @@ export function describeError(value: unknown): { name: string; message: string; 
     const name = typeof rawName === "string" && rawName ? rawName : "Error";
     const message = typeof rawMessage === "string" ? rawMessage : String(value);
     const failedStepIds = replayedStepIds.get(value as object);
-    return { name, message: message || name, stack: typeof stack === "string" ? stack : undefined,
+    let cause: SerializedError | undefined;
+    try {
+      seen.add(value);
+      const inner = (value as Error | null)?.cause;
+      if (inner !== undefined && inner !== legacyDiagnostics.get(value as object) && !seen.has(inner) && seen.size < 16) cause = encodeError(inner, seen);
+    } catch { /* A throwing cause getter must not hide the original error. */ }
+    return { name, ...(cause ? { cause } : {}), message: message || name, stack: typeof stack === "string" ? stack : undefined,
       ...(failedStepIds ? { failedStepIds } : {}) };
   } catch {
     return { name: "Error", message: "Unknown error" };

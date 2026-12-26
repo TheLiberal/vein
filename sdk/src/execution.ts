@@ -1,6 +1,6 @@
-import { internalEvents, safeInstanceOf, StepInterrupt } from "./errors.js";
-import { _setCurrentAsyncCtx } from "./experimental.js";
-import { initializeMiddleware } from "./middleware.js";
+import { deserializeError, internalEvents, safeInstanceOf, StepInterrupt } from "./errors.js";
+import { _currentAsyncCtx, _setCurrentAsyncCtx } from "./experimental.js";
+import { replayLogger, initializeMiddleware } from "./middleware.js";
 import type { InngestFunction } from "./function.js";
 import type { StepTurnController } from "./step.js";
 import type { EventPayload, FunctionRunHookArgs, MiddlewareRunHooks } from "./types.js";
@@ -21,21 +21,25 @@ export async function executeTurn(
   steps: Record<string, any>,
   controller: StepTurnController,
   reqArgs: readonly any[] = [],
-  appId = fn.client.id
+  appId = fn.client.id,
+  failureAlias = false
 ): Promise<{ interrupt?: StepInterrupt; result: { json?: string; error?: unknown } }> {
   const client = fn.client;
   let handler = fn.fn;
   const event = ctx.event;
-  if (event?.name === internalEvents.FunctionFailed && typeof fn.opts.onFailure === "function" &&
-      event.data?.function_id === fn.id(appId)) {
+  if (typeof fn.opts.onFailure === "function" && (failureAlias ||
+      (event?.name === internalEvents.FunctionFailed && [fn.id(), fn.id(appId)].includes(event.data?.function_id)))) {
     handler = fn.opts.onFailure;
-    const failure = event.data.error;
-    ctx.error = Object.assign(new Error(failure?.message ?? "Function failed"), {
-      name: failure?.name ?? "Error", stack: failure?.stack,
-    });
+    const failure = event.data?.error;
+    ctx.error = deserializeError({ ...failure, message: failure?.message ?? "Function failed" });
+    if (validEventBatch(event.data?.events) && event.data.events.length) ctx.events = event.data.events;
+    else if (typeof event.data?.event?.name === "string") ctx.events = [event.data.event];
   }
   // Keep direct reads of middleware fields live without adding cycles to ctx.
   const scope = Object.assign(Object.create(ctx), { app: client, execution: { ctx } });
+  // Only handler code can schedule durable I/O. Middleware may await its own
+  // transport before the turn starts or after the controller has closed.
+  const handlerScope = Object.assign(Object.create(scope), { inHandler: true });
   return _setCurrentAsyncCtx(scope, async () => {
     const hooks: MiddlewareRunHooks[] = [];
     // Cleanup is observational. A failed hook or logger must never replace
@@ -67,11 +71,13 @@ export async function executeTurn(
       }
       for (const hook of hooks) await hook.beforeMemoization?.();
       controller.setSteps(steps);
-      for (const hook of [...hooks].reverse()) await hook.afterMemoization?.();
+      const outputHooks = [...hooks].reverse();
+      for (const hook of outputHooks) await hook.afterMemoization?.();
+      ctx.logger = replayLogger(ctx.logger, () => Boolean(_currentAsyncCtx()?.inHandler && controller.replaying));
       for (const hook of hooks) await hook.beforeExecution?.();
       try {
         const outcome = await Promise.race([
-          Promise.resolve().then(() => handler(ctx)).then(data => ({ data })),
+          _setCurrentAsyncCtx(handlerScope, () => Promise.resolve().then(() => handler(ctx)).then(data => ({ data }))),
           controller.turnInterrupt,
         ]);
         if (outcome instanceof StepInterrupt) interrupt = outcome;
@@ -84,13 +90,22 @@ export async function executeTurn(
       controller.dispose();
       // An early return (including a caught parallel rejection) cannot
       // complete the run until started steps have been committed and replayed.
-      const started = !interrupt && controller.started ? await controller.started : undefined;
+      const started = await controller.started;
+      for (const hook of outputHooks) await cleanup("afterExecution", () => hook.afterExecution?.());
+      const failures = controller.failures;
+      for (const { id, name } of started ?? []) {
+        if (!failures.has(id)) continue;
+        for (const hook of outputHooks) {
+          await cleanup("transformOutput", async () => {
+            const output = await hook.transformOutput?.({ result: { error: failures.get(id) }, step: { id, name } });
+            if (output?.result?.error != null) failures.set(id, output.result.error);
+          });
+        }
+      }
       if (started && result.error === undefined) interrupt = controller.batchResult(started);
-      hooks.reverse();
-      for (const hook of hooks) await cleanup("afterExecution", () => hook.afterExecution?.());
       let json: string | undefined;
       if (!interrupt) {
-        for (const hook of hooks) {
+        for (const hook of outputHooks) {
           try {
             const output = await hook.transformOutput?.({ result });
             if (output?.result) result = { ...result, ...output.result };
@@ -106,11 +121,16 @@ export async function executeTurn(
         }
         // Encode handler failures only after redaction and retry transforms.
         if (started) interrupt = controller.batchResult(started, result.error);
-        if (!interrupt || result.error !== undefined) {
-          for (const hook of hooks) await cleanup("finished", () => hook.finished?.({ result: { ...result } }));
-        }
       }
-      for (const hook of hooks) await cleanup("beforeResponse", () => hook.beforeResponse?.());
+      // Completion can release shared resources. Wait for every sibling and
+      // report the first failure in commit order, once per turn.
+      const failed = interrupt?.opcodes.find(op => op.op === "StepError" && !op.replayError)
+        ?? interrupt?.opcodes.find(op => op.op === "StepError");
+      if (failed && result.error === undefined) result = { error: failures.get(failed.id) ?? failed.error };
+      if (!interrupt || result.error !== undefined) {
+        for (const hook of outputHooks) await cleanup("finished", () => hook.finished?.({ result: { ...result } }));
+      }
+      for (const hook of outputHooks) await cleanup("beforeResponse", () => hook.beforeResponse?.());
       return { interrupt, result: { json, error: result.error } };
     } catch (error) {
       return { result: { error: error ?? new Error("Turn failed without an error") } };

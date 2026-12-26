@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  fetch as durableFetch,
   Inngest,
   InngestMiddleware,
   NonRetriableError,
@@ -60,6 +61,8 @@ const multiStepFn = vein.createFunction(
   { id: "multi-step", name: "Multi Step Pipeline", retries: 1 },
   { event: "test/multi-step" },
   async ({ event, step, traceTag }) => {
+    const health = await durableFetch(VEIN_URL + "/v1/runs");
+    if (!health.ok) throw new Error("Durable fetch failed");
     const [data, error] = await Promise.all([
       step.run("data-object", async () => { await Bun.sleep(45); return { data: 123 }; }),
       step.run("error-object", () => ({ error: "none" })),
