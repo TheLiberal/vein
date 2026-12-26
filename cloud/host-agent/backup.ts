@@ -238,6 +238,7 @@ export async function restore(
   epoch: number,
   lineage: string,
   destination: string,
+  requireBoth = false,
 ) {
   for (const suffix of ["", "-wal", "-shm", "-journal"])
     if (await Bun.file(destination + suffix).exists())
@@ -245,6 +246,8 @@ export async function restore(
   const dir = await mkdtemp(destination + ".restore-");
   try {
     await stage(r2, vault, prefix(id, epoch), dir);
+    if (requireBoth && (await readdir(dir)).length !== 2)
+      throw Error("both histories required");
     const best = await choose(dir, id, lineage);
     await link(best.file, destination);
     return best.txid;

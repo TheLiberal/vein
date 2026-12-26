@@ -11,6 +11,7 @@ export type DB = {
 export async function local(): Promise<DB> {
   const db = new PGlite();
   await db.exec(await Bun.file(import.meta.dir + "/001.sql").text());
+  await db.exec(await Bun.file(import.meta.dir + "/002.sql").text());
   return {
     query: async (s, p) => (await db.query<Record<string, any>>(s, p)).rows,
     transaction: (fn) =>
@@ -19,8 +20,13 @@ export async function local(): Promise<DB> {
       ),
   };
 }
-export function catalog(url: string): DB {
-  const db = postgres(url, { ssl: "verify-full", prepare: false });
+export function catalog(url: string, voter = false): DB {
+  const db = postgres(url, {
+    ssl: "verify-full",
+    prepare: false,
+    connect_timeout: voter ? 1 : 5,
+    connection: { statement_timeout: voter ? 1200 : 20000 },
+  });
   const run =
     (sql: Pick<typeof db, "unsafe">): Query =>
     async (s, p) =>

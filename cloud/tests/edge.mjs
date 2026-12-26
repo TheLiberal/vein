@@ -3,6 +3,7 @@ import { sign, digest, sealEventKey } from "../route.ts";
 import assert from "node:assert/strict";
 const tenant = crypto.randomUUID(),
   secret = crypto.randomUUID(),
+  watermark = crypto.randomUUID(),
   key = await sealEventKey(tenant + "." + "a".repeat(64), secret);
 let offline = false,
   epoch = 1,
@@ -17,6 +18,7 @@ const mf = new Miniflare({
   bindings: {
     DIRECTORY: "https://dir.test",
     EDGE_TOKEN: secret,
+    WATERMARK_TOKEN: watermark,
     ROUTE_SECRET: secret,
   },
   outboundService: async (req) => {
@@ -48,10 +50,10 @@ const mf = new Miniflare({
     return new Response(null, { status: 200 });
   },
 });
-async function send(path, body) {
+async function send(path, body, auth = secret) {
   const res = await mf.dispatchFetch("https://api.test/" + path, {
     method: "POST",
-    headers: { authorization: "Bearer " + secret },
+    headers: { authorization: "Bearer " + auth },
     body: JSON.stringify(body),
   });
   await res.text();
@@ -93,6 +95,20 @@ try {
   );
   await wait(5);
   assert.equal(received.at(-1)[1], "after");
+  assert.equal(await send("watermark", { tenant, after: 3 }), 401);
+  assert.equal(await send("watermark", { tenant, after: 4 }, watermark), 400);
+  assert.equal(await send("watermark", { tenant, after: 3 }, watermark), 200);
+  const status = await (
+    await mf.dispatchFetch("https://api.test/status", {
+      method: "POST",
+      headers: { authorization: "Bearer " + secret },
+      body: JSON.stringify({ tenant }),
+    })
+  ).json();
+  assert.equal(status.watermark, 3);
+  assert.equal(status.pruned, 0);
+  assert.equal(status.groups.find((r) => r.delivered === -1).total, 1);
+  assert.deepEqual(status.alarms, { backlog: false, storage: false });
   offline = true;
   await new Promise((resolve) => setTimeout(resolve, 2600));
   assert.equal(await send(path, [{ id: "outage", name: "created" }]), 202);

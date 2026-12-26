@@ -1,3 +1,5 @@
+import { fleet } from "./dr";
+import { failover } from "../host-agent/failover";
 import { S3Client } from "@aws-sdk/client-s3";
 import { vaultWriter } from "../host-agent/vault";
 import { createHash } from "node:crypto";
@@ -7,9 +9,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { prefix, mirror, restore } from "../host-agent/backup";
 test("Litestream S3 replica to vault and back", async () => {
+  const f = await fleet();
   const root = await mkdtemp(tmpdir() + "/vein-s3-"),
-    id = crypto.randomUUID(),
-    lineage = crypto.randomUUID(),
+    id = f.target.id,
+    lineage = f.target.lineage,
     path = prefix(id, 1);
   const engine = process.env.VEIN_DR_ENGINE;
   let active = 1;
@@ -57,6 +60,18 @@ test("Litestream S3 replica to vault and back", async () => {
             req.headers.get("x-vein-cell-epoch") === String(active) ? 200 : 503,
           headers: { "X-Vein-Cell-Epoch": String(active) },
         });
+      if (
+        bucket === "replica" &&
+        req.method === "PUT" &&
+        (!req.headers
+          .get("authorization")
+          ?.includes(f.keys.AWS_ACCESS_KEY_ID) ||
+          req.headers.get("x-amz-security-token") !==
+            f.keys.AWS_SESSION_TOKEN ||
+          !name.startsWith(path) ||
+          !f.adapter.keys.has(f.keys.AWS_ACCESS_KEY_ID))
+      )
+        return new Response(null, { status: 403 });
       const key = bucket + "/" + name;
       if (url.searchParams.has("list-type") || !name) {
         const pre = url.searchParams.get("prefix") ?? "";
@@ -135,10 +150,12 @@ test("Litestream S3 replica to vault and back", async () => {
       env: {
         PATH: process.env.PATH,
         DB_PATH: root + "/input.db",
-        AWS_ACCESS_KEY_ID: accessKeyId,
-        AWS_SECRET_ACCESS_KEY: secretAccessKey,
+        AWS_ACCESS_KEY_ID: f.keys.AWS_ACCESS_KEY_ID,
+        AWS_SECRET_ACCESS_KEY: f.keys.AWS_SECRET_ACCESS_KEY,
+        AWS_SESSION_TOKEN: f.keys.AWS_SESSION_TOKEN,
         R2_ENDPOINT: endpoint,
         R2_BUCKET: "replica",
+        REPLICA_REGION: "auto",
         EPOCH_PREFIX: path.slice(0, -1),
       },
     },
@@ -163,6 +180,8 @@ test("Litestream S3 replica to vault and back", async () => {
       await Promise.race([primary.exited, Bun.sleep(5000)]);
       expect(primary.exitCode).not.toBeNull();
     }
+    p.kill();
+    await p.exited;
     const writer = vaultWriter(
       "vault",
       new S3Client({
@@ -175,14 +194,136 @@ test("Litestream S3 replica to vault and back", async () => {
     expect(
       await mirror(client("replica"), writer, path, checkpoint),
     ).toBeTrue();
+    await f.expire();
+    const file = root + "/out.db";
+    let attempt = 0;
+    const recover = async () => {
+      const dest = attempt++ === 0 ? file : file + ".retry";
+      const tx = await restore(
+        client("replica"),
+        client("vault"),
+        id,
+        1,
+        lineage,
+        dest,
+        true,
+      );
+      if (dest !== file)
+        expect(await Bun.file(dest).bytes()).toEqual(
+          await Bun.file(file).bytes(),
+        );
+      return tx;
+    };
+    let promoted = false,
+      replacement: Awaited<ReturnType<typeof start>> | undefined;
+    const calls: string[] = [];
+    const call = async (route: string, b: any) => {
+      calls.push(route);
+      switch (route) {
+        case "/plan":
+          return promoted
+            ? {
+                epoch: 2,
+                host: "ohio",
+                active: true,
+                ready: true,
+                sha: await import("../host-agent/backup").then((m) =>
+                  m.hash(file),
+                ),
+                after: 0,
+              }
+            : {
+                epoch: 1,
+                version: 1,
+                host: "iad",
+                active: false,
+                reservation: "captured",
+              };
+        case "/retire":
+          return (await f.retire(b)).json();
+        case "/status":
+          return { pruned: 0, high: 0 };
+        case "/staged":
+          return f.service.staged(id, 1, "ohio", lineage, b.sha);
+        case "/attest":
+          return f.service.attest(id, 1, "ohio", b.sha, b.txid, b.after);
+        case "/promote": {
+          const epoch = await f.service.promote(
+            id,
+            1,
+            "ohio",
+            1,
+            b.sha,
+            b.txid,
+          );
+          promoted = true;
+          const session = crypto.randomUUID();
+          await f.service.heartbeat(id, "ohio", 2, session, true);
+          const keys = await f.grant(f.standby, 2, session);
+          expect(keys.prefix).toBe(prefix(id, 2));
+          if (engine) replacement = await start(2, file);
+          return { epoch };
+        }
+        case "/replay":
+          if (engine) expect((await push(2)).ok).toBeTrue();
+          return {};
+        case "/direct-replay":
+          return {};
+        default:
+          throw Error(route);
+      }
+    };
+    expect(
+      (await failover(f.target, file, false, call, recover)).dryRun,
+    ).toBeTrue();
+    expect(calls).toEqual(["/plan"]);
+    await expect(
+      failover(
+        f.target,
+        file,
+        true,
+        async (path, b) => {
+          if (path === "/promote") throw Error("before promotion");
+          return call(path, b);
+        },
+        recover,
+      ),
+    ).rejects.toThrow("before promotion");
+    await expect(
+      failover(
+        f.target,
+        file,
+        true,
+        async (path, b) => {
+          if (path === "/replay") throw Error("interrupted");
+          return call(path, b);
+        },
+        recover,
+      ),
+    ).rejects.toThrow("interrupted");
     const restored = await restore(
-      client("replica"),
+      null,
       client("vault"),
       id,
       1,
       lineage,
-      root + "/out.db",
+      root + "/independent.db",
     );
+    await failover(f.target, file, true, call, async () => {
+      throw Error("must resume");
+    });
+    expect(calls.filter((r) => r === "/promote")).toHaveLength(1);
+    expect(calls.slice(-2)).toEqual(["/replay", "/direct-replay"]);
+    expect(f.adapter.keys.has(f.keys.AWS_ACCESS_KEY_ID)).toBeFalse();
+    if (replacement) {
+      try {
+        expect((await push(1)).ok).toBeFalse();
+      } finally {
+        replacement.kill();
+        await replacement.exited;
+      }
+    }
+    f.db.close();
     expect(
       await restore(null, client("vault"), id, 1, lineage, root + "/vault.db"),
     ).toBe(restored);
@@ -195,14 +336,6 @@ test("Litestream S3 replica to vault and back", async () => {
         out.query("select id from events where id='epoch-1'").values(),
       ).toEqual([["epoch-1"]]);
       out.close();
-      const replacement = await start(2, root + "/vault.db");
-      try {
-        expect((await push(1)).ok).toBeFalse();
-        expect((await push(2)).ok).toBeTrue();
-      } finally {
-        replacement.kill();
-        await replacement.exited;
-      }
     }
   } finally {
     if (primary && primary.exitCode === null) primary.kill();

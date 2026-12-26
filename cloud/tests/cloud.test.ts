@@ -272,7 +272,7 @@ test("Ohio fallback journals before dispatch, stops on journal failure", async (
     };
     const response = await ingest(req(), client, lookup, send);
     expect(response.status).toBe(200);
-    expect(calls).toEqual(["write", "send"]);
+    expect(calls).toEqual(["write", "send", "write"]);
     await expect(
       ingest(
         req(),
@@ -285,7 +285,7 @@ test("Ohio fallback journals before dispatch, stops on journal failure", async (
         send,
       ),
     ).rejects.toThrow("offline");
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
   } finally {
     if (initial === undefined) delete process.env.ROUTE_SECRET;
     else process.env.ROUTE_SECRET = initial;

@@ -198,8 +198,12 @@ resource "aws_lb_listener" "direct" {
 resource "aws_dynamodb_table" "journal" {
   name         = "vein-cloud-journal"
   billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "tenant"
-  range_key    = "id"
+  ttl {
+    attribute_name = "expires"
+    enabled        = true
+  }
+  hash_key  = "tenant"
+  range_key = "id"
   attribute {
     name = "tenant"
     type = "S"
@@ -219,7 +223,7 @@ resource "aws_iam_role" "gateway" {
 resource "aws_iam_role_policy" "journal" {
   name   = "vein-cloud-journal"
   role   = aws_iam_role.gateway.id
-  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:Query"], Resource = aws_dynamodb_table.journal.arn }] })
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"], Resource = aws_dynamodb_table.journal.arn }] })
 }
 resource "aws_iam_instance_profile" "gateway" {
   name = "vein-cloud-gateway"

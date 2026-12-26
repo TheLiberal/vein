@@ -1,3 +1,4 @@
+import type { LeaseStore } from "./quorum";
 import { createHmac } from "node:crypto";
 import type { DB, Query } from "./db";
 import { cellToken, digest, sign, sealEventKey } from "../route";
@@ -16,6 +17,7 @@ export class Service {
     readonly hosts: Record<string, string>,
     readonly slots = 254,
     readonly simulate = false,
+    readonly quorum?: LeaseStore,
   ) {
     requireThat(
       root.length >= 32 && signer.length >= 32 && root !== signer && hosts.iad,
@@ -114,6 +116,7 @@ export class Service {
           ).length
         )
           return;
+        await this.quorum?.seal(id, 1);
         await q("update tenants set reservation='released' where id=$1", [id]);
         await q("delete from cell_placement where tenant=$1", [id]);
         await q("insert into billing_ledger values($1,$2,2900)", [
@@ -207,7 +210,7 @@ export class Service {
   }
   async locked(q: Query, id: string, renewal = false) {
     const [r] = await q(
-      `select p.epoch,e.host,t.credential_version version from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 for update of ${renewal ? "p" : "t,p"}`,
+      `select p.epoch,e.host,t.credential_version version,(t.reservation='held' and t.reserved_at<clock_timestamp()-interval '15 minutes') timed_out from tenants t join cell_placement p on t.id=p.tenant join epochs e using(tenant,epoch) where t.id=$1 for update of ${renewal ? "p" : "t,p"}`,
       [id],
     );
     requireThat(r, 404);
@@ -227,6 +230,7 @@ export class Service {
           )
         ).length,
       );
+      await this.quorum?.seal(id, epoch);
       await q(
         "insert into recovery(tenant,epoch,destination) values($1,$2,$3) on conflict do nothing",
         [id, epoch, destination],
@@ -263,11 +267,64 @@ export class Service {
       ).length,
     );
   }
-  async promote(id: string, epoch: number, host: string, version: number) {
+  async attest(
+    id: string,
+    epoch: number,
+    host: string,
+    sha: string,
+    txid: string,
+    after: number,
+  ) {
+    requireThat(
+      typeof sha === "string" &&
+        /^[a-f0-9]{64}$/.test(sha) &&
+        typeof txid === "string" &&
+        /^[a-f0-9]{16}$/.test(txid) &&
+        Number.isSafeInteger(after) &&
+        after >= 0,
+    );
+    requireThat(
+      (
+        await this.db.query(
+          "update recovery set verified_digest=$4,restored_txid=$5,replay_after=$6 where tenant=$1 and epoch=$2 and destination=$3 and staged_digest=$4 and (verified_digest is null or (restored_txid=$5 and replay_after=$6)) returning tenant",
+          [id, epoch, host, sha, txid, after],
+        )
+      ).length,
+    );
+  }
+  async promote(
+    id: string,
+    epoch: number,
+    host: string,
+    version: number,
+    sha?: string,
+    txid?: string,
+  ) {
     requireThat(Object.hasOwn(this.hosts, host), 400);
     return this.db.transaction(async (q) => {
       const r = await this.locked(q, id);
       requireThat(epoch === r.epoch && version === r.version);
+      const [floor] = await q(
+        "select verified_txid from cell_placement where tenant=$1",
+        [id],
+      );
+      if (floor.verified_txid)
+        requireThat(
+          typeof txid === "string" &&
+            /^[a-f0-9]{16}$/.test(txid) &&
+            txid >= floor.verified_txid,
+        );
+      if (this.quorum)
+        requireThat(
+          typeof sha === "string" &&
+            (
+              await q(
+                "select 1 from recovery where tenant=$1 and epoch=$2 and staged_digest=$3 and verified_digest=$3 and restored_txid=$4",
+                [id, epoch, sha, txid],
+              )
+            ).length,
+        );
+
       requireThat(
         !(
           await q(
@@ -286,7 +343,7 @@ export class Service {
       );
       await q("insert into epochs values($1,$2,$3)", [id, epoch + 1, host]);
       await q(
-        "update cell_placement set epoch=$2,backup_at=null where tenant=$1",
+        "update cell_placement set epoch=$2,backup_at=null,verified_txid=null where tenant=$1",
         [id, epoch + 1],
       );
       await q(
@@ -296,17 +353,26 @@ export class Service {
       return epoch + 1;
     });
   }
+  async bootstrap(id: string, session: string, host: string) {
+    const rows = await this.db.query(
+      `insert into bootstraps(tenant,session) select l.tenant,l.session from leases l join epochs e using(tenant,epoch) join cell_placement p using(tenant,epoch) where l.tenant=$1 and l.session=$2 and l.epoch=1 and not l.ready and l.expires>clock_timestamp() and e.host=$3 on conflict(tenant) do update set session=excluded.session where bootstraps.session=excluded.session returning tenant`,
+      [id, session, host],
+    );
+    requireThat(rows.length);
+  }
   async heartbeat(
     id: string,
     host: string,
     epoch: number,
     session: string,
     ready = false,
+    pending?: string,
   ) {
-    requireThat(isId(session), 400);
+    requireThat(isId(session) && (pending === undefined || isId(pending)), 400);
+    const proof = pending ? await digest(pending) : null;
     return this.db.transaction(async (q) => {
       const r = await this.locked(q, id, true);
-      requireThat(r.host === host && r.epoch === epoch);
+      requireThat(r.host === host && r.epoch === epoch && !r.timed_out);
       requireThat(
         !(
           await q("select 1 from recovery where tenant=$1 and epoch=$2", [
@@ -316,13 +382,19 @@ export class Service {
         ).length,
       );
       const [lease] = await q(
-        `insert into leases values($1,$2,$3,clock_timestamp()+interval '15 seconds')
- on conflict(tenant) do update set epoch=excluded.epoch,session=excluded.session,expires=excluded.expires
- where leases.epoch<excluded.epoch or (leases.session=excluded.session and leases.expires>clock_timestamp())
- returning epoch`,
-        [id, epoch, session],
+        `insert into leases(tenant,epoch,session,expires,pending_digest) values($1,$2,$3,clock_timestamp()+interval '15 seconds',$5)
+ on conflict(tenant) do update set epoch=excluded.epoch,session=excluded.session,expires=excluded.expires,pending_digest=case when leases.epoch=excluded.epoch then leases.pending_digest else excluded.pending_digest end,ready=case when leases.epoch=excluded.epoch then leases.ready else false end
+ where leases.epoch<excluded.epoch or (leases.session=excluded.session and (leases.expires>clock_timestamp() or $4))
+ returning epoch,ready,pending_digest`,
+        [id, epoch, session, !!this.quorum, proof],
       );
       requireThat(lease);
+      // A lost ready response is ambiguous. Only an unconsumed local
+      // launch proof may retry before the supervisor admits traffic.
+      const retry = proof !== null && lease.pending_digest === proof;
+      requireThat(!this.quorum || !lease.ready || ready || retry);
+      await this.quorum?.claim(id, epoch, host, session, !lease.ready || retry);
+      if (ready) await q("update leases set ready=true where tenant=$1", [id]);
       if (ready)
         await q(
           "update tenants set reservation='captured' where id=$1 and reservation='held'",

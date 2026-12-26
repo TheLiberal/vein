@@ -1,10 +1,18 @@
 import { receipt } from "./receipts";
 import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
-import { mkdir, chown } from "node:fs/promises";
+import {
+  mkdir,
+  chown,
+  writeFile,
+  unlink,
+  readFile,
+  link,
+  rm,
+} from "node:fs/promises";
 import { prefix, inspect, hash } from "./backup";
 import { digest } from "../route";
-import { uuid } from "../control-plane/service";
+import { uuid, isId } from "../control-plane/service";
 export class Lease {
   deadline = 0;
   constructor(private now = () => performance.now()) {}
@@ -22,8 +30,20 @@ const env = (k: string) => {
   if (!v) throw Error("missing " + k);
   return v;
 };
+export async function renewAcross(
+  origins: string[],
+  call: (origin: string) => Promise<any>,
+) {
+  return Promise.any(origins.map(call));
+}
 async function rpc(path: string, body: object) {
-  const origin = new URL(env("DIRECTORY"));
+  const origins = [env("DIRECTORY")];
+  if (path === "renew" && process.env.RENEW_DIRECTORY)
+    origins.push(env("RENEW_DIRECTORY"));
+  return renewAcross(origins, (url) => authority(url, path, body));
+}
+async function authority(url: string, path: string, body: object) {
+  const origin = new URL(url);
   if (origin.protocol !== "https:") throw Error();
   const r = await fetch(new URL("/" + path, origin), {
     method: "POST",
@@ -42,6 +62,7 @@ type Cell = {
   id: string;
   epoch: number;
   slot: number;
+  serving: boolean;
   lease: Lease;
   event: string;
   admin: string;
@@ -50,24 +71,67 @@ type Cell = {
   file: string;
 };
 const cells = new Map<string, Cell>();
-async function credentials(path: string) {
+export async function credentials(
+  id: string,
+  epoch: number,
+  session: string,
+  request: typeof fetch = fetch,
+) {
+  const path = prefix(id, epoch);
   if (!process.env.GRANT_URL) return JSON.parse(env("REPLICAS"))[path];
   const url = new URL(env("GRANT_URL"));
   if (url.protocol !== "https:") throw Error();
-  const res = await fetch(url, {
+  const res = await request(url, {
     method: "POST",
     headers: {
       authorization: "Bearer " + env("GRANT_TOKEN"),
       "content-type": "application/json",
     },
-    body: JSON.stringify({ prefix: path }),
+    body: JSON.stringify({ id, epoch, session }),
     redirect: "error",
     signal: AbortSignal.timeout(2500),
   });
   if (!res.ok) throw Error();
   const grant = (await res.json()) as any;
-  if (grant.prefix !== path) throw Error();
+  if (
+    grant.prefix !== path ||
+    !grant.AWS_ACCESS_KEY_ID ||
+    !grant.AWS_SECRET_ACCESS_KEY ||
+    !grant.AWS_SESSION_TOKEN ||
+    !Number.isSafeInteger(grant.expires) ||
+    grant.expires < Date.now() + 60000
+  )
+    throw Error();
   return grant;
+}
+export async function stopReplica(proc: Bun.Subprocess) {
+  proc.kill();
+  const timer = setTimeout(() => proc.kill("SIGKILL"), 2000);
+  try {
+    await proc.exited;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+export async function initialize(
+  file: string,
+  id: string,
+  lineage: string,
+  pending: string,
+) {
+  const temp = pending + ".init-" + uuid();
+  try {
+    const db = new Database(temp, { create: true });
+    try {
+      db.run("create table cloud_identity(tenant text,lineage text)");
+      db.run("insert into cloud_identity values(?,?)", [id, lineage]);
+    } finally {
+      db.close();
+    }
+    await link(temp, file);
+  } finally {
+    await rm(temp, { force: true });
+  }
 }
 async function run(
   id: string,
@@ -79,19 +143,50 @@ async function run(
   const path = prefix(id, epoch);
   const dir = "/var/lib/vein-cloud/" + path;
   const file = dir + "vein.db";
-  const replicaEnv = await credentials(path);
-  if (!replicaEnv?.AWS_ACCESS_KEY_ID || !replicaEnv.AWS_SECRET_ACCESS_KEY)
-    throw Error("missing epoch credentials");
   if (epoch > 1 && !(await Bun.file(file).exists()))
     throw Error("restore required");
-  if (epoch > 1 && (await hash(file)) !== stagedDigest)
-    throw Error("staged database changed");
-  const session = uuid(),
+
+  const pending = "/var/lib/vein-cloud/.claim-" + id + "-" + epoch;
+  const temp = pending + "." + uuid();
+  try {
+    await writeFile(temp, uuid() + " " + uuid(), {
+      flag: "wx",
+      mode: 0o600,
+      flush: true,
+    });
+    await link(temp, pending);
+  } catch (e: any) {
+    if (e.code !== "EEXIST") throw e;
+  } finally {
+    await rm(temp, { force: true });
+  }
+  const [session, proof] = (await readFile(pending, "utf8")).split(" "),
     lease = new Lease();
+  if (!isId(session) || !isId(proof)) throw Error("bad pending session");
+  const retry = pending + ".retry";
+  const fingerprint = async () =>
+    Promise.all(
+      ["", "-shm", "-wal", "-journal"].map(async (suffix) =>
+        (await Bun.file(file + suffix).exists()) ? hash(file + suffix) : null,
+      ),
+    );
+  if (epoch > 1) {
+    const expected = (await Bun.file(retry).exists())
+      ? await readFile(retry, "utf8")
+      : JSON.stringify([session, stagedDigest, null, null, null]);
+    if (expected !== JSON.stringify([session, ...(await fingerprint())]))
+      throw Error("staged database changed");
+  }
   let ready = false;
   const heartbeat = async () => {
     const sent = performance.now();
-    const grant = await rpc("heartbeat", { id, epoch, session, ready });
+    const grant = await rpc("heartbeat", {
+      id,
+      epoch,
+      session,
+      ready,
+      pending: proof,
+    });
     if (!Number.isSafeInteger(grant.version) || grant.epoch !== epoch)
       throw Error("bad grant");
     lease.renew(sent);
@@ -101,16 +196,35 @@ async function run(
     return grant;
   };
   const grant = await heartbeat();
-  acquired();
+
+  let replicaEnv: {
+    AWS_ACCESS_KEY_ID: string;
+    AWS_SECRET_ACCESS_KEY: string;
+    AWS_SESSION_TOKEN?: string;
+    expires: number;
+  };
+  for (;;) {
+    try {
+      replicaEnv = await credentials(id, epoch, session);
+      break;
+    } catch {
+      if (!lease.active()) throw Error("grant lease expired");
+      await Bun.sleep(500);
+      try {
+        await heartbeat();
+      } catch {
+        if (!lease.active()) throw Error("fenced");
+      }
+    }
+  }
+  if (!replicaEnv?.AWS_ACCESS_KEY_ID || !replicaEnv.AWS_SECRET_ACCESS_KEY)
+    throw Error("missing epoch credentials");
   const uid = 60000 + slot;
   await mkdir(dir, { recursive: true, mode: 0o700 });
   if (!(await Bun.file(file).exists())) {
     if (epoch !== 1) throw Error("restore required");
     await rpc("bootstrap", { id, session });
-    const db = new Database(file, { create: true });
-    db.run("create table cloud_identity(tenant text,lineage text)");
-    db.run("insert into cloud_identity values(?,?)", [id, grant.lineage]);
-    db.close();
+    await initialize(file, id, grant.lineage, pending);
   }
   inspect(file, id, grant.lineage);
   await chown(dir, uid, uid);
@@ -128,23 +242,31 @@ async function run(
     VEIN_OUTBOUND_PROXY: gateway + ":9090",
   };
   const latest = await heartbeat();
-  const replica = Bun.spawn(
-    ["litestream", "replicate", "-config", import.meta.dir + "/litestream.yml"],
-    {
-      env: {
-        PATH: process.env.PATH,
-        AWS_ACCESS_KEY_ID: replicaEnv.AWS_ACCESS_KEY_ID,
-        AWS_SECRET_ACCESS_KEY: replicaEnv.AWS_SECRET_ACCESS_KEY,
-        AWS_SESSION_TOKEN: replicaEnv.AWS_SESSION_TOKEN,
-        DB_PATH: file,
-        EPOCH_PREFIX: path.slice(0, -1),
-        R2_BUCKET: env("R2_BUCKET"),
-        R2_ENDPOINT: env("R2_ENDPOINT"),
+  const replicate = () =>
+    Bun.spawn(
+      [
+        "litestream",
+        "replicate",
+        "-config",
+        import.meta.dir + "/litestream.yml",
+      ],
+      {
+        env: {
+          PATH: process.env.PATH,
+          AWS_ACCESS_KEY_ID: replicaEnv.AWS_ACCESS_KEY_ID,
+          AWS_SECRET_ACCESS_KEY: replicaEnv.AWS_SECRET_ACCESS_KEY,
+          AWS_SESSION_TOKEN: replicaEnv.AWS_SESSION_TOKEN,
+          DB_PATH: file,
+          EPOCH_PREFIX: path.slice(0, -1),
+          R2_BUCKET: env("R2_BUCKET"),
+          REPLICA_REGION: process.env.REPLICA_REGION ?? "auto",
+          R2_ENDPOINT: env("R2_ENDPOINT"),
+        },
+        stdout: "ignore",
+        stderr: "ignore",
       },
-      stdout: "ignore",
-      stderr: "ignore",
-    },
-  );
+    );
+  let replica = replicate();
   cells.set(id, {
     id,
     epoch,
@@ -154,6 +276,7 @@ async function run(
     admin: grant.admin,
     ingress: grant.ingress,
     version: latest.version,
+    serving: false,
     file,
   });
   const unit = "vein-cloud-" + id + "-" + epoch;
@@ -200,13 +323,25 @@ async function run(
         stderr: "ignore",
       },
     );
+    let rotating: Promise<void> | undefined;
+    let rotationFailed = false;
+    let retryAt = 0;
+    let captured = false;
+    let refresh: Promise<any> | undefined;
+    let next: any;
     while (
       lease.active() &&
       child.exitCode === null &&
-      replica.exitCode === null
+      child.signalCode === null &&
+      !rotationFailed &&
+      (rotating || (replica.exitCode === null && replica.signalCode === null))
     ) {
       await Bun.sleep(2000);
-      if (!lease.active()) break;
+      if (
+        !lease.active() ||
+        (process.env.GRANT_URL && Date.now() >= replicaEnv.expires - 15000)
+      )
+        break;
       try {
         if (!ready) {
           const health = await fetch(
@@ -215,19 +350,76 @@ async function run(
           );
           ready = health.ok;
         }
-        await heartbeat();
+        if (!captured) {
+          await heartbeat();
+          if (ready) {
+            await unlink(pending);
+            captured = true;
+            acquired();
+            cells.get(id)!.serving = true;
+            await rm(retry, { force: true });
+          }
+        } else {
+          const sent = performance.now();
+          const result = await rpc("renew", { id, epoch, session });
+          if (result.epoch !== epoch) throw Error();
+          lease.renew(sent);
+        }
+        if (
+          process.env.GRANT_URL &&
+          Date.now() > replicaEnv.expires - 450000 &&
+          Date.now() > retryAt &&
+          !refresh &&
+          !next &&
+          !rotating
+        ) {
+          refresh = credentials(id, epoch, session)
+            .then((g) => {
+              next = g;
+            })
+            .catch(() => {
+              console.error("Grant refresh failed", id, epoch);
+              retryAt = Date.now() + 5000 + Math.random() * 5000;
+            })
+            .finally(() => {
+              refresh = undefined;
+            });
+        }
+        if (next && !rotating) {
+          const old = replica;
+          rotating = stopReplica(old)
+            .then(() => {
+              if (!lease.active() || cells.get(id)?.lease !== lease) return;
+              replicaEnv = next;
+              next = undefined;
+              replica = replicate();
+            })
+            .catch(() => {
+              rotationFailed = true;
+            })
+            .finally(() => {
+              rotating = undefined;
+            });
+        }
       } catch {
         /* Local lease expires independently. */
       }
     }
   } finally {
     cells.delete(id);
-    replica.kill();
+    const stopped = stopReplica(replica);
     await Bun.spawn(["systemctl", "stop", unit], {
       stdout: "ignore",
       stderr: "ignore",
     }).exited;
-    await replica.exited;
+    await stopped;
+    if (epoch > 1 && (await Bun.file(pending).exists())) {
+      await writeFile(
+        retry,
+        JSON.stringify([session, ...(await fingerprint())]),
+        { mode: 0o600, flush: true },
+      );
+    }
   }
 }
 function leaseStillHeld(cell: Cell) {
@@ -274,6 +466,7 @@ if (import.meta.main && process.argv[2] === "stage") {
         return new Response(null, {
           headers: { "X-Vein-Cell-Epoch": String(epoch) },
         });
+      if (!cell.serving) return new Response(null, { status: 503 });
       const sync = path === "/sync/" + id;
       if (
         req.method !== "POST" ||
@@ -292,13 +485,23 @@ if (import.meta.main && process.argv[2] === "stage") {
       )
         return new Response(null, { status: 412 });
       const seq = Number(req.headers.get("x-vein-journal-seq"));
+      const previous = Number(
+        req.headers.get("x-vein-journal-previous") ?? seq - 1,
+      );
       const raw = new TextDecoder().decode(data);
       const eventId = sync ? "" : JSON.parse(raw).id;
       const bodyHash = await digest(raw);
       if (!sync) {
         if (!eventId || typeof eventId !== "string")
           return new Response(null, { status: 400 });
-        const seen = receipt(cell.file, eventId, bodyHash, seq);
+        const seen = receipt(
+          cell.file,
+          eventId,
+          bodyHash,
+          seq,
+          false,
+          previous,
+        );
         if (seen !== "pending")
           return new Response(null, {
             status: seen === "conflict" ? 422 : 200,
@@ -320,7 +523,7 @@ if (import.meta.main && process.argv[2] === "stage") {
         },
       );
       if (!sync && r.ok && leaseStillHeld(cell))
-        receipt(cell.file, eventId, bodyHash, seq, true);
+        receipt(cell.file, eventId, bodyHash, seq, true, previous);
       return new Response(null, { status: r.status });
     },
   });
@@ -328,7 +531,15 @@ if (import.meta.main && process.argv[2] === "stage") {
     started = new Set<string>();
   for (;;) {
     const assignments = await rpc("assignments", {}).catch(() => []);
-    for (const { tenant, epoch, staged_digest } of assignments) {
+    for (const {
+      tenant,
+      epoch,
+      staged_digest,
+      credential_version,
+    } of assignments) {
+      const current = cells.get(tenant);
+      if (current?.epoch === epoch && current)
+        current.version = Math.max(current.version, credential_version);
       const key = prefix(tenant, epoch);
       if (
         started.has(key) ||
