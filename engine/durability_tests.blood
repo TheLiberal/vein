@@ -153,13 +153,14 @@ test "event arrival at or after the wait deadline cannot beat the timer tick" {
             let st = Store.open_memory()?
             defer Store.close(move st)
             let _ = st.register_app(TEST_APP, 1000)?
-            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(START_EVENT)?, 1000)?
+            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"start","v":"v1","data":{}}"#)?, 1000)?
             let runs = st.claim_due_runs(1000, 1)?
             assert runs.len() == 1
             let run = runs[0].clone()
+            assert run.event_json.contains(r#""v":"v1""#)
             assert st.wait_for_event_with_steps(run.id, run.claim_gen, "{}", "wait", "go", "", 1100, 1010)?
             // Sender timestamps do not control the deadline.
-            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","ts":1020,"data":{"ok":true}}"#)?, arrival)?
+            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","v":"v2","ts":1020,"data":{"ok":true}}"#)?, arrival)?
             if arrival >= 1100 {
                 assert st.claim_due_runs(arrival, 1)?.len() == 0
             }
@@ -168,6 +169,7 @@ test "event arrival at or after the wait deadline cannot beat the timer tick" {
             assert resumed.len() == 1 && resumed[0].id == run.id
             let steps = resumed[0].steps_json.clone()
             if arrival < 1100 {
+                assert steps.contains(r#""v":"v2""#)
                 assert steps.contains(r#""ok":true"#)
             } else {
                 assert steps == r#"{"wait":{"data":null}}"#

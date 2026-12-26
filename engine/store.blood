@@ -1428,8 +1428,9 @@ priv fn Store.route_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
         return ev_id
     }
 
+    let version_json = match ev_val.get_view("v") { .Some(v) => { let version = v.to_owned(); ",\"v\":$version" }, .None => "" }
     // Construct canonical event JSON (ensuring id and ts are present)
-    let canonical = "{\"id\":${json_quote(ev_id.clone())},\"name\":${json_quote(ev_name.clone())},\"data\":$data_json,\"user\":$user_json,\"ts\":$ev_ts}"
+    let canonical = "{\"id\":${json_quote(ev_id.clone())},\"name\":${json_quote(ev_name.clone())},\"data\":$data_json,\"user\":$user_json$version_json,\"ts\":$ev_ts}"
     let canonical_val = try { std.json.decode<std.json.Value>(canonical.clone())? } catch { _ => ev_val.clone() }
 
     let ins_p: Vec<bsqlite.OwnedVal> = [
