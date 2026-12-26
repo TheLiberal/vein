@@ -4,7 +4,7 @@ import { gateway } from "../edge-gateway/connect";
 import worker, { bounded } from "../edge-gateway/worker";
 import { sessionRequest, sockets } from "../host-agent/agent";
 
-async function fixture() {
+async function fixture(payload?: string) {
   const env = {
     DIRECTORY: "https://control.test",
     EDGE_TOKEN: crypto.randomUUID(),
@@ -53,7 +53,7 @@ async function fixture() {
       ].filter((row) => row.id > Number(url.searchParams.get("after")));
       return Response.json(
         url.pathname.endsWith("/poll")
-          ? { runs: [{ runId: "job" }] }
+          ? { runs: [{ runId: "job", payload }] }
           : url.pathname.includes("messages")
             ? { messages }
             : { ok: true },
@@ -121,6 +121,7 @@ async function fixture() {
   }
   return {
     cell,
+    agentOrigin: agent.url.origin,
     route,
     calls,
     send,
@@ -231,8 +232,35 @@ test("SSE filters mixed pages, supports Last-Event-ID and closes on revocation",
   f.cell.version++;
   expect((await reader.read()).done).toBeTrue();
 });
-test("worker WebSocket round trip and reconnect on lease handoff", async () => {
+test("host tolerates bounded clock skew and cancels SSE during polling", async () => {
   using f = await fixture();
+  const subscribe = (ttl: number) =>
+    fetch(f.agentOrigin + "/realtime/subscribe/" + f.tenant, {
+      headers: {
+        authorization: "Bearer " + f.cell.ingress,
+        "x-vein-cell-epoch": "1",
+        "x-vein-credential-version": "1",
+        "x-vein-subscription": JSON.stringify({
+          tenant: f.tenant,
+          epoch: 1,
+          version: 1,
+          env: "prod",
+          after: 0,
+          channel: "orders",
+          topics: ["update"],
+          expires: Date.now() + ttl,
+        }),
+      },
+    });
+  expect((await subscribe(-1)).status).toBe(403);
+  expect((await subscribe(70000)).status).toBe(403);
+  const stream = await subscribe(62000);
+  expect(stream.status).toBe(200);
+  await stream.body!.cancel();
+  expect((await subscribe(-1)).status).toBe(403);
+});
+test("worker WebSocket stays open after a large poll and reconnects on lease handoff", async () => {
+  using f = await fixture("x".repeat(256 * 1024));
   expect(
     (
       await f.send("/v1/connect", undefined, undefined, {
@@ -247,7 +275,13 @@ test("worker WebSocket round trip and reconnect on lease handoff", async () => {
     ws.onmessage = (e) => resolve(String(e.data));
     ws.onerror = reject;
   });
-  expect(JSON.parse(message).body.runs[0].runId).toBe("job");
+  expect(JSON.parse(message).body.runs[0].payload.length).toBe(256 * 1024);
+  const ack = await new Promise<string>((resolve, reject) => {
+    ws.onmessage = (e) => resolve(String(e.data));
+    ws.onclose = () => reject(Error("socket closed before ack"));
+    ws.send(JSON.stringify({ op: "ack", body: { runId: "job" } }));
+  });
+  expect(JSON.parse(ack).status).toBe(200);
   f.release();
   expect(
     await new Promise<number>(

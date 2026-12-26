@@ -500,7 +500,7 @@ export const sockets: Bun.WebSocketHandler<Session> = {
         () => ws.readyState === 1 && active(),
         call,
         (row) => {
-          if (ws.send(JSON.stringify(row)) <= 0) throw Error();
+          if (ws.send(JSON.stringify(row)) === 0) throw Error();
         },
       ).then(close, close);
   },
@@ -532,7 +532,7 @@ export const sockets: Bun.WebSocketHandler<Session> = {
       if (
         ws.send(
           JSON.stringify({ op, status: response.status, body: result }),
-        ) <= 0
+        ) === 0
       )
         ws.close(1013);
     } catch {
@@ -592,7 +592,9 @@ export async function sessionRequest(
       value.env !== env ||
       !Number.isSafeInteger(value.after) ||
       value.after < 0 ||
-      !(value.expires > Date.now() && value.expires <= Date.now() + 60000)
+      // Allow 5s of positive edge clock skew without extending signed expiry.
+      !Number.isSafeInteger(value.expires) ||
+      !(value.expires > Date.now() && value.expires <= Date.now() + 65000)
     )
       return fail(403);
     grant = { ...value, ...scope(value) };
@@ -643,6 +645,11 @@ export async function sessionRequest(
   if (grant) {
     const subscription = grant;
     let cancelled = false;
+    let heartbeat: ReturnType<typeof setInterval>;
+    const cancel = () => {
+      cancelled = true;
+      clearInterval(heartbeat);
+    };
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>(
       {
@@ -652,19 +659,20 @@ export async function sessionRequest(
             controller.enqueue(encoder.encode(s));
           };
           send("retry: 1000\n\n");
-          const heartbeat = setInterval(() => {
+          const finish = () => {
             if (cancelled) return;
+            cancel();
+            if (controller.desiredSize !== null) controller.close();
+          };
+          heartbeat = setInterval(() => {
+            if (cancelled) return;
+            if (!active()) return finish();
             try {
-              if (active()) send(": keepalive\n\n");
+              send(": keepalive\n\n");
             } catch {
-              cancelled = true;
-              controller.close();
+              finish();
             }
           }, 10000);
-          const finish = () => {
-            clearInterval(heartbeat);
-            if (!cancelled) controller.close();
-          };
           void streamMessages(
             subscription,
             subscription.after,
@@ -674,9 +682,7 @@ export async function sessionRequest(
               send("id: " + row.id + "\ndata: " + JSON.stringify(row) + "\n\n"),
           ).then(finish, finish);
         },
-        cancel() {
-          cancelled = true;
-        },
+        cancel,
       },
       { highWaterMark: 1048576, size: (chunk) => chunk?.byteLength ?? 0 },
     );
