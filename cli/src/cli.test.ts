@@ -711,7 +711,7 @@ test("function resource and tool page a large registry and filter before slicing
 test("send forwards env only as a header and apps expose either SDK spelling", async () => {
   const server = Bun.serve({ port: 0, async fetch(req) {
     if (req.method === "POST") return Response.json({ header: req.headers.get("x-inngest-env"), body: await req.json() });
-    return Response.json({ data: [{ sdkVersion: "a" }, { sdk: "b" }] });
+    return Response.json({ data: [{ sdk: "", sdkVersion: "a" }, { sdk: "b", sdkVersion: "" }] });
   } });
   try {
     const url = server.url.href;
@@ -728,8 +728,8 @@ test("trigger checks the full registry in the target environment and waits for d
   const server = Bun.serve({ port: 0, fetch(req) {
     if (req.method === "POST") return Response.json({ ids: ["ev"] });
     if (req.url.endsWith("/functions")) return Response.json({ data: [
-      ...Array(100).fill({ env: "prod", triggers: [{ event: "other" }] }),
-      { env: "preview", triggers: [{ event: "go" }] },
+      ...Array(100).fill({ id: "other", env: "prod", triggers: [{ event: "other" }] }),
+      { id: "go", env: "preview", triggers: [{ event: "go" }] },
     ] });
     if (req.url.endsWith("/runs/r")) return Response.json({ id: "r", status: "COMPLETED" });
     const ready = req.url.includes("eventId=") && ++polls === 3;
@@ -813,5 +813,30 @@ test("function pages break ID ties across environments even if re-sync reverses 
     const first = await result("vein_list_functions", { limit: 1 }, server.url.href);
     const last = await result("vein_list_functions", { cursor: first.nextCursor }, server.url.href);
     expect([first.data[0].env, last.data[0].env]).toEqual(["preview", "prod"]);
+  } finally { server.stop(true); }
+});
+
+test("registry reads follow opaque engine cursors and reject incomplete or cyclic responses", async () => {
+  let next: string | null = null;
+  let malformed = false;
+  const server = Bun.serve({ port: 0, fetch(req) {
+    const url = new globalThis.URL(req.url);
+    if (url.pathname === "/v1/apps") return Response.json(malformed ? { data: [null] } : {});
+    if (url.searchParams.get("cursor") === "a + b") {
+      return Response.json({ data: malformed ? [null] : [{ id: "last" }], nextCursor: next });
+    }
+    return Response.json({ data: [{ id: "first" }], nextCursor: "a + b" });
+  } });
+  try {
+    const url = server.url.href;
+    expect((await result("vein_list_functions", { search: "last" }, url)).data).toEqual([{ id: "last" }]);
+    next = "a + b";
+    for (malformed of [false, true]) {
+      for (const name of ["vein_list_functions", "vein_list_apps"]) {
+        const response = await call(name, {}, url);
+        expect(response?.result.isError).toBe(true);
+        expect(response?.result.content[0].text).toContain("Invalid");
+      }
+    }
   } finally { server.stop(true); }
 });

@@ -524,9 +524,13 @@ export async function handleMcpRequest(
         }
         case "vein_list_apps": {
           const apps = await apiJson(`${api}/v1/apps`);
-          result = { ...apps, data: apps.data.map((app: Record<string, unknown>) => ({
-            ...app, sdk: app.sdk ?? app.sdkVersion, sdkVersion: app.sdkVersion ?? app.sdk,
-          })) };
+          if (!Array.isArray(apps?.data)) throw new Error("Invalid app registry");
+          result = { ...apps, data: apps.data.map((app: Record<string, unknown>) => {
+            if (!app || typeof app !== "object" || Array.isArray(app)) throw new Error("Invalid app registration");
+            const sdk = typeof app.sdk === "string" && app.sdk.trim() ? app.sdk : undefined;
+            const version = typeof app.sdkVersion === "string" && app.sdkVersion.trim() ? app.sdkVersion : undefined;
+            return { ...app, sdk: sdk ?? version ?? app.sdk, sdkVersion: version ?? sdk ?? app.sdkVersion };
+          }) };
           break;
         }
         case "vein_list_functions":
@@ -602,6 +606,12 @@ export async function handleMcpRequest(
           result = {
             runId: run.id ?? args.runId,
             functionId: run.functionId,
+            env: run.env,
+            stepTelemetry: run.stepTelemetry,
+            parentRunId: run.parentRunId,
+            childRunIds: run.childRunIds,
+            isFailureHandler: run.isFailureHandler,
+            runKind: run.runKind,
             status: run.status,
             attempt: run.attempt,
             maxAttempts: run.maxAttempts,

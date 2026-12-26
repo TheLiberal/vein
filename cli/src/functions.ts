@@ -1,4 +1,4 @@
-import { apiJson } from "./http.js";
+import { apiJson, queryString } from "./http.js";
 
 type Registration = {
   id: string;
@@ -10,11 +10,23 @@ type Registration = {
 };
 
 export async function registry(api: string, signal?: AbortSignal): Promise<Registration[]> {
-  const result = await apiJson(api + "/v1/functions", { signal });
-  if (!Array.isArray(result?.data) || result.nextCursor != null) {
-    throw new Error("Expected a complete function registry");
+  const rows: Registration[] = [];
+  const seen = new Set<string>();
+  let url = api + "/v1/functions";
+  while (true) {
+    const result = await apiJson(url, { signal });
+    if (!Array.isArray(result?.data) || result.data.some((f: Registration) => typeof f?.id !== "string")) {
+      throw new Error("Invalid function registry");
+    }
+    for (const row of result.data) rows.push(row);
+    const cursor = result.nextCursor;
+    if (cursor === null || (cursor === undefined && !seen.size)) return rows;
+    if (typeof cursor !== "string" || !cursor || seen.has(cursor) || seen.size >= 1000) {
+      throw new Error("Invalid or excessive function registry pagination");
+    }
+    seen.add(cursor);
+    url = api + "/v1/functions?" + queryString({ limit: 100, cursor });
   }
-  return result.data;
 }
 
 // The engine returns the full registry in ID order. Offsets apply after filtering.
@@ -29,7 +41,7 @@ export async function functionPage(api: string, options: {
   }
   const q = search.toLowerCase();
   const functions = (await registry(api, signal)).filter(f =>
-    !q || f.id.toLowerCase().includes(q) || f.name?.toLowerCase().includes(q));
+    !q || f.id.toLowerCase().includes(q) || (typeof f.name === "string" && f.name.toLowerCase().includes(q)));
   // The engine orders by ID only. Break ties across environments after a re-sync.
   const compare = (a = "", b = "") => a < b ? -1 : a > b ? 1 : 0;
   functions.sort((a, b) => compare(a.id, b.id) || compare(a.env, b.env) || compare(a.appId, b.appId));
@@ -51,7 +63,7 @@ export async function functionPage(api: string, options: {
 export async function noMatchingTrigger(api: string, name: string, env: string, signal: AbortSignal) {
   // Older engines omit env. Treat unknown registrations as potential matches.
   const functions = await registry(api, signal);
-  return functions.every(f => (f.env && f.env !== env) ||
+  return functions.every(f => (typeof f.env === "string" && f.env !== "" && f.env !== env) ||
     (Array.isArray(f.triggers) && f.triggers.every(t =>
       typeof t?.event === "string" ? t.event !== name : typeof t?.cron === "string")));
 }

@@ -24,7 +24,7 @@ const REPO = "TheLiberal/vein";
 const DEFAULT_URL = process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
 
 function metadata(row: object): string {
-  const fields = ["env", "throttle", "rateLimit", "batchEvents", "singleton", "idempotency", "cancelOn",
+  const fields = ["env", "concurrency", "debounce", "throttle", "rateLimit", "batchEvents", "singleton", "idempotency", "cancelOn",
     "priority", "timeouts", "hasOnFailure", "stepTelemetry", "parentRunId", "childRunIds", "isFailureHandler", "runKind"];
   return Object.entries(row).filter(([key, value]) => fields.includes(key) && value != null)
     .map(([key, value]) => `  ${key}=${JSON.stringify(value)}`).join("");
@@ -108,7 +108,7 @@ function printHelp() {
     vein status [--url URL]                         Show engine health & run metrics
     vein sync <appUrl> [--url URL]                  Pull-sync an app endpoint
     vein send <eventName> [jsonData] [--id ID] [--env ENV]  Emit an event
-    vein functions [--limit N] [--cursor ID]        List functions, optionally paged
+    vein functions [--limit N] [--cursor OFFSET]        List functions, optionally paged
     vein runs [--status STATUS] [--fn ID]           List recent runs
     vein inspect <runId>                            Show full step trace for a run
     vein replay <runId | --failed [--fn ID]>        Replay a run or bulk-replay DLQ
@@ -200,6 +200,15 @@ async function main() {
     print(await post("/api/v1/apps/sync", { url: positional() }));
     return;
   }
+  if (cmd === "send" || cmd === "functions") {
+    const flags = cmd === "send" ? ["--url", "--id", "--env"] : ["--url", "--limit", "--cursor"];
+    const start = cmd === "functions" ? 1 : args[2]?.startsWith("--") ? 2 : 3;
+    for (let i = start; i < args.length; i += 2) {
+      const flag = args[i]!;
+      if (!flags.includes(flag)) throw new Error(`Unexpected argument for vein ${cmd}: ${flag}`);
+      getFlag(args, flag);
+    }
+  }
   if (cmd === "send") {
     const data = args[2] && !args[2].startsWith("--") ? JSON.parse(args[2]) : {};
     const key = process.env.VEIN_EVENT_KEY || process.env.INNGEST_EVENT_KEY || "cli";
@@ -212,6 +221,7 @@ async function main() {
   }
   if (cmd === "functions") {
     const limit = getFlag(args, "--limit");
+    if (limit && !/^[1-9][0-9]*$/.test(limit)) throw new Error("Invalid limit");
     const cursor = getFlag(args, "--cursor");
     const res = limit || cursor
       ? await functionPage(baseUrl, { limit: Number(limit ?? 25), cursor })

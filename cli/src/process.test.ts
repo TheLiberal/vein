@@ -118,3 +118,15 @@ test("send passes the requested branch environment to ingest", async () => {
     expect(await proc.exited).toBe(0);
   } finally { server.stop(true); }
 });
+
+test("send and functions reject unknown flags before HTTP", async () => {
+  let hits = 0;
+  const server = Bun.serve({ port: 0, fetch() { hits++; return Response.json({ data: [] }); } });
+  try {
+    for (const args of [["send", "go", "--evn", "preview"], ["functions", "--compact"], ["functions", "--limit", "1e1"]]) {
+      const proc = Bun.spawn([...cli, ...args, "--url", server.url.href], { stderr: "pipe" });
+      expect(await proc.exited).toBe(1);
+    }
+    expect(hits).toBe(0);
+  } finally { server.stop(true); }
+});
