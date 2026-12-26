@@ -22,7 +22,11 @@ Or install `vein-sdk` directly and keep all your existing `import { Inngest } fr
 vein dev --port 8288 --app http://localhost:3000/api/inngest
 
 # Production (single 7 MB binary, zero external DB)
-vein start --port 8288 --db /var/lib/vein/vein.db --signing-key "$INNGEST_SIGNING_KEY"
+# Load these secrets from your deployment environment.
+export VEIN_SIGNING_KEY="${INNGEST_SIGNING_KEY:?Set the signing key}"
+export VEIN_EVENT_KEY="${INNGEST_EVENT_KEY:?Set the event key}"
+export VEIN_ADMIN_TOKEN="${VEIN_ADMIN_TOKEN:?Set a separate admin bearer token}"
+vein start --port 8288 --db /var/lib/vein/vein.db
 ```
 
 ## Step 3: Point Your App at Vein

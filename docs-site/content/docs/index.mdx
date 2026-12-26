@@ -1,6 +1,6 @@
 ---
 title: Introduction & Why Vein
-description: Zero-GC durable execution written in Blood — a 100% drop-in replacement for Inngest with an O(1)-type TypeScript SDK, single 7 MB native binary, and 14-tool MCP server.
+description: Zero-GC durable execution written in Blood — a 100% drop-in replacement for Inngest with an O(1)-type TypeScript SDK, single 7 MB native binary, and 19-tool MCP server.
 ---
 
 **Vein** is an open-source, MIT-licensed durable execution engine written in [Blood](https://blood-lang.org) and paired with a zero-dependency TypeScript SDK (`@vein-dev/sdk`) and CLI (`@vein-dev/cli`). It is a **100% drop-in replacement for Inngest v3.x** that compiles to a single **~7 MB native binary** with **zero garbage collector**, embedded pure-Blood SQLite 3 WAL (`bsqlite`), and **no Postgres, Redis, or Kubernetes required**.
@@ -9,7 +9,7 @@ description: Zero-GC durable execution written in Blood — a 100% drop-in repla
   <Card title="Quickstart (Zero Blood Install)" href="/docs/quickstart" description="Run your first multi-step durable workflow locally in under 60 seconds using @vein-dev/sdk and @vein-dev/cli." />
   <Card title="60-Second Migration from Inngest" href="/docs/migration-from-inngest" description="Swap one line in package.json and keep every createFunction, step.*, middleware, and serve() handler untouched." />
   <Card title="Self-Hosting & One-Click Deploys" href="/docs/self-hosting/deploy" description="Deploy on Render, Fly.io, Coolify, Docker Compose, Kubernetes, or a $4/mo Hetzner VPS with auto-HTTPS and R2 WAL backups." />
-  <Card title="CLI & 14-Tool MCP Server" href="/docs/cli-and-mcp" description="Give Claude Code, Cursor, Codex, and Antigravity live control over step traces, event emission, and DLQ replays." />
+  <Card title="CLI & 19-Tool MCP Server" href="/docs/cli-and-mcp" description="Give Claude Code, Cursor, Codex, and Antigravity live control over step traces, event emission, and DLQ replays." />
 </Cards>
 
 ## Why Teams Switch to Vein
@@ -24,7 +24,7 @@ Traditional durable execution platforms force an uncomfortable trade-off: either
 | **TypeScript `tsc` Overhead (620 fns)** | 814,900 type instantiations (92.5 MB RAM) | **294,506 instantiations (-63.9%)**, **1.88x faster** |
 | **Crash Durability** | External DB WAL | Embedded SQLite WAL + Group Commit + `synchronous=FULL` (**15/15 `kill -9` chaos pass**) |
 | **Dead-Letter Queue & Operations** | Manual retries / paid add-ons | Built-in dark Inspector UI, `vein replay --failed`, `vein cancel --fn`, stale-lease recovery |
-| **AI Agent Control** | External scripts | Native **14-tool MCP server** (`vein mcp`) + 3 live JSON resources |
+| **AI Agent Control** | External scripts | Native **19-tool MCP server** (`vein mcp`) + 3 live JSON resources |
 
 ## Complete Drop-In Inngest Parity
 
@@ -68,6 +68,6 @@ Your App (Next.js / Express / Hono / Bun / Connect Worker)
 |---|---|
 | `engine/` | Pure-Blood durable execution engine (`main.blood`, `store.blood`, `executor.blood`, `expr.blood`, `duration.blood`, `ui.blood`) |
 | `sdk/` | `@vein-dev/sdk` — zero-dependency TypeScript SDK with O(1) flat middleware types |
-| `cli/` | `@vein-dev/cli` — `vein` CLI with SHA-256 auto-binary download and 14-tool `vein mcp` stdio server |
+| `cli/` | `@vein-dev/cli` — `vein` CLI with SHA-256 auto-binary download and 19-tool `vein mcp` stdio server |
 | `deploy/` | Production manifests for Fly.io, Docker Compose, Coolify/Dokploy, DigitalOcean, Kubernetes, Litestream, and Ubuntu/Debian VPS |
 | `examples/` | 3 runnable showcase apps (`ai-research-pipeline`, `human-in-the-loop-approvals`, `webhook-fanout-engine`) |

@@ -21,6 +21,11 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
+if [ "$OS-$ARCH" = "darwin-x86_64" ]; then
+  echo "No prebuilt Vein binary for Intel macOS (darwin-x64). Build from source." >&2
+  exit 1
+fi
+
 if [ -n "${VEIN_VERSION:-}" ]; then
   TAG="v${VEIN_VERSION#v}"
 else
