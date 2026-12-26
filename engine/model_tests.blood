@@ -240,7 +240,7 @@ priv enum DeliveryAction { Deliver, Promote, Start, Retry, Complete, Fail, Cance
 
 priv struct DeliveryModel {
     resurrect: Option<RunStatus> = .None,
-    skip_epoch: bool = false,
+    skip_epoch: Option<DeliveryAction> = .None,
     skip_dedup: bool = false,
 }
 
@@ -262,22 +262,20 @@ impl verify.Model<DeliveryState, DeliveryAction> for DeliveryModel {
 
     fn step(m: Self, s: DeliveryState, a: DeliveryAction) -> Option<DeliveryState> {
         let n = s
+        let worker_write = a == .Retry || a == .Complete || a == .Fail || a == .Cancel
+        if worker_write && s.writer != s.epoch && m.skip_epoch != .Some(a) { return .Some(s) }
         match a {
             .Deliver => { if s.runs == 0 || m.skip_dedup { n.runs = s.runs + 1 } }
             .Promote => { n.epoch = 2 }
-            .Start => { n.status = .Running; n.writer = s.epoch }
+            .Start => { n.status = .Running; n.writer = s.epoch; n.commit_epoch = 0 }
             .Retry => {
                 if !terminal(s.status) || m.resurrect == .Some(s.status) { n.status = .Queued }
             }
-            .Complete => {
-                if m.skip_epoch || s.writer == s.epoch {
-                    n.status = .Completed
-                    n.commit_epoch = s.epoch
-                }
-            }
+            .Complete => { n.status = .Completed }
             .Fail => { n.status = .Failed }
             .Cancel => { n.status = .Cancelled }
         }
+        if worker_write && n.status != s.status { n.commit_epoch = s.epoch }
         if terminal(n.status) {
             n.outcome = .Some(n.status)
         }
@@ -288,7 +286,7 @@ impl verify.Model<DeliveryState, DeliveryAction> for DeliveryModel {
         if s.runs > 1 {
             broken.push(verify.FailureId.invariant("dedup", .Custom("duplicate run")))
         }
-        if s.status == .Completed && s.writer != s.commit_epoch {
+        if s.commit_epoch != 0 && s.writer != s.commit_epoch {
             broken.push(verify.FailureId.invariant("epoch", .Custom("former owner committed")))
         }
         if s.outcome is .Some(status) {
@@ -304,10 +302,41 @@ test "delivery idempotency, cell ownership and terminal mutation witnesses" {
     assert spec.explore(.{}).is_exhausted()
     let duplicate = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { skip_dedup: true })
     verify.breaks("skip event deduplication", duplicate.try_explore(.{}).verdict, op: .Some("dedup")).assert_caught()
-    let stale = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { skip_epoch: true })
-    verify.breaks("ignore VEIN_CELL_EPOCH", stale.try_explore(.{}).verdict, op: .Some("epoch")).assert_caught()
+    for action in [DeliveryAction.Complete, DeliveryAction.Fail, DeliveryAction.Retry, DeliveryAction.Cancel] {
+        let stale = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { skip_epoch: .Some(action) })
+        verify.breaks("ignore VEIN_CELL_EPOCH on $action", stale.try_explore(.{}).verdict, op: .Some("epoch")).assert_caught()
+    }
     for status in [RunStatus.Completed, RunStatus.Failed, RunStatus.Cancelled] {
         let retry = verify.spec<DeliveryModel, DeliveryState, DeliveryAction>(DeliveryModel { resurrect: .Some(status) })
         verify.breaks("resurrect ${status.to_db_str()}", retry.try_explore(.{}).verdict, op: .Some("terminal")).assert_caught()
+    }
+}
+
+// Exercise the delivery model's shortest terminal traces against real SQL.
+// Completed and failed runs still have the original claim generation.
+test "terminal runs reject delayed retries and duplicate delivery in SQLite" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty } {
+        std.sim.TapeCtrl.seed(72)
+        for status in [RunStatus.Completed, RunStatus.Failed, RunStatus.Cancelled] {
+            let st = Store.open_memory()?
+            defer Store.close(move st)
+            let _ = st.register_app(TEST_APP, 1000)?
+            let event = std.json.decode<std.json.Value>(r#"{"id":"same","name":"start","data":{}}"#)?
+            let _ = st.ingest_single_event(event.clone(), 1000)?
+            let runs = st.claim_due_runs(2000, 1)?
+            assert runs.len() == 1
+            let run = runs[0].clone()
+            if status == .Completed {
+                assert st.complete_run(run.id, run.claim_gen, "true", 3000)?
+            } else if status == .Failed {
+                assert st.retry_or_fail_run(run.clone(), "failed", true, 0, 3000)?
+            } else {
+                assert st.cancel_run(run.id, 3000)? == 1
+            }
+            assert !st.retry_or_fail_run(run, "late", false, 1, 4000)?
+            let _ = st.ingest_single_event(event, 5000)?
+            let rows = st.db.query_params("SELECT status FROM runs", [])?
+            assert rows.rows.len() == 1 && cell_str(rows, 0, 0) == status.to_db_str()
+        }
     }
 }
