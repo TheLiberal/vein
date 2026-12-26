@@ -2,6 +2,8 @@ import { SDK_HEADER, SDK_VERSION } from "./version.js";
 import type { Inngest } from "./client.js";
 import {
   describeError,
+  StepError,
+  safeInstanceOf,
   readRetryAfter,
   retryHeader,
   isTerminalError,
@@ -364,6 +366,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       typeof body.ctx?.replay_count === "number" ? body.ctx.replay_count : undefined;
     const stepTurn = createStepTurn({
       memoizedSteps,
+      finalAttempt: attempt + 1 >= maxAttempts,
       sendEvents: (payloads) => fn.client.sendWithTransport(payloads, undefined, fn),
       appId: client.id,
       runId,
@@ -395,7 +398,13 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       if (interrupt.noRetry) {
         headers["X-Inngest-No-Retry"] = "true";
       }
-      return Response.json(interrupt.opcodes, { status: 206, headers });
+      // After a successful retry, the next durable step gets its own budget.
+      // The engine ignores this flag if any sibling still needs a retry.
+      const ops = interrupt.opcodes.map(op => {
+        if (op.replayError) return { ...op, error: { ...op.error, __veinAttempt: attempt } };
+        return attempt > 0 && op.op === "StepRun" ? { ...op, resetAttempt: true } : op;
+      });
+      return Response.json(ops, { status: 206, headers });
     }
 
     if (resultBox.error !== undefined) {
@@ -408,6 +417,9 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       let status = 500;
       if (isTerminalError(err)) {
         status = 400;
+        headers["X-Inngest-No-Retry"] = "true";
+      } else if (safeInstanceOf(err, StepError)) {
+        // An uncaught replay error is already exhausted. Preserve HTTP 500.
         headers["X-Inngest-No-Retry"] = "true";
       } else {
         const { seconds, deadlineMs } = readRetryAfter(err, payload.name);

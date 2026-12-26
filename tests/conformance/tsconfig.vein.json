@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": { "inngest": ["./node_modules/@vein-dev/sdk/dist/index.d.ts"] }
+  }
+}

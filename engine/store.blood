@@ -242,10 +242,22 @@ priv fn Store.wake_waiting_parent(
 priv fn Store.finish_cancellations(mut s: Store, ts_now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = s.db.exec("DELETE FROM event_waiters WHERE NOT EXISTS (SELECT 1 FROM runs WHERE runs.id = event_waiters.run_id AND status = 'WAITING')")?
     let ep: Vec<bsqlite.OwnedVal> = []
-    let children = s.db.query_params("SELECT id, parent_run_id, parent_step_id FROM runs WHERE status = 'CANCELLED' AND parent_run_id > ''", ep.view_of())?
+    let children = s.db.query_params("SELECT id, parent_run_id, parent_step_id, fn_id, event_json, invoke_finished_event FROM runs WHERE status = 'CANCELLED' AND parent_run_id > ''", ep.view_of())?
     for i in 0..children.rows.len() {
-        s.wake_waiting_parent(cell_str(children, i, 0), cell_str(children, i, 1), cell_str(children, i, 2),
-            "{\"error\":{\"name\":\"CancelledError\",\"message\":\"Invoked child run was cancelled\"}}", ts_now)?
+        if cell_i64(children, i, 5) == 0 {
+            s.wake_waiting_parent(cell_str(children, i, 0), cell_str(children, i, 1), cell_str(children, i, 2),
+                r#"{"error":{"name":"CancelledError","message":"Invoked child run was cancelled"}}"#, ts_now)?
+            continue
+        }
+        // A cancelled invocation resolves with the finished event in Inngest v3.
+        // wake_waiting_parent still gives an expired invoke deadline precedence.
+        let child = cell_str(children, i, 0)
+        let fn_id = cell_str(children, i, 3)
+        let event = cell_str(children, i, 4)
+        let data = "{\"_inngest\":{\"status\":\"Cancelled\"},\"function_id\":${json_quote(fn_id)},\"run_id\":${json_quote(child)},\"event\":$event,\"events\":[$event]}"
+        let finished = "{\"name\":\"inngest/function.finished\",\"ts\":$ts_now,\"data\":$data}"
+        s.wake_waiting_parent(child, cell_str(children, i, 1), cell_str(children, i, 2),
+            "{\"data\":$finished}", ts_now)?
     }
     if children.rows.len() > 0 {
         let _ = s.db.exec("UPDATE runs SET parent_run_id = '', parent_step_id = '' WHERE status = 'CANCELLED' AND parent_run_id > ''")?
@@ -547,6 +559,7 @@ CREATE TABLE IF NOT EXISTS run_claims (
     let old_token = false
     let old_time = false
     let has_invoke_deadline = false
+    let has_finished_event = false
     let has_child = false
     let has_replay_count = false
     let has_claimed_at = false
@@ -559,6 +572,7 @@ CREATE TABLE IF NOT EXISTS run_claims (
         let col_name = cell_str(runs_ti, i, 1)
         if col_name == "lease_token" { old_token = true }
         if col_name == "leased_at_ms" { old_time = true }
+        if col_name == "invoke_finished_event" { has_finished_event = true }
         if col_name == "invoke_deadline_ms" { has_invoke_deadline = true }
         if col_name == "waiting_child_id" { has_child = true }
         if col_name == "replay_count" { has_replay_count = true }
@@ -574,6 +588,7 @@ CREATE TABLE IF NOT EXISTS run_claims (
         let _ = db.exec("ALTER TABLE runs ADD COLUMN waiting_child_id TEXT NOT NULL DEFAULT '';")?
         let _ = db.exec("UPDATE runs SET waiting_child_id = COALESCE((SELECT c.id FROM runs c WHERE c.parent_run_id = runs.id AND c.status NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY c.created_at_ms DESC LIMIT 1), '') WHERE status = 'WAITING' AND id NOT IN (SELECT run_id FROM event_waiters)")?
     }
+    if !has_finished_event { let _ = db.exec("ALTER TABLE runs ADD COLUMN invoke_finished_event INTEGER NOT NULL DEFAULT 0;")? }
     if !has_invoke_deadline { let _ = db.exec("ALTER TABLE runs ADD COLUMN invoke_deadline_ms INTEGER NOT NULL DEFAULT 0;")? }
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_invoke_deadline ON runs(invoke_deadline_ms) WHERE status = 'WAITING' AND waiting_child_id != '' AND invoke_deadline_ms > 0;")?
     if !has_replay_count { let _ = db.exec("ALTER TABLE runs ADD COLUMN replay_count INTEGER NOT NULL DEFAULT 0;")? }
@@ -3042,13 +3057,13 @@ pub fn Store.complete_run_fast(mut s: Store, run_id: str, claim_gen: i64, parent
 }
 
 /// Persist merged `steps_json` and immediately requeue the run, guarded by `claim_gen`.
-pub fn Store.save_steps_and_requeue(mut s: Store, run_id: str, claim_gen: i64, next_steps_json: str, ts_now: i64) -> bool
+pub fn Store.save_steps_and_requeue(mut s: Store, run_id: str, claim_gen: i64, next_steps_json: str, ts_now: i64, reset_attempt: bool) -> bool
     needs { std.sys.Fs }
     fails { bsqlite.Error }
 {
-    let up: Vec<bsqlite.OwnedVal> = [txt(next_steps_json), num(ts_now), txt(run_id), num(claim_gen)]
+    let up: Vec<bsqlite.OwnedVal> = [txt(next_steps_json), num(if reset_attempt { 1 } else { 0 }), num(ts_now), txt(run_id), num(claim_gen)]
     let changed = s.db.exec_params(
-        "UPDATE runs SET steps_json = ?, status = 'QUEUED', run_after_ms = ?, claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",
+        "UPDATE runs SET steps_json = ?, attempt = CASE WHEN ? THEN 0 ELSE attempt END, status = 'QUEUED', run_after_ms = ?, claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",
         up.view_of(),
     )?
     changed > 0
@@ -3262,7 +3277,7 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
     if frs.rows.len() == 0 {
         let err_val = "{\"error\":{\"name\":\"FunctionNotFound\",\"message\":\"Invoked function not registered\"}}"
         let next_steps = merge_step_json(cur_steps_json, step_id, err_val)
-        return s.save_steps_and_requeue(parent_run_id, claim_gen, next_steps, ts_now)?
+        return s.save_steps_and_requeue(parent_run_id, claim_gen, next_steps, ts_now, false)?
     }
     let resolved_fn_id = cell_str(frs, 0, 0)
     let app_url = cell_str(frs, 0, 1)
@@ -3283,7 +3298,7 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
         .Err(_) => {
             let err_val = r#"{"error":{"name":"InvalidConcurrencyKey","message":"Invoked function has an invalid concurrency key"}}"#
             let next_steps = merge_step_json(cur_steps_json, step_id, err_val)
-            return s.save_steps_and_requeue(parent_run_id, claim_gen, next_steps, ts_now)?
+            return s.save_steps_and_requeue(parent_run_id, claim_gen, next_steps, ts_now, false)?
         }
     }
     let partition = match (try saved_partition(cell_str(frs, 0, 6), ev_val)) {
@@ -3291,7 +3306,7 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
         .Err(_) => {
             let err_val = r#"{"error":{"name":"InvalidThrottleKey","message":"Invoked function has an invalid throttle key"}}"#
             let next_steps = merge_step_json(cur_steps_json, step_id, err_val)
-            return s.save_steps_and_requeue(parent_run_id, claim_gen, next_steps, ts_now)?
+            return s.save_steps_and_requeue(parent_run_id, claim_gen, next_steps, ts_now, false)?
         }
     }
     let child_run_id = new_id()
@@ -3302,6 +3317,8 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
     )?
     if changed == 0 { return false }
 
+    // Pin cancellation semantics when the invocation is created, including across upgrades.
+    let finished_event = match payload.get_view("returnFinishedEvent") { .Some(v) => v.as_bool() ?? false, .None => false }
     let rp: Vec<bsqlite.OwnedVal> = [
         txt(child_run_id),
         txt(parent_env),
@@ -3329,9 +3346,10 @@ pub fn Store.invoke_child_with_steps(mut s: Store, parent_run_id: str, claim_gen
         txt(""),
         num(0),
         num(ts_now),
+        num(if finished_event { 1 } else { 0 }),
     ]
     let _ = s.db.exec_params(
-        "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, throttle_key, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, start_timeout_at_ms, finish_timeout_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO runs (id, env, fn_id, app_url, event_id, event_json, events_json, status, attempt, max_attempts, run_after_ms, priority, throttle_key, concurrency_key, idempotency_key, debounce_key, debounce_deadline_ms, start_timeout_at_ms, finish_timeout_ms, parent_run_id, parent_step_id, steps_json, output_json, error_json, is_failure_run, created_at_ms, invoke_finished_event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rp.view_of(),
     )?
     true
@@ -3362,6 +3380,12 @@ pub fn compute_retry_delay_ms(next_attempt: i64, base_ms: i64, max_ms: i64) -> i
     std.num.clamp(jittered, 1, eff_max)
 }
 
+priv fn exhausted_attempt(entry: std.json.Value) -> i64 {
+    let error = entry.get("error") ?? return -1
+    let value = error.get("__veinAttempt") ?? return -1
+    value.as_i64() ?? -1
+}
+
 /// Retry a failed attempt with jittered exponential backoff (or Retry-After), or permanently fail and emit `inngest/function.failed`.
 /// Persists `run.steps_json` so sibling steps completed in the same parallel turn are never lost on retry.
 /// Guarded by `status = 'RUNNING' AND claim_gen = ?` so stale reclaimed workers cannot corrupt or double-fail.
@@ -3369,11 +3393,24 @@ pub fn Store.retry_or_fail_run(mut s: Store, run: RunRecord, error_msg: str, no_
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { bsqlite.Error }
 {
+    let failed_steps = Map.new<str, bool>()
+    let has_failed_steps = false
     let err_json = "{\"name\":\"Error\",\"message\":${json_quote(error_msg.clone())}}"
     // The SDK returns structured errors over HTTP. Preserve their fields while
     // retaining plain messages for transport failures and step opcodes.
     if error_msg.starts_with("{") {
         let detail = try { std.json.decode<std.json.Value>(error_msg.clone())? } catch { _ => std.json.Value.Null }
+        if detail.get_view("failedStepIds") is .Some(group_view) {
+            let group = group_view.to_owned()
+            if group is .List { items } {
+                for i in 0..items.len() {
+                    if items[i].as_str() is .Some(id) {
+                        failed_steps.insert(id.clone(), true)
+                        has_failed_steps = true
+                    }
+                }
+            }
+        }
         let name = match detail.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
         let message = match detail.get_view("message") { .Some(v) => v.as_str() ?? "", .None => "" }
         if !name.is_empty() && !message.is_empty() {
@@ -3406,9 +3443,32 @@ pub fn Store.retry_or_fail_run(mut s: Store, run: RunRecord, error_msg: str, no_
     }
 
     // Permanent failure (detach parent pointers after waking parent so replaying this child later cannot re-wake parent!)
-    let fp: Vec<bsqlite.OwnedVal> = [txt(run.steps_json), txt(err_json.clone()), num(ts_now), txt(run.id.clone()), num(run.claim_gen)]
+    // An uncaught replay error invalidates its failed batch. Keep
+    // successful siblings and caught failures intact for bulk DLQ replay.
+    let failed_attempt = run.attempt
+    let saved = run.steps_json.clone()
+    if has_failed_steps {
+        let map = std.json.decode<std.json.Value>(saved.clone()) ?? fail bsqlite.Error.Usage
+        if map is .Object { keys, values } {
+            let ids: Vec<str> = []
+            let results: Vec<str> = []
+            for i in 0..keys.len() {
+                if failed_steps.get_view(keys[i]).is_some() {
+                    let attempt = exhausted_attempt(values[i])
+                    if attempt >= 0 && attempt < run.max_attempts {
+                        if attempt > failed_attempt { failed_attempt = attempt }
+                        continue
+                    }
+                }
+                ids.push(keys[i].clone())
+                results.push("${values[i]}")
+            }
+            saved = merge_step_results("{}", ids, results)
+        }
+    }
+    let fp: Vec<bsqlite.OwnedVal> = [txt(saved), num(failed_attempt), txt(err_json.clone()), num(ts_now), txt(run.id.clone()), num(run.claim_gen)]
     let changed = s.db.exec_params(
-        "UPDATE runs SET steps_json = ?, status = 'FAILED', error_json = ?, ended_at_ms = ?, claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",
+        "UPDATE runs SET steps_json = ?, attempt = ?, status = 'FAILED', error_json = ?, ended_at_ms = ?, claimed_at_ms = 0 WHERE id = ? AND status = 'RUNNING' AND claim_gen = ?",
         fp.view_of(),
     )?
     if changed == 0 { return false }

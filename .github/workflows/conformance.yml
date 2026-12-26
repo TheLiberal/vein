@@ -1,0 +1,43 @@
+name: Inngest conformance
+on:
+  pull_request:
+    paths:
+      - "engine/**"
+      - "sdk/**"
+      - "tests/conformance/**"
+      - ".github/workflows/conformance.yml"
+      - ".github/release/install-blood.sh"
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: "1.4.5"
+      - run: bash .github/release/install-blood.sh
+      - name: Install Inngest CLI 1.45.1
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://github.com/inngest/inngest/releases/download/v1.45.1/inngest_1.45.1_linux_amd64.tar.gz -o inngest.tar.gz
+          echo "52c07d837088a6712acd15b8edd4191f961b69884541f468a3c1b9bb4348a4e5  inngest.tar.gz" | sha256sum -c -
+          mkdir oracle
+          tar -xzf inngest.tar.gz -C oracle inngest
+          echo "$RUNNER_TEMP/oracle" >> "$GITHUB_PATH"
+      - name: Build Vein
+        run: |
+          mkdir -p bin
+          (cd engine && blood pkg update && blood build vein.main -o ../bin/vein --release)
+          cd sdk && bun install --frozen-lockfile && bun run build
+      - name: Compare both engines
+        run: cd tests/conformance && bun install --frozen-lockfile && bun run test
