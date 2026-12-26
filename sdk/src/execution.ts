@@ -59,6 +59,8 @@ export async function executeTurn(
         if (error instanceof StepInterrupt) interrupt = error;
         else result = { error: error ?? new Error("Handler failed without an error") };
       }
+      // Close the turn before async cleanup can let abandoned sibling writes start.
+      controller.dispose();
       hooks.reverse();
       for (const hook of hooks) await hook.afterExecution?.();
       if (!interrupt) {

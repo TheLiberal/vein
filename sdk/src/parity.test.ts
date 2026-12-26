@@ -781,3 +781,21 @@ test("TestEngine dispatches matching failure events like HTTP", async () => {
   expect(expected).toEqual([true, "Failure", "broken", "trace"]);
   expect((await new TestEngine({ function: fn, events: event }).execute()).result).toEqual(expected);
 });
+
+test("failed handlers cancel queued writes before asynchronous afterExecution hooks", async () => {
+  let writes = 0;
+  const client = new Inngest({ id: "app", isDev: true, middleware: [
+    new InngestMiddleware({ name: "slow", init: () => ({ onFunctionRun: () => ({
+      afterExecution: async () => { await Bun.sleep(20); },
+    }) }) }),
+  ] });
+  const fn = client.createFunction({ id: "task" }, { event: "start" }, ({ step }) =>
+    Promise.all([
+      step.invoke("child", { function: "child" }),
+      step.run("charge", () => ++writes),
+    ]));
+  const steps = { child: { error: { name: "Error", message: "child failed" } } };
+  const res = await serve({ client, functions: [fn] }).POST(post({ name: "start" }, steps));
+  expect(res.status).toBe(500);
+  expect(writes).toBe(0);
+});
