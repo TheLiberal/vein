@@ -145,3 +145,34 @@ test "child result, cancellation and finish timeout preserve parent steps and cl
         }
     }
 }
+
+test "event arrival at or after the wait deadline cannot beat the timer tick" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty } {
+        std.sim.TapeCtrl.seed(23)
+        for arrival in [1099i64, 1100i64, 1101i64] {
+            let st = Store.open_memory()?
+            defer Store.close(move st)
+            let _ = st.register_app(TEST_APP, 1000)?
+            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(START_EVENT)?, 1000)?
+            let runs = st.claim_due_runs(1000, 1)?
+            assert runs.len() == 1
+            let run = runs[0].clone()
+            assert st.wait_for_event_with_steps(run.id, run.claim_gen, "{}", "wait", "go", "", 1100, 1010)?
+            // Sender timestamps do not control the deadline.
+            let _ = st.ingest_single_event(std.json.decode<std.json.Value>(r#"{"name":"go","ts":1020,"data":{"ok":true}}"#)?, arrival)?
+            if arrival >= 1100 {
+                assert st.claim_due_runs(arrival, 1)?.len() == 0
+            }
+            st.tick_timers(1150)?
+            let resumed = st.claim_due_runs(1150, 1)?
+            assert resumed.len() == 1 && resumed[0].id == run.id
+            let steps = resumed[0].steps_json.clone()
+            if arrival < 1100 {
+                assert steps.contains(r#""ok":true"#)
+            } else {
+                assert steps == r#"{"wait":{"data":null}}"#
+            }
+            assert st.db.query_params("SELECT id FROM event_waiters", [])?.rows.len() == 0
+        }
+    }
+}

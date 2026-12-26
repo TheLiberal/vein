@@ -1447,10 +1447,10 @@ priv fn Store.route_event_in_tx(mut s: Store, ev_val: std.json.Value, env_raw: s
         ins_p.view_of(),
     )?
 
-    // 1. Wake matching event waiters via the event_name index.
-    let w_p: Vec<bsqlite.OwnedVal> = [txt(ev_name.clone()), txt(env_name.clone())]
+    // 1. Expiration wins at the deadline even if the timer tick has not run yet.
+    let w_p: Vec<bsqlite.OwnedVal> = [txt(ev_name.clone()), txt(env_name.clone()), num(ts_now)]
     let w_rs = s.db.query_params(
-        "SELECT w.id, w.run_id, w.step_id, w.if_expr, r.event_json, r.steps_json FROM event_waiters w JOIN runs r ON r.id = w.run_id WHERE w.event_name = ? AND r.env = ? AND r.status = 'WAITING'",
+        "SELECT w.id, w.run_id, w.step_id, w.if_expr, r.event_json, r.steps_json FROM event_waiters w JOIN runs r ON r.id = w.run_id WHERE w.event_name = ? AND r.env = ? AND r.status = 'WAITING' AND w.expires_at_ms > ?",
         w_p.view_of(),
     )?
     for wi in 0..w_rs.rows.len() {
