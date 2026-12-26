@@ -1,7 +1,9 @@
 import { receipt } from "./receipts";
 import { recoverLocal } from "./recover";
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import {
+  chmod,
   mkdir,
   lchown,
   lstat,
@@ -79,7 +81,10 @@ export async function credentials(
   request: typeof fetch = fetch,
 ) {
   const path = prefix(id, epoch);
-  if (!process.env.GRANT_URL) return JSON.parse(env("REPLICAS"))[path];
+  if (!process.env.GRANT_URL) {
+    const map = JSON.parse(env("REPLICAS"));
+    return map[path] ?? map["*"];
+  }
   const url = new URL(env("GRANT_URL"));
   if (url.protocol !== "https:") throw Error();
   const res = await request(url, {
@@ -237,6 +242,10 @@ async function run(
     throw Error("missing epoch credentials");
   const uid = 60000 + slot;
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!existsSync("/run/systemd/system")) {
+    await chmod("/var/lib/vein-cloud/tenants", 0o711).catch(() => {});
+    await chmod("/var/lib/vein-cloud/tenants/" + id, 0o711).catch(() => {});
+  }
   if (!(await Bun.file(file).exists())) {
     if (epoch !== 1) throw Error("restore required");
     await rpc("bootstrap", { id, session });
@@ -245,11 +254,12 @@ async function run(
   inspect(file, id, grant.lineage);
   await assignSlot(dir, uid);
   const gateway = "http://10.77." + slot + ".1";
+  const hasSystemd = existsSync("/run/systemd/system");
   const secrets = {
     VEIN_SIGNING_KEY: grant.signing,
     VEIN_EVENT_KEY: grant.event,
     VEIN_ADMIN_TOKEN: grant.admin,
-    VEIN_DB: "/var/lib/vein-cloud/cell/vein.db",
+    VEIN_DB: hasSystemd ? "/var/lib/vein-cloud/cell/vein.db" : file,
     VEIN_CELL_EPOCH: String(epoch),
     VEIN_EXIT_ON_FENCE: "1",
     VEIN_LEASE_URL: gateway + ":9092/" + id,
@@ -295,9 +305,15 @@ async function run(
     file,
   });
   const unit = "vein-cloud-" + id + "-" + epoch;
-  try {
-    const child = Bun.spawn(
-      [
+  const shellArgs = [
+    "/bin/sh",
+    "-ec",
+    Object.keys(secrets)
+      .map((k) => "IFS= read -r " + k + " && export " + k + " || exit 1")
+      .join("\n") + "\nexec /usr/local/bin/vein --prod --litestream",
+  ];
+  const launchCmd = hasSystemd
+    ? [
         "systemd-run",
         "--wait",
         "--pipe",
@@ -325,12 +341,23 @@ async function run(
           "CapabilityBoundingSet=",
           "InaccessiblePaths=/run",
         ].map((p) => "--property=" + p),
-        "/bin/sh",
-        "-ec",
-        Object.keys(secrets)
-          .map((k) => "IFS= read -r " + k + " && export " + k + " || exit 1")
-          .join("\n") + "\nexec /usr/local/bin/vein --prod --litestream",
-      ],
+        ...shellArgs,
+      ]
+    : [
+        "ip",
+        "netns",
+        "exec",
+        "vein-cloud-" + slot,
+        "setpriv",
+        "--reuid=" + uid,
+        "--regid=" + uid,
+        "--clear-groups",
+        "--no-new-privs",
+        ...shellArgs,
+      ];
+  try {
+    const child = Bun.spawn(
+      launchCmd,
       {
         env: { PATH: process.env.PATH },
         stdin: Buffer.from(Object.values(secrets).join("\n") + "\n"),
@@ -559,7 +586,7 @@ if (import.meta.main && process.argv[2] === "stage") {
       if (
         started.has(key) ||
         cells.has(tenant) ||
-        (!process.env.GRANT_URL && !JSON.parse(env("REPLICAS"))[key])
+        (!process.env.GRANT_URL && !(JSON.parse(env("REPLICAS"))[key] ?? JSON.parse(env("REPLICAS"))["*"]))
       )
         continue;
       let slot = 1;

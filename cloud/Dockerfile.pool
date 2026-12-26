@@ -1,0 +1,30 @@
+FROM ghcr.io/theliberal/vein:0.5.0 AS vein-bin
+
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl unzip iproute2 nftables util-linux caddy \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Bun 1.4.5
+RUN curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.5" && \
+    ln -sf /root/.bun/bin/bun /usr/local/bin/bun
+
+# Install Litestream 0.5.21 (matches cloud/README.md & host-agent/litestream.yml)
+ARG TARGETARCH
+RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x86_64") && \
+    curl -fsSL "https://github.com/benbjohnson/litestream/releases/download/v0.5.21/litestream-0.5.21-linux-${ARCH}.tar.gz" \
+    | tar -xz -C /usr/local/bin litestream && chmod +x /usr/local/bin/litestream
+
+COPY --from=vein-bin /usr/local/bin/vein /usr/local/bin/vein
+
+WORKDIR /app
+COPY package.json bun.lock tsconfig.json route.ts ./
+COPY host-agent ./host-agent
+COPY control-plane ./control-plane
+RUN bun install --frozen-lockfile --production && chmod +x /app/host-agent/slot.sh /app/host-agent/start-pool.sh
+
+RUN mkdir -p /var/lib/vein-cloud
+
+EXPOSE 9092
+CMD ["/app/host-agent/start-pool.sh"]

@@ -1,0 +1,20 @@
+app = "vein-cloud-pool"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile.pool"
+
+[[mounts]]
+  source = "vein_cloud_nvme"
+  destination = "/var/lib/vein-cloud"
+
+[http_service]
+  internal_port = 9092
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "2gb"

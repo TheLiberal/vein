@@ -2,5 +2,6 @@ name = "vein-cloud-console"
 compatibility_date = "2026-06-01"
 workers_dev = false
 preview_urls = false
+routes = [{ pattern = "app.vein.run", custom_domain = true }]
 [assets]
 directory = "./public"
