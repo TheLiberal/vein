@@ -3059,6 +3059,25 @@ pub fn Store.get_running_run_record(mut s: Store, run_id: str) -> Option<RunReco
     })
 }
 
+priv enum ConnectLease { Current(RunRecord), Stale, Missing }
+
+// Called with the store lock held through the ACK commit. Poll records omit
+// parent links, so resolve the current owner before applying the response.
+priv fn connect_lease(mut s: Store, id: str, env: str, fn_id: str, generation: i64, now: i64) -> ConnectLease
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error }
+{
+    let .Some(rec) = s.get_running_run_record(id)? else {
+        return if s.connect_run_exists(id, env, fn_id)? { .Stale } else { .Missing }
+    }
+    if (!env.is_empty() && rec.env != env) || (!fn_id.is_empty() && rec.fn_id != fn_id) { return .Missing }
+    if rec.finish_deadline_ms > 0 && now >= rec.finish_deadline_ms {
+        s.tick_timers(now)?
+        return .Stale
+    }
+    if generation <= 0 || generation != rec.claim_gen { return .Stale }
+    .Current(rec)
+}
+
 /// Check whether a `connect://` run exists in SQLite (in any status) matching optional env and fn_id filters.
 /// Used by `POST /v1/connect/ack` to distinguish a nonexistent run (404) from a stale/completed lease (409).
 pub fn Store.connect_run_exists(mut s: Store, run_id: str, env_filter: str, fn_id_filter: str) -> bool
@@ -3497,6 +3516,7 @@ pub fn Store.delete_env(mut s: Store, env_name: str, ts_now: i64) -> i64
     let p2: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
     let fns = s.db.exec_params("DELETE FROM functions WHERE env = ?", p2.view_of())?
     let p_ev: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
+    let _ = s.db.exec_params("DELETE FROM event_runs WHERE event_env = ?", p_ev.view_of())?
     let _ = s.db.exec_params("DELETE FROM events WHERE env = ?", p_ev.view_of())?
     let p_rt: Vec<bsqlite.OwnedVal> = [txt(env_name.clone())]
     let _ = s.db.exec_params("DELETE FROM realtime_messages WHERE env = ?", p_rt.view_of())?
@@ -4142,6 +4162,10 @@ test "store env isolation prevents cross-env function overwrite and event dedupe
             }
         }
         assert saw_a && saw_b
+        assert store.delete_env("tenantA", 2010)? == 1
+        let links = store.db.query_params("SELECT event_env, event_id FROM event_runs", [])?
+        assert links.rows.len() == 1
+        assert cell_str(links, 0, 0) == "tenantB" && cell_str(links, 0, 1) == "dup-1"
     }
 }
 

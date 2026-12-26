@@ -79,7 +79,7 @@ jobs:
           cd engine
           blood pkg update
           blood check
-          blood test
+          blood test --release --slowest 5
           mkdir -p "$RUNNER_TEMP/dist"
           blood build vein.main -o "$RUNNER_TEMP/dist/vein" --release
           chmod 755 "$RUNNER_TEMP/dist/vein"

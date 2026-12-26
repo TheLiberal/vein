@@ -1,0 +1,337 @@
+namespace vein
+
+priv const DST_SIBLINGS: str = r#"[{"op":"StepRun","id":"a","data":1},{"op":"Step","id":"b","data":2}]"#
+
+// A trial has one root and at most one invoked child per replay. Track the expected
+// owners independently of SQLite, including after a lease has been revoked.
+priv struct DstState {
+    root: str = "QUEUED",
+    child: str = "",
+    previous_child: str = "",
+    slept: bool = false,
+    wait: bool = false,
+    replay: i64 = 0,
+    attempt: i64 = 0,
+    saved: bool = false,
+    outcome: str = "",
+    arrival: str = "",
+}
+
+priv fn check_dst(mut st: Store, expected: DstState, mut rt: verify.ReachTracker)
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let rows = st.db.query_params("SELECT fn_id,status,attempt,max_attempts,steps_json,replay_count,waiting_child_id,id,parent_run_id,output_json FROM runs ORDER BY fn_id DESC, created_at_ms DESC", [])?
+    let waits = st.db.query_params("SELECT run_id FROM event_waiters", [])?
+    let count: u64 = if expected.root.is_empty() { 0 } else if expected.child.is_empty() { 1 } else { 2 }
+    if !expected.previous_child.is_empty() { count += 1 }
+    if !rt.always("one run per invocation", rows.rows.len() == count) { return }
+    let _ = rt.always("waiter count", waits.rows.len() == (if expected.wait { 1 } else { 0 }))
+    let duplicates = st.db.query_params("SELECT run_id FROM effects GROUP BY run_id,epoch,effect HAVING COUNT(*) > 1", [])?
+    let _ = rt.always("one commit per replay and effect", duplicates.rows.len() == 0)
+    let links = st.db.query_params("SELECT run_id FROM event_runs", [])?
+    if count == 0 {
+        let _ = rt.always("environment cleanup", links.rows.len() == 0 && st.db.query_params("SELECT id FROM events", [])?.rows.len() == 0)
+        return
+    }
+    let parent = cell_str(rows, 0, 7)
+    let _ = rt.always("root event link", links.rows.len() == 1 && cell_str(links, 0, 0) == parent)
+    for i in 0..count {
+        let status = if i == 0 { expected.root } else if i == 1 && !expected.child.is_empty() { expected.child } else { expected.previous_child }
+        let actual = cell_str(rows, i, 1)
+        if actual != status { let _ = rt.always("row $i expected $status got $actual", false) }
+        let attempt = cell_i64(rows, i, 2)
+        let _ = rt.always("attempt budget", attempt >= 0 && attempt < cell_i64(rows, i, 3) && attempt == (if i == 0 { expected.attempt } else { 0 }))
+        let _ = rt.always("only owner commits output", cell_str(rows, i, 9) == (if status == "COMPLETED" { "42" } else { "null" }))
+    }
+    let _ = rt.always("explicit replay only", cell_i64(rows, 0, 5) == expected.replay)
+    if expected.wait {
+        let _ = rt.always("live event owner", waits.rows.len() == 1 && cell_str(waits, 0, 0) == parent)
+    }
+    if expected.root == "WAITING" && !expected.wait {
+        let _ = rt.always("live invocation", count >= 2 && cell_str(rows, 0, 6) == cell_str(rows, 1, 7) &&
+            cell_str(rows, 1, 8) == parent && (expected.child == "QUEUED" || expected.child == "RUNNING"))
+    } else {
+        let _ = rt.always("no dangling child", cell_str(rows, 0, 6).is_empty())
+    }
+    let steps = cell_str(rows, 0, 4)
+    let _ = rt.always("sleep memo", steps_json_has_key(steps, "nap") == expected.slept)
+    let _ = rt.always("atomic siblings", steps_json_has_key(steps, "a") == expected.saved && steps_json_has_key(steps, "b") == expected.saved)
+    if expected.saved {
+        let _ = rt.always("sibling values", steps.contains(r#""a":{"data":1}"#) && steps.contains(r#""b":{"data":2}"#))
+    }
+    let _ = rt.always("child result", steps_json_has_key(steps, "call") == !expected.outcome.is_empty() && steps.contains(expected.outcome))
+    let _ = rt.always("event result", steps_json_has_key(steps, "wait") == !expected.arrival.is_empty() && steps.contains(expected.arrival))
+}
+
+priv fn dst_reply(mut st: Store, run: RunRecord, status: u16, body: str, now: i64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client, http.ClientStubCtrl }
+    fails { bsqlite.Error }
+{
+    let resp = if run.app_url == "connect://" {
+        http.ClientResponse { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) }
+    } else {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/run", status, body)
+        let .Some(req) = build_run_request(run, "", now, false, "", 0u64) else { fail bsqlite.Error.Usage }
+        try { http.Client.execute(req)? } catch { _ => fail bsqlite.Error.Usage }
+    }
+    if body == "NonRetriableError" { let _ = try resp.headers.append("x-inngest-no-retry", "true") }
+    let owner = if run.app_url == "connect://" {
+        match connect_lease(mut st, run.id, run.env, run.fn_id, run.claim_gen, now)? {
+            .Current(rec) => rec
+            .Stale => return
+            .Missing => fail bsqlite.Error.Usage
+        }
+    } else { run.clone() }
+    execute_batch(mut st, [.Response { run: owner, resp }], [], now)?
+}
+
+// A stale worker can answer with any opcode. Check each response before
+// another one can mask a bad write, both after reclaim and after termination.
+priv fn dst_late_replies(mut st: Store, old: RunRecord, now: i64, expected: DstState, mut rt: verify.ReachTracker)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client, http.ClientStubCtrl }
+    fails { bsqlite.Error }
+{
+    for body in [DST_SIBLINGS,
+        r#"[{"op":"Sleep","id":"late","opts":{"duration":"1s"}}]"#,
+        r#"[{"op":"WaitForEvent","id":"late","opts":{"event":"go"}}]"#,
+        r#"[{"op":"InvokeFunction","id":"late","opts":{"function_id":"child"}}]"#] {
+        dst_reply(mut st, old, 206u16, body, now)?
+        check_dst(mut st, expected, mut rt)?
+    }
+    for body in ["retry", "NonRetriableError"] {
+        dst_reply(mut st, old, 500u16, body, now)?
+        check_dst(mut st, expected, mut rt)?
+    }
+    dst_reply(mut st, old, 200u16, "999", now)?
+}
+
+priv fn dst_trial(mut t: std.Tape, mut rt: verify.ReachTracker)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sim.ClockCtrl, http.Client, http.ClientStubCtrl }
+    fails { bsqlite.Error, std.json.Bad }
+{
+    let mask = verify.swarm_mask(mut t, 5)
+    let connect = t.pick(4) == 0
+    let url = if connect { "connect://" } else { "http://demo.test/run" }
+    let st = Store.open_memory()?
+    defer Store.close(move st)
+    // A ledger records commits even if a duplicate writes the same value.
+    // Keep it outside the runs table so replay and deletion cannot erase it.
+    let _ = st.db.exec(r#"
+        CREATE TABLE effects(run_id TEXT, epoch INTEGER, effect TEXT);
+        CREATE TRIGGER finish AFTER UPDATE OF output_json ON runs WHEN NEW.status = 'COMPLETED'
+        BEGIN INSERT INTO effects VALUES(NEW.id, NEW.replay_count, 'finish'); END;
+        CREATE TRIGGER siblings AFTER UPDATE OF steps_json ON runs
+        WHEN NEW.status = 'QUEUED' AND OLD.status IN ('RUNNING','QUEUED')
+          AND NEW.attempt = OLD.attempt AND NEW.steps_json LIKE '%"a":%'
+        BEGIN INSERT INTO effects VALUES(NEW.id, NEW.replay_count, 'siblings'); END;
+    "#)?
+    let _ = st.register_app("{\"appName\":\"demo\",\"env\":\"test\",\"url\":\"$url\",\"functions\":[{\"id\":\"job\",\"triggers\":[{\"event\":\"start\"}],\"retries\":2},{\"id\":\"child\",\"triggers\":[]}]}", 1000)?
+    std.sim.ClockCtrl.advance(1000000000)
+    let _ = st.ingest_single_event_in_env(std.json.decode<std.json.Value>(START_EVENT)?, "test", now_ms())?
+    let root = cell_str(st.db.query_params("SELECT id FROM runs", [])?, 0, 0)
+    let expected = DstState {}
+    let lease: Option<RunRecord> = .None
+    let late: Option<RunRecord> = .None
+    let expiry: i64 = 0
+    let deadline: i64 = 0
+    let reclaimed = false
+    for name in ["late after reclaim","cancel wait","cancel invoke","exact expiry","child cancel wakes","child success","child failure","match","connect ack","retry","siblings","delete","replay","active replay","sleep"] {
+        let _ = rt.sometimes(name, false)
+    }
+    for i in 0..16 {
+        check_dst(mut st, expected, mut rt)?
+        if rt.failed() || expected.root.is_empty() { return }
+        std.sim.ClockCtrl.advance(1000000)
+        let now = now_ms()
+        let choice = t.pick(10)
+        if late is .Some(old) && (reclaimed || choice < 2) && lease is .Some(_) {
+            dst_late_replies(mut st, old, now, expected, mut rt)?
+            let _ = rt.sometimes("late after reclaim", reclaimed)
+            reclaimed = false
+            late = .None
+        } else if mask.enabled(0) && t.pick(25) == 0 {
+            let _ = st.delete_env("test", now)?
+            expected = DstState { root: "" }
+            check_dst(mut st, expected, mut rt)?
+            if lease is .Some(old) {
+                if connect {
+                    let _ = rt.always("deleted lease missing", connect_lease(mut st, old.id, old.env, old.fn_id, old.claim_gen, now)? is .Missing)
+                } else {
+                    dst_late_replies(mut st, old, now, expected, mut rt)?
+                }
+            }
+            let _ = rt.sometimes("delete", true)
+        } else if mask.enabled(4) && expected.replay == 0 &&
+            (choice == 8 || expected.root == "COMPLETED" || expected.root == "FAILED" || expected.root == "CANCELLED") {
+            let _ = rt.sometimes("active replay", expected.root == "RUNNING" || expected.root == "WAITING")
+            if !st.replay_run(root, now)? { fail bsqlite.Error.Usage }
+            if lease.is_some() { late = lease.clone() }
+            lease = .None
+            reclaimed = false
+            let previous = if expected.child == "QUEUED" || expected.child == "RUNNING" { "CANCELLED" } else { expected.child.clone() }
+            expected = DstState { replay: 1, previous_child: previous }
+            let _ = rt.sometimes("replay", true)
+        } else if mask.enabled(1) && choice == 9 && (expected.root == "QUEUED" || expected.root == "RUNNING") {
+            let _ = st.cancel_run(root, now)?
+            expected.root = "CANCELLED"
+            if lease.is_some() { late = lease.clone() }
+            lease = .None
+        } else if expected.wait {
+            if mask.enabled(1) && choice < 4 {
+                let _ = st.cancel_run(root, now)?
+                expected.root = "CANCELLED"
+                expected.wait = false
+                let _ = rt.sometimes("cancel wait", true)
+            } else if now > expiry || choice == 9 {
+                if now < expiry { std.sim.ClockCtrl.set_mono(expiry.to_u64() * 1000000) }
+                st.tick_timers(now_ms())?
+                expected.root = "QUEUED"
+                expected.wait = false
+                expected.arrival = r#""wait":{"data":null}"#
+            } else {
+                if choice < 6 { std.sim.ClockCtrl.set_mono(expiry.to_u64() * 1000000) }
+                let arrival = now_ms()
+                let _ = st.ingest_single_event_in_env(std.json.decode<std.json.Value>(r#"{"name":"go","data":{"matched":true}}"#)?, "test", arrival)?
+                let _ = rt.sometimes("exact expiry", arrival == expiry)
+                if arrival < expiry {
+                    expected.root = "QUEUED"
+                    expected.wait = false
+                    expected.arrival = r#""matched":true"#
+                    let _ = rt.sometimes("match", true)
+                }
+            }
+        } else if expected.root == "WAITING" && mask.enabled(1) && choice < 2 {
+            let _ = st.cancel_fn_runs("test", "job", now)?
+            expected.root = "CANCELLED"
+            let _ = rt.sometimes("cancel invoke", true)
+        } else if lease.clone() is .Some(run) {
+            let child = run.fn_id == "child"
+            late = .Some(run.clone())
+            lease = .None
+            if mask.enabled(2) && choice == 0 {
+                if st.reclaim_stale_runs(now, 0)? != 1 { fail bsqlite.Error.Usage }
+                reclaimed = true
+                if child { expected.child = "QUEUED" } else { expected.root = "QUEUED" }
+            } else if child {
+                if choice < 4 {
+                    let _ = st.cancel_run(run.id, now)?
+                    expected.child = "CANCELLED"
+                } else if choice < 7 {
+                    dst_reply(mut st, run, 500u16, "NonRetriableError", now)?
+                    expected.child = "FAILED"
+                } else {
+                    dst_reply(mut st, run, 200u16, "42", now)?
+                    expected.child = "COMPLETED"
+                }
+                if expected.root == "WAITING" {
+                    expected.root = "QUEUED"
+                    if now >= deadline {
+                        expected.outcome = "TimeoutError"
+                        continue
+                    }
+                    expected.outcome = match expected.child {
+                        "CANCELLED" => "CancelledError"
+                        "FAILED" => "NonRetriableError"
+                        _ => r#""call":{"data":42}"#
+                    }
+                    let _ = rt.sometimes("child cancel wakes", expected.child == "CANCELLED")
+                    let _ = rt.sometimes("child success", expected.child == "COMPLETED")
+                    let _ = rt.sometimes("child failure", expected.child == "FAILED")
+                }
+            } else if choice < 3 && expected.arrival.is_empty() {
+                expiry = now + 5
+                dst_reply(mut st, run, 206u16, r#"[{"op":"WaitForEvent","id":"wait","opts":{"event":"go","timeout":"5ms"}}]"#, now)?
+                expected.wait = true
+                expected.root = "WAITING"
+            } else if choice < 5 && expected.child.is_empty() {
+                deadline = now + 5
+                dst_reply(mut st, run, 206u16, r#"[{"op":"InvokeFunction","id":"call","opts":{"function_id":"child","timeout":"5ms"}}]"#, now)?
+                expected.child = "QUEUED"
+                expected.root = "WAITING"
+            } else if choice == 5 && !expected.saved {
+                dst_reply(mut st, run, 206u16, DST_SIBLINGS, now)?
+                expected.saved = true
+                expected.root = "QUEUED"
+                let _ = rt.sometimes("siblings", true)
+            } else if choice == 8 && !expected.slept {
+                dst_reply(mut st, run, 206u16, r#"[{"op":"Sleep","id":"nap","opts":{"duration":"1ms"}}]"#, now)?
+                expected.slept = true
+                let _ = rt.sometimes("sleep", true)
+                expected.root = "SLEEPING"
+            } else if mask.enabled(3) && choice < 8 {
+                let retry = choice == 6 && run.attempt + 1 < run.max_attempts
+                dst_reply(mut st, run, 500u16, if choice == 6 { "retry" } else { "NonRetriableError" }, now)?
+                expected.root = if retry { "QUEUED" } else { "FAILED" }
+                if retry {
+                    expected.attempt += 1
+                    std.sim.ClockCtrl.advance(60000000000)
+                    let _ = rt.sometimes("retry", true)
+                }
+            } else {
+                dst_reply(mut st, run, 200u16, "42", now)?
+                expected.root = "COMPLETED"
+                let _ = rt.sometimes("connect ack", connect)
+            }
+        } else if expected.root == "QUEUED" || expected.root == "SLEEPING" || expected.child == "QUEUED" {
+            let runs = if connect {
+                let (due, _) = st.poll_connect_runs("demo", "test", now, 1)?
+                due
+            } else { st.claim_due_runs(now, 1)? }
+            if runs.len() != 1 { fail bsqlite.Error.Usage }
+            lease = .Some(runs[0].clone())
+            if runs[0].id == root { expected.root = "RUNNING" } else { expected.child = "RUNNING" }
+        } else {
+            if late is .Some(old) { dst_late_replies(mut st, old, now, expected, mut rt)? }
+            break
+        }
+    }
+    check_dst(mut st, expected, mut rt)?
+}
+
+@timeout(ms: 900000)
+test "stateful DST checks worker leases waits and invocation races" {
+    provide { std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let trials = std.num.parse_u64(std.sys.Env.var("VEIN_DST_SEEDS") ?? "500") ?? 0
+        assert trials >= 500
+        // Fixed ranges keep every PR seed in larger nightly campaigns.
+        let shards: Vec<u64> = [0, 1, 2, 3]
+        let proofs = std.tasks.par_map<u64, verify.Proof<verify.StepFrame>>(shards.view_of(), { shard =>
+            let start = 1000000000u64 * shard
+            let count = if shard == 3 { trials / 4 + trials % 4 } else { trials / 4 }
+            verify.simulate("vein lifecycle", .{ seed: start + 1, trials: count }) { mut t, mut rt =>
+                provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    std.sim.TapeCtrl.seed(t.pick(1000000000))
+                    try {
+                        dst_trial(mut t, mut rt)?
+                        verify.Check.Pass
+                    } catch { _ => verify.Check.Fail { op: "lifecycle", kind: .Custom("store"), detail: "operation failed" } }
+                }
+            }
+        })
+        for proof in proofs { proof.assert_ok() }
+    }
+}
+
+test "connect ACK distinguishes deadline expiry from a deleted environment" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimClock, std.sim.SimRandom, std.sys.Fs.Empty } {
+        std.sim.TapeCtrl.seed(134)
+        let st = Store.open_memory()?
+        defer Store.close(move st)
+        let _ = st.register_app(r#"{"appName":"demo","env":"test","url":"connect://","functions":[{"id":"job","timeouts":{"start":"5ms","finish":"10ms"},"triggers":[{"event":"start"}]}]}"#, 1000)?
+        let event = std.json.decode<std.json.Value>(START_EVENT)?
+        let _ = st.ingest_single_event_in_env(event, "test", 1000)?
+        st.tick_timers(1005)?
+        let _ = st.ingest_single_event_in_env(event, "test", 1006)?
+        let (due, _) = st.poll_connect_runs("demo", "test", 1007, 2)?
+        assert due.len() == 1
+        let run = due[0].clone()
+        assert connect_lease(mut st, run.id, "test", "job", run.claim_gen, 1016)? is .Current(_)
+        assert connect_lease(mut st, run.id, "test", "job", run.claim_gen, 1017)? is .Stale
+        let rows = st.db.query_params("SELECT error_json FROM runs WHERE status = 'CANCELLED' ORDER BY created_at_ms", [])?
+        assert rows.rows.len() == 2
+        assert cell_str(rows, 0, 0).contains("timeouts.start") && cell_str(rows, 1, 0).contains("timeouts.finish")
+        let _ = st.delete_env("test", 1018)?
+        assert connect_lease(mut st, run.id, "test", "job", run.claim_gen, 1019)? is .Missing
+    }
+}
