@@ -7,8 +7,18 @@ import { local } from "../control-plane/db";
 import { Service, uuid } from "../control-plane/service";
 import { Environments } from "../control-plane/envs";
 import { Sources, transform } from "../control-plane/webhooks";
-import { ceiling, callbacksFinished } from "../host-agent/agent";
-import { Limits, syncHeaders, parkCallback } from "../host-agent/egress";
+import {
+  ceiling,
+  callbacksFinished,
+  parkRun,
+  unitName,
+} from "../host-agent/agent";
+import {
+  Capacity,
+  Limits,
+  syncHeaders,
+  parkCallback,
+} from "../host-agent/egress";
 import { digest, verify } from "../route";
 let env: Environments, id: string;
 const calls: Request[] = [];
@@ -622,7 +632,12 @@ test.if(existsSync(engine))(
         }
         if (req.method !== "POST") return new Response("");
         if (parked) {
-          parked.add(req.headers.get("x-inngest-run-id")!);
+          const status = parkRun(
+            parked,
+            req.headers.get("x-inngest-run-id")!,
+            2,
+          );
+          if (status !== 202) return new Response(null, { status });
           return parkCallback(req.signal);
         }
         started = true;
@@ -742,3 +757,36 @@ test.if(existsSync(engine))(
   },
   20000,
 );
+
+test("slot and host admission budgets include parked callbacks and release on cancellation", async () => {
+  const budget = new Capacity(3);
+  const controller = new AbortController();
+  const release = budget.acquire("a", 1)!;
+  const held = parkCallback(controller.signal).finally(release);
+  expect(budget.acquire("a", 1)).toBeUndefined();
+  const b = budget.acquire("b")!,
+    c = budget.acquire("c")!;
+  expect(budget.acquire("d")).toBeUndefined();
+  controller.abort();
+  await held;
+  const next = budget.acquire("a", 1);
+  expect(next).toBeFunction();
+  next!();
+  b();
+  c();
+  const ids = new Set<string>(),
+    run = uuid();
+  expect(parkRun(ids, "x".repeat(4096), 2)).toBe(400);
+  expect(parkRun(ids, run, 2)).toBe(202);
+  expect(parkRun(ids, run, 2)).toBe(429);
+  expect(parkRun(ids, "vein_12345", 2)).toBe(202);
+  expect(parkRun(ids, uuid(), 2)).toBe(429);
+  expect(ids.size).toBe(2);
+});
+test("transient unit names stay stable for a launch and change across same-epoch restarts", () => {
+  const cell = { id, epoch: 1, generation: uuid() };
+  const name = unitName(cell);
+  expect(unitName(cell)).toBe(name);
+  cell.generation = uuid();
+  expect(unitName(cell)).not.toBe(name);
+});

@@ -92,6 +92,15 @@ export function ceiling(policy?: {
 }) {
   return Math.min(policy?.concurrency ?? 300, policy?.per_minute ?? 300);
 }
+export function unitName(cell: Pick<Cell, "id" | "epoch" | "generation">) {
+  return `vein-cloud-${cell.id}-${cell.epoch}-${cell.generation}`;
+}
+export function parkRun(ids: Set<string>, run: string, max: number) {
+  if (!(isId(run) || /^vein_\d{1,20}$/.test(run))) return 400;
+  if (ids.size >= max || ids.has(run)) return 429;
+  ids.add(run);
+  return 202;
+}
 const cells = new Map<string, Cell>();
 export async function credentials(
   id: string,
@@ -345,7 +354,7 @@ async function run(
     generation: uuid(),
     file,
   });
-  const unit = "vein-cloud-" + id + "-" + epoch;
+  let unit = unitName(cells.get(id)!);
   const shellArgs = [
     "/bin/sh",
     "-ec",
@@ -353,53 +362,54 @@ async function run(
       .map((k) => "IFS= read -r " + k + " && export " + k + " || exit 1")
       .join("\n") + "\nexec /usr/local/bin/vein --prod --litestream",
   ];
-  const launchCmd = hasSystemd
-    ? [
-        "systemd-run",
-        "--wait",
-        "--pipe",
-        "--collect",
-        "--unit=" + unit,
-        "--uid=" + uid,
-        "--gid=" + uid,
-        ...[
-          "NetworkNamespacePath=/run/netns/vein-cloud-" + slot,
-          "MemoryMax=128M",
-          "CPUQuota=50%",
-          "IOWeight=50",
-          "TasksMax=64",
-          "NoNewPrivileges=yes",
-          "ProtectSystem=strict",
-          "ProtectHome=yes",
-          "PrivateTmp=yes",
-          "PrivateDevices=yes",
-          "ProtectProc=invisible",
-          "RestrictAddressFamilies=AF_INET",
-          "TemporaryFileSystem=/var/lib/vein-cloud:ro",
-          "BindPaths=" + dir + ":/var/lib/vein-cloud/cell",
-          "UMask=0077",
-          "LimitCORE=0",
-          "CapabilityBoundingSet=",
-          "InaccessiblePaths=/run",
-        ].map((p) => "--property=" + p),
-        ...shellArgs,
-      ]
-    : [
-        "ip",
-        "netns",
-        "exec",
-        "vein-cloud-" + slot,
-        "setpriv",
-        "--reuid=" + uid,
-        "--regid=" + uid,
-        "--clear-groups",
-        "--no-new-privs",
-        ...shellArgs,
-      ];
+  const launchCmd = () =>
+    hasSystemd
+      ? [
+          "systemd-run",
+          "--wait",
+          "--pipe",
+          "--collect",
+          "--unit=" + unit,
+          "--uid=" + uid,
+          "--gid=" + uid,
+          ...[
+            "NetworkNamespacePath=/run/netns/vein-cloud-" + slot,
+            "MemoryMax=128M",
+            "CPUQuota=50%",
+            "IOWeight=50",
+            "TasksMax=64",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "PrivateDevices=yes",
+            "ProtectProc=invisible",
+            "RestrictAddressFamilies=AF_INET",
+            "TemporaryFileSystem=/var/lib/vein-cloud:ro",
+            "BindPaths=" + dir + ":/var/lib/vein-cloud/cell",
+            "UMask=0077",
+            "LimitCORE=0",
+            "CapabilityBoundingSet=",
+            "InaccessiblePaths=/run",
+          ].map((p) => "--property=" + p),
+          ...shellArgs,
+        ]
+      : [
+          "ip",
+          "netns",
+          "exec",
+          "vein-cloud-" + slot,
+          "setpriv",
+          "--reuid=" + uid,
+          "--regid=" + uid,
+          "--clear-groups",
+          "--no-new-privs",
+          ...shellArgs,
+        ];
   let child: Bun.Subprocess | undefined;
   try {
     const launch = () =>
-      Bun.spawn(launchCmd, {
+      Bun.spawn(launchCmd(), {
         env: { PATH: process.env.PATH },
         stdin: Buffer.from(Object.values(secrets).join("\n") + "\n"),
         stdout: "ignore",
@@ -458,6 +468,7 @@ async function run(
           cell.ceiling = desired;
           cell.parked = undefined;
           cell.generation = uuid();
+          unit = unitName(cell);
           child = launch();
           draining = false;
           ready = false;
@@ -597,8 +608,9 @@ if (import.meta.main && process.argv[2] === "stage") {
         return new Response(null, { status: 403 });
       const run = req.headers.get("x-inngest-run-id");
       if (cell.parked && run) {
-        cell.parked.add(run);
-        return new Response(null, { status: 202 });
+        return new Response(null, {
+          status: parkRun(cell.parked, run, cell.ceiling),
+        });
       }
       // During a drain the running engine can still have its old fan-out in flight.
       return Response.json({

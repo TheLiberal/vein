@@ -146,6 +146,25 @@ export async function forward(req: Request, policy: Policy) {
     out.end(Buffer.from(data));
   });
 }
+// Include policy lookups, queued bodies, active sends and parked sockets in
+// the same host budget. The slot comes from Caddy's remote address override.
+export class Capacity {
+  private used = 0;
+  private slots = new Map<string, number>();
+  constructor(private max = 2048) {}
+  acquire(slot: string, limit = 300) {
+    const n = this.slots.get(slot) ?? 0;
+    if (n >= limit || this.used >= this.max) return;
+    this.used++;
+    this.slots.set(slot, n + 1);
+    return () => {
+      this.used--;
+      const left = this.slots.get(slot)! - 1;
+      if (left) this.slots.set(slot, left);
+      else this.slots.delete(slot);
+    };
+  }
+}
 export class Limits {
   counts = new Map<string, number>();
   active = new Map<string, number>();
@@ -196,7 +215,9 @@ export async function parkCallback(signal: AbortSignal) {
   return new Response(null, { status: 503 });
 }
 if (import.meta.main) {
-  const limits = new Limits();
+  const limits = new Limits(),
+    capacity = new Capacity(),
+    callbacks = new Capacity();
   setInterval(() => limits.counts.clear(), 60000);
   Bun.serve({
     hostname: "127.0.0.1",
@@ -207,6 +228,9 @@ if (import.meta.main) {
       const ip = req.headers.get("x-slot") ?? "";
       if (!/^10\.77\.\d{1,3}\.2$/.test(ip))
         return new Response(null, { status: 403 });
+      const release = capacity.acquire(ip);
+      if (!release) return new Response(null, { status: 429 });
+      let releaseCallback: (() => void) | undefined;
       try {
         async function assignment() {
           const r = await fetch("http://127.0.0.1:9093/" + ip, {
@@ -220,11 +244,20 @@ if (import.meta.main) {
             signal: AbortSignal.timeout(1000),
           });
           if (r.status === 202) return null;
+          if (r.status === 429 || r.status === 400)
+            throw new Response(null, { status: r.status });
           if (!r.ok) throw Error();
           return (await r.json()) as Policy;
         }
         const policy = await assignment();
-        if (!policy) return parkCallback(req.signal);
+        if (!policy) return await parkCallback(req.signal);
+        if (req.method === "POST") {
+          releaseCallback = callbacks.acquire(
+            ip,
+            Math.min(policy.concurrency ?? 300, policy.per_minute ?? 300),
+          );
+          if (!releaseCallback) return new Response(null, { status: 429 });
+        }
         let queued = false;
         return await limits.run(
           policy,
@@ -251,8 +284,11 @@ if (import.meta.main) {
               }
             : undefined,
         );
-      } catch {
-        return new Response(null, { status: 502 });
+      } catch (e) {
+        return e instanceof Response ? e : new Response(null, { status: 502 });
+      } finally {
+        releaseCallback?.();
+        release();
       }
     },
   });
