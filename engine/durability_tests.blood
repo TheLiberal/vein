@@ -51,7 +51,7 @@ test "stub sync and reactor batch apply mixed sibling opcodes once" {
         defer std.sync.Shared.release<std.sync.Atomic<u64>>(move cell_state)
         let lease_deadline = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
         defer std.sync.Shared.release<std.sync.Atomic<u64>>(move lease_deadline)
-        assert sync_app_url(shared, "http://demo.test/run", "", false, "", 0u64, cell_state, lease_deadline, false, 0u64) is .Ok(1)
+        assert sync_app_url(shared, "http://demo.test/run", "", "", false, "", 0u64, cell_state, lease_deadline, false, 0u64) is .Ok(1)
         http.ClientStubCtrl.on_post("/run", 206u16, r#"[{"op":"Sleep","id":"nap","opts":{"duration":"1s"}},{"op":"StepRun","id":"a","data":1},{"op":"Step","id":"b","data":2}]"#)
         let result: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex(shared, { mut st =>
             try {

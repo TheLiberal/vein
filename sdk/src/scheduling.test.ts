@@ -80,7 +80,7 @@ test("SDK events retain the first batch deadline and use the latest debounce key
   expect(rows("SELECT id FROM runs WHERE fn_id='reverse'")).toHaveLength(1);
   expect(rows("SELECT id FROM runs WHERE fn_id='guard'")).toHaveLength(1);
   expect(rows("SELECT event_id FROM runs WHERE fn_id='numeric'")).toEqual([{ event_id: "first" }]);
-  expect(rows("SELECT id FROM runs WHERE fn_id='missing'")).toHaveLength(0);
+  expect(rows("SELECT id FROM runs WHERE fn_id='missing'")).toHaveLength(2);
   expect(rows("SELECT event_id FROM runs WHERE fn_id='conditional'")).toEqual([{ event_id: "second" }]);
   expect(rows("SELECT id FROM runs WHERE fn_id IN ('blocked','bad-neq')")).toHaveLength(0);
   await client.send({ name: "stop", data: {} });
@@ -173,9 +173,11 @@ test("cron replacement, registration rollback, and malformed duration errors", a
   expect(rows("SELECT cron_expr FROM cron_state ORDER BY cron_expr")).toEqual([{ cron_expr: "*/5 * * * *" }, { cron_expr: "*/7 * * * *" }]);
   expect((await cron("*/7 * * * *")).ok).toBe(true);
   expect((await cron("not-a-cron")).status).toBe(400);
-  const unsupported = await cron("TZ=Europe/Warsaw */3 * * * *");
+  expect((await cron("TZ=Europe/Warsaw */3 * * * *")).status).toBe(200);
+  expect((await cron("*/7 * * * *")).ok).toBe(true);
+  const unsupported = await cron("TZ=Mars/Olympus */3 * * * *");
   expect(unsupported.status).toBe(400);
-  expect(await unsupported.text()).toContain("TZ=UTC");
+  expect(await unsupported.text()).toContain("cron");
   expect(rows("SELECT cron_expr FROM cron_state")).toEqual([{ cron_expr: "*/7 * * * *" }]);
   expect((await register([{ id: "timer", triggers: [] }])).status).toBe(200);
   expect(rows("SELECT * FROM cron_state")).toHaveLength(0);

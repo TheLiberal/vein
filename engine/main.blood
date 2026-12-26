@@ -114,6 +114,12 @@ priv fn realtime_cursor(query: str) -> Option<i64> {
     .Some(cursor)
 }
 
+priv fn registration_response(msg: str) -> http.Response {
+    let detail = msg["invalid registration: ".len()..msg.len()].clone()
+    if detail.starts_with("{\"status\":400,") { return json_response(400u16, detail) }
+    json_response(400u16, "{\"error\":${json_quote(msg)},\"status\":400}")
+}
+
 priv fn json_response(status: u16, body: str) -> http.Response {
     http.Response.bytes(status, std.bytes.of_str(body))
         .with_header("Content-Type", "application/json; charset=utf-8")
@@ -379,6 +385,7 @@ priv layer VeinApp(
     has_lease: bool,
     boot_instant: u64,
     signing_key: str,
+    fallback: str,
     event_key: str,
     admin_token: str,
     cell_epoch: u64,
@@ -775,7 +782,7 @@ priv layer VeinApp(
             }
             R_FN_REGISTER | R_FN_REGISTER_POST => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
-                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, true) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), fallback.clone(), prod_mode, ts_now, true) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: provide VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -800,7 +807,7 @@ priv layer VeinApp(
                         )
                     }
                     if prod_mode {
-                        if verify_app_url_ownership(app_url.clone(), app_name, signing_key.clone(), true, outbound_proxy.clone(), cell_epoch) is .Some(err_reason) {
+                        if verify_app_url_ownership(app_url.clone(), app_name, signing_key.clone(), fallback.clone(), true, outbound_proxy.clone(), cell_epoch) is .Some(err_reason) {
                             return with_epoch_header(
                                 move json_response(403u16, "{\"error\":${json_quote(err_reason)},\"status\":403}"),
                                 cell_epoch,
@@ -846,7 +853,7 @@ priv layer VeinApp(
                                 std.sys.Clock.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })
                                 backoff_ms = std.num.min(backoff_ms * 2, 50)
                             } else if msg.starts_with("invalid registration:") {
-                                break json_response(400u16, "{\"error\":${json_quote(msg)},\"status\":400}")
+                                break registration_response(msg)
                             } else {
                                 break json_response(503u16, "{\"error\":\"Storage unavailable: $msg\",\"status\":503}")
                             }
@@ -872,7 +879,7 @@ priv layer VeinApp(
                         cell_epoch,
                     )
                 }
-                match sync_app_url(store_lock, url, signing_key.clone(), prod_mode, outbound_proxy.clone(), cell_epoch, cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                match sync_app_url(store_lock, url, signing_key.clone(), fallback.clone(), prod_mode, outbound_proxy.clone(), cell_epoch, cell_state, lease_deadline_ms, has_lease, boot_instant) {
                     .Ok(count) => {
                         if count > 0u64 { waker.wake() }
                         json_response(200u16, "{\"status\":200,\"synced\":$count}")
@@ -885,8 +892,10 @@ priv layer VeinApp(
                             json_response(403u16, "{\"error\":${json_quote(reason)},\"status\":403,\"synced\":0}")
                         } else if msg.starts_with("storage:") {
                             json_response(503u16, "{\"error\":\"Storage unavailable: $msg\",\"status\":503}")
+                        } else if msg.starts_with("invalid registration: ") {
+                            registration_response(msg)
                         } else if msg == "bad_json" {
-                            json_response(502u16, "{\"error\":\"Invalid registration JSON from app\",\"status\":502}")
+                            json_response(400u16, "{\"error\":\"Invalid registration JSON from app\",\"status\":400}")
                         } else {
                             json_response(502u16, "{\"error\":${json_quote(msg)},\"status\":502}")
                         }
@@ -1037,7 +1046,7 @@ priv layer VeinApp(
                     return with_epoch_header(move json_response(200u16, "{\"runs\":[]}"), cell_epoch)
                 }
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "{}" }
-                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), fallback.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: connect poll requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -1091,7 +1100,7 @@ priv layer VeinApp(
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch {
                     _ => return with_epoch_header(move json_response(400u16, "{\"error\":\"Invalid UTF-8 ack body\",\"status\":400}"), cell_epoch)
                 }
-                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), fallback.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: connect ack requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -1294,7 +1303,7 @@ priv layer VeinApp(
             }
             R_RT_PUBLISH => {
                 let raw = try { std.text.from_utf8_slice(req.body_bytes())? } catch { _ => "" }
-                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                if !check_worker_auth(req, raw, admin_token.clone(), signing_key.clone(), fallback.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: realtime publish requires VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -1336,7 +1345,7 @@ priv layer VeinApp(
                 }
             }
             R_RT_LIST => {
-                if !check_worker_auth(req, "", admin_token.clone(), signing_key.clone(), prod_mode, ts_now, false) {
+                if !check_worker_auth(req, "", admin_token.clone(), signing_key.clone(), fallback.clone(), prod_mode, ts_now, false) {
                     return with_epoch_header(
                         move json_response(401u16, "{\"error\":\"Unauthorized: realtime messages require VEIN_ADMIN_TOKEN or VEIN_SIGNING_KEY auth\",\"status\":401}"),
                         cell_epoch,
@@ -1593,6 +1602,7 @@ pub fn main() -> u8 {
         } else {
             env_nonempty("VEIN_DB") ?? args.db.clone()
         }
+        let fallback = env_nonempty("INNGEST_SIGNING_KEY_FALLBACK") ?? ""
         let signing_key = if args.signing_key != "signkey-test-vein" {
             args.signing_key.clone()
         } else {
@@ -1989,6 +1999,7 @@ pub fn main() -> u8 {
             }
 
             let key_worker = signing_key.clone()
+            let fallback_worker = fallback.clone()
             let poll_worker = poll_ms
             let proxy_worker = outbound_proxy.clone()
             let waker_ch = std.sync.Channel.new<Option<std.sys.Waker>>(1u64)
@@ -1998,7 +2009,7 @@ pub fn main() -> u8 {
             provide { http.ClientFetch(fetch_cfg) } {
                 if initial_state == CELL_STATE_ACTIVE {
                     if app_url_opt is .Some(url) {
-                        match sync_app_url(store_shared, url.clone(), signing_key.clone(), prod_mode, outbound_proxy.clone(), cell_epoch, cell_state_shared, lease_deadline_shared, has_lease, boot_instant) {
+                        match sync_app_url(store_shared, url.clone(), signing_key.clone(), fallback.clone(), prod_mode, outbound_proxy.clone(), cell_epoch, cell_state_shared, lease_deadline_shared, has_lease, boot_instant) {
                             .Ok(n) => std.sys.Stdio.eprintln("vein: synced $n function(s) from $url")
                             .Err(msg) => std.sys.Stdio.eprintln("vein: WARNING: failed to sync from $url: $msg")
                         }
@@ -2035,6 +2046,7 @@ pub fn main() -> u8 {
                                     reactor_cfg,
                                     sw,
                                     key_worker.clone(),
+                                    fallback_worker.clone(),
                                     poll_worker,
                                     max_conc,
                                     stale_ms,
@@ -2151,7 +2163,7 @@ pub fn main() -> u8 {
                             std.sys.Waker.release(move wk)
                         }
 
-                        provide { VeinApp(store_shared, stop_shared, app_waker, busy_shared, cell_state_shared, observed_epoch_shared, fence_persisted_shared, lease_deadline_shared, has_lease, boot_instant, signing_key.clone(), event_key.clone(), admin_token.clone(), cell_epoch, prod_mode, outbound_proxy.clone()) } {
+                        provide { VeinApp(store_shared, stop_shared, app_waker, busy_shared, cell_state_shared, observed_epoch_shared, fence_persisted_shared, lease_deadline_shared, has_lease, boot_instant, signing_key.clone(), fallback.clone(), event_key.clone(), admin_token.clone(), cell_epoch, prod_mode, outbound_proxy.clone()) } {
                             // Keep the HTTP server alive during SIGTERM/SIGINT drain so in-flight functions
                             // calling back into Vein (step.sendEvent, realtime publish, connect ack) succeed
                             // and no replacement engine can bind the port until drain completes!

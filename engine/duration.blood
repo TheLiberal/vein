@@ -106,13 +106,10 @@ pub fn bytes_to_hex(data: [u8]) -> str ensures { result => result.len() == data.
 
 /// Compute Inngest-compatible HMAC-SHA256 request signature header value: `t=<ts>&s=<hex>`.
 pub fn sign_request(signing_key: str, body: str, ts_secs: i64) -> str {
-    let key_clean = if signing_key.starts_with("signkey-prod-") {
-        signing_key[13..signing_key.len()].clone()
-    } else if signing_key.starts_with("signkey-test-") {
-        signing_key[13..signing_key.len()].clone()
-    } else {
-        signing_key.clone()
-    }
+    sign_material(clean_signing_key(signing_key), body, ts_secs)
+}
+
+priv fn sign_material(key_clean: str, body: str, ts_secs: i64) -> str {
     let mac = std.crypto.HmacSha256.new(key_clean)
     mac.update(body)
     mac.update("$ts_secs")
