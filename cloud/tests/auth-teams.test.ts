@@ -475,3 +475,35 @@ test("bootstrap invitation limits are independent across organizations", async (
   await denied(invite(30), 429);
   await invite(31, other, "192.0.2.112");
 });
+
+test("admins cannot replace an owner's pending invitations", async () => {
+  const { token, org } = await login("invite-owner@example.com");
+  const adminEmail = "invite-admin@example.com";
+  const admin = await login(adminEmail);
+  await teams.handle(
+    "/team/invite",
+    { email: adminEmail, role: "admin" },
+    token,
+  );
+  await teams.handle(
+    "/team/accept",
+    { token: outbox.get("invite" + adminEmail) },
+    admin.token,
+  );
+  for (const role of ["owner", "admin", "developer"]) {
+    const email = "pending-" + role + "@example.com";
+    await teams.handle("/team/invite", { email, role }, token);
+    const original = outbox.get("invite" + email);
+    await denied(
+      teams.handle(
+        "/team/invite",
+        { org, email, role: "readonly" },
+        admin.token,
+      ),
+    );
+    expect(outbox.get("invite" + email)).toBe(original);
+    const recipient = await login(email);
+    await teams.handle("/team/accept", { token: original }, recipient.token);
+    expect((await access("/overview", recipient.token, org)).role).toBe(role);
+  }
+});

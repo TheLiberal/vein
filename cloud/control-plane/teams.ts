@@ -209,10 +209,16 @@ export class Teams {
           ]);
           if (!workspace.approved) await quota(q, "trial-invite:" + org, 5);
           await quota(q, "invite-mail", 1000);
-          await q(
-            "insert into invitations(digest,org,email,role,inviter) values($1,$2,$3,$4,$5) on conflict(org,email) do update set inviter=excluded.inviter,digest=excluded.digest,role=excluded.role,expires_at=excluded.expires_at",
-            [await digest(code), org, address, b.role, actor],
+          const updated = await q(
+            `insert into invitations(digest,org,email,role,inviter) values($1,$2,$3,$4,$5)
+             on conflict(org,email) do update set inviter=excluded.inviter,
+               digest=excluded.digest,role=excluded.role,expires_at=excluded.expires_at
+             where $6::boolean or invitations.expires_at <= now()
+                or (invitations.inviter=excluded.inviter and invitations.role in ('developer','readonly'))
+             returning email`,
+            [await digest(code), org, address, b.role, actor, role === "owner"],
           );
+          requireThat(updated.length, 403);
           await record("invite", address + " " + b.role);
           break;
         }
