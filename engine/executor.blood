@@ -161,7 +161,7 @@ priv enum StepOpcode {
     Step { id: str, data: str },
     Sleep { id: str, wake: i64 },
     Wait { id: str, event: str, condition: str, expires: i64 },
-    Invoke { id: str, target: str, data: str },
+    Invoke { id: str, target: str, payload: std.json.Value, deadline: i64 },
     StepError(str),
     Unknown(str),
     Malformed(str),
@@ -177,13 +177,18 @@ priv fn parse_opcode(obj: std.json.Value, now: i64) -> StepOpcode {
     if kind.is_empty() || id.trim().is_empty() { return .Malformed("missing op or id") }
     if kind == "Step" || kind == "StepRun" {
         let value = obj.get("data") ?? std.json.Value.Null
-        return .Step { id, data: "$value" }
+        return .Step { id, data: "{\"data\":$value}" }
     }
     if kind == "StepError" {
         let err = obj.get("error") ?? std.json.Value.Null
         let msg = op_string(err, "message")
         if msg.is_empty() { return .Malformed("missing error message") }
-        return .StepError(msg)
+        // Preserve the SDK error fields for storage and compensation. Older
+        // clients may still send only a message.
+        if op_string(err, "name").is_empty() {
+            return .StepError("{\"name\":\"Error\",\"message\":${json_quote(msg)}}")
+        }
+        return .StepError("$err")
     }
     let opts = obj.get("opts") ?? std.json.Value.Null
     match kind {
@@ -206,19 +211,25 @@ priv fn parse_opcode(obj: std.json.Value, now: i64) -> StepOpcode {
                 .None => ""
             }
             let timeout = if opts.get_view("timeout").is_some() { op_string(opts, "timeout") } else { "1h" }
-            let ms = try { parse_duration_ms(timeout)? } catch { _ => return .Malformed("invalid event timeout") }
-            if now > 9223372036854775807 - ms { return .Malformed("event timeout overflow") }
-            .Wait { id, event, condition, expires: now + ms }
+            let expires = if timeout.contains("T") {
+                try { parse_iso8601_ms(timeout)? } catch { _ => return .Malformed("invalid event deadline") }
+            } else {
+                let ms = try { parse_duration_ms(timeout)? } catch { _ => return .Malformed("invalid event timeout") }
+                if now > 9223372036854775807 - ms { return .Malformed("event timeout overflow") }
+                now + ms
+            }
+            .Wait { id, event, condition, expires }
         }
         "InvokeFunction" => {
             let target = op_string(opts, "function_id")
             if target.is_empty() { return .Malformed("missing function_id") }
             let payload = opts.get("payload") ?? std.json.Value.Null
-            let data = match payload.get_view("data") {
-                .Some(v) => { let value = v.to_owned(); "$value" }
-                .None => "{}"
-            }
-            .Invoke { id, target, data }
+            let deadline = if opts.get_view("timeout").is_some() {
+                let ms = try { parse_duration_ms(op_string(opts, "timeout"))? } catch { _ => return .Malformed("invalid invoke timeout") }
+                if now > 9223372036854775807 - ms { return .Malformed("invoke timeout overflow") }
+                now + ms
+            } else { 0 }
+            .Invoke { id, target, payload, deadline }
         }
         _ => .Unknown(kind)
     }
@@ -271,7 +282,9 @@ pub fn apply_run_response(
                         .Step { id, data } => pending.steps_json = merge_step_json(pending.steps_json.clone(), id, data)
                         .Unknown(name) => invalid = .Some("Unknown 206 opcode: $name")
                         .Malformed(reason) => invalid = .Some("Malformed 206 opcode: $reason")
-                        .StepError(msg) => failure = .Some(msg.clone())
+                        // The SDK places terminal failures first. Retain the
+                        // first failure while still committing every success.
+                        .StepError(msg) => { if failure.is_none() { failure = .Some(msg.clone()) } }
                         _ => { if control.is_none() { control = .Some(op.clone()) } }
                     }
                 }
@@ -292,7 +305,7 @@ pub fn apply_run_response(
         return match control {
             .Some(.Sleep { id, wake }) => (try st.sleep_run_with_steps(run.id, run.claim_gen, steps, id, wake)).is_ok()
             .Some(.Wait { id, event, condition, expires }) => (try st.wait_for_event_with_steps(run.id, run.claim_gen, steps, id, event, condition, expires, finish_ms)).is_ok()
-            .Some(.Invoke { id, target, data }) => (try st.invoke_child_with_steps(run.id, run.claim_gen, steps, id, target, data, finish_ms)).is_ok()
+            .Some(.Invoke { id, target, payload, deadline }) => (try st.invoke_child_with_steps(run.id, run.claim_gen, steps, id, target, payload, deadline, finish_ms)).is_ok()
             _ => (try st.save_steps_and_requeue(run.id, run.claim_gen, steps, finish_ms)).is_ok()
         }
     }
@@ -387,7 +400,8 @@ priv fn build_run_request(
             .with_header("X-Inngest-Run-Id", run.id.clone())?
             .with_header("X-Inngest-Attempt", "${run.attempt}")?
             .with_header("X-Inngest-Max-Attempts", "${run.max_attempts}")?
-            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, idle_ms: 300_000, total_ms: 800_000 })
+            // The SDK buffers until it knows the turn status. Allow the full turn before first byte.
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 800_000, idle_ms: 800_000, total_ms: 800_000 })
         let r2 = if use_proxy {
             r.with_header("X-Vein-Target-Url", invoke_url)?
         } else {

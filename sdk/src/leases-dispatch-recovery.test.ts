@@ -124,7 +124,7 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
           return opResponse({ op: "Sleep", id: "nap", opts: { duration: "2s" } });
         }
         if ("charge" in body.steps) {
-          return Response.json({ done: true, charge: body.steps.charge });
+          return Response.json({ done: true, charge: body.steps.charge.data });
         }
         chargeInvocations++;
         concurrent++;
@@ -558,7 +558,7 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
             { status: 206, headers: { "Content-Type": "application/json" } }
           );
         }
-        return Response.json({ a: body.steps["step-a"], attemptSeen });
+        return Response.json({ a: body.steps["step-a"].data, attemptSeen });
       },
     });
     cleanupServers.push(app);
@@ -577,6 +577,27 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
 
     expect(stepACount).toBe(1);
     expect(done.output).toEqual({ a: "saved-a", attemptSeen: 2 });
+  });
+
+  test("a message-only StepError preserves JSON text as the error message", async () => {
+    const message = JSON.stringify({ name: "inner", message: "literal", detail: 42 });
+    const app = Bun.serve({
+      port: 0,
+      fetch: () => opResponse({ op: "StepError", id: "literal", error: { message } }),
+    });
+    cleanupServers.push(app);
+    const port = 19371;
+    await spawnVein(port, makeTempDb("vein-literal-"), []);
+    await registerApp(port, "literal", `http://127.0.0.1:${app.port}/x`, [
+      { id: "literal", retries: 0, triggers: [{ event: "literal/go" }] },
+    ]);
+    await sendEvents(port, { name: "literal/go", data: {} });
+    const failed = await waitFor(async () => {
+      const runs: any = await (await fetch(`http://127.0.0.1:${port}/v1/runs`)).json();
+      return runs.data.find((run: any) => run.functionId === "literal" && run.status === "FAILED");
+    });
+    expect(failed.error.message).toBe(message);
+    expect(failed.error.name).toBe("Error");
   });
 
   test("10. oversized (>16 MiB) response body fails instead of truncating as COMPLETED", async () => {
@@ -732,7 +753,7 @@ describe("PR Group 2: Leases, Zero-HOL Dispatch, Boot Recovery, Backoff, Idle CP
             { status: 206, headers: { "Content-Type": "application/json" } }
           );
         }
-        return Response.json({ charge: body.steps.charge });
+        return Response.json({ charge: body.steps.charge.data });
       },
     });
     cleanupServers.push(app);
@@ -1003,7 +1024,7 @@ test("Connect requires admin auth and rejects missing, stale and duplicate gener
   })).status).toBe(200);
   const second: any = await (await post("poll", poll)).json();
   expect(second.runs[0].claimGen).toBeGreaterThan(claimGen);
-  expect(second.runs[0].payload.steps.a).toBe(1);
+  expect(second.runs[0].payload.steps.a).toEqual({ data: 1 });
   expect((await post("ack", { ...ack, claimGen })).status).toBe(409);
   const fresh = { ...ack, claimGen: second.runs[0].claimGen };
   expect((await post("ack", fresh)).status).toBe(200);
@@ -1022,6 +1043,8 @@ test("upgrading an active Connect lease preserves its generation and renewal tim
     legacy.exec(`
       ALTER TABLE runs RENAME COLUMN claim_gen TO lease_token;
       ALTER TABLE runs RENAME COLUMN claimed_at_ms TO leased_at_ms;
+      DROP INDEX idx_invoke_deadline;
+      ALTER TABLE runs DROP COLUMN invoke_deadline_ms;
       ALTER TABLE runs DROP COLUMN waiting_child_id;
       INSERT INTO runs (id, fn_id, app_url, event_id, event_json, events_json, status,
                         run_after_ms, created_at_ms, started_at_ms, leased_at_ms, lease_token)
@@ -1034,8 +1057,8 @@ test("upgrading an active Connect lease preserves its generation and renewal tim
   await spawnVein(port, path);
   const migrated = new Database(path, { readonly: true });
   try {
-    expect(migrated.query("SELECT status, claim_gen, claimed_at_ms, started_at_ms FROM runs WHERE id = 'old'").get())
-      .toEqual({ status: "RUNNING", claim_gen: 17, claimed_at_ms: now, started_at_ms: 1 });
+    expect(migrated.query("SELECT status, claim_gen, claimed_at_ms, started_at_ms, invoke_deadline_ms FROM runs WHERE id = 'old'").get())
+      .toEqual({ status: "RUNNING", claim_gen: 17, claimed_at_ms: now, started_at_ms: 1, invoke_deadline_ms: 0 });
   } finally {
     migrated.close();
   }

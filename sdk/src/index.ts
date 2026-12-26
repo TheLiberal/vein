@@ -64,6 +64,7 @@ export type {
   SendEventHookInput,
   SendEventHookOutput,
   StepIdOrOptions,
+  StepReturn,
   StepTools,
   ThrottleOption,
   TimeoutsOption,

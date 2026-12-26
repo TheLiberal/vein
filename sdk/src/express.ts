@@ -20,7 +20,7 @@ async function readRawBody(req: any): Promise<string | Uint8Array | undefined> {
       return merged;
     }
   }
-  return JSON.stringify(req.body ?? {});
+  return req.body == null ? undefined : JSON.stringify(req.body);
 }
 
 /**

@@ -1,14 +1,15 @@
 import { SDK_HEADER, SDK_VERSION } from "./version.js";
 import type { Inngest } from "./client.js";
 import {
-  internalEvents,
-  NonRetriableError,
-  RetryAfterError,
-  StepInterrupt,
+  describeError,
+  readRetryAfter,
+  retryHeader,
+  isTerminalError,
 } from "./errors.js";
 import type { InngestFunction } from "./function.js";
-import { createStepTurn } from "./step.js";
-import type { EventPayload, MiddlewareRunHooks } from "./types.js";
+import { createStepTurn, validStepMap } from "./step.js";
+import { executeTurn, validEventBatch } from "./execution.js";
+import type { EventPayload, FunctionRunHookArgs } from "./types.js";
 
 export const _INTERNAL_CONNECT_DISPATCH = Symbol("vein.internal.connectDispatch");
 
@@ -18,30 +19,11 @@ export interface ServeHandlerOptions {
   servePath?: string;
   serveHost?: string;
   signingKey?: string;
+  /** Compatibility option. HTTP status and headers require buffering the turn. */
   streaming?: "allow" | "force" | false;
   logLevel?: "fatal" | "error" | "warn" | "info" | "debug" | "silent";
   /** @internal */
   [_INTERNAL_CONNECT_DISPATCH]?: boolean;
-}
-
-function formatRetryAfterSeconds(retryAfter: string | number | Date): string {
-  if (retryAfter instanceof Date) {
-    return String(Math.max(1, Math.ceil((retryAfter.getTime() - Date.now()) / 1000)));
-  }
-  if (typeof retryAfter === "number") {
-    return String(Math.max(1, Math.ceil(retryAfter)));
-  }
-  const m = String(retryAfter).trim().match(/^(\d+)(ms|s|m|h|d)?$/);
-  if (m) {
-    const n = Number(m[1]);
-    const unit = m[2] ?? "s";
-    if (unit === "ms") return String(Math.max(1, Math.ceil(n / 1000)));
-    if (unit === "s") return String(n);
-    if (unit === "m") return String(n * 60);
-    if (unit === "h") return String(n * 3600);
-    if (unit === "d") return String(n * 86400);
-  }
-  return "60";
 }
 
 async function computeHmacHex(signingKey: string, message: string): Promise<string> {
@@ -347,8 +329,26 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       );
     }
 
+    if (typeof body?.event?.name !== "string") {
+      return Response.json(
+        { error: "Missing event name" },
+        { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
+    if (body.events !== undefined && !validEventBatch(body.events)) {
+      return Response.json(
+        { error: "Invalid event batch" },
+        { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
     const event = body.event;
-    const events = body.events && body.events.length > 0 ? body.events : [event];
+    const events = body.events?.length ? body.events : [event];
+    if (body.steps !== undefined && !validStepMap(body.steps)) {
+      return Response.json(
+        { error: "Invalid step map" },
+        { status: 400, headers: { "X-Inngest-No-Retry": "true" } }
+      );
+    }
     const memoizedSteps = body.steps ?? {};
     const runId = body.ctx?.run_id ?? req.headers.get("x-inngest-run-id") ?? "";
     const attempt =
@@ -363,19 +363,14 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       typeof body.ctx?.replay_count === "number" ? body.ctx.replay_count : undefined;
     const stepTurn = createStepTurn({
       memoizedSteps,
-      sendEvents: (payloads) => client.send(payloads),
+      sendEvents: (payloads) => fn.client.sendWithTransport(payloads, undefined, fn),
       appId: client.id,
       runId,
       replayCount,
     });
     const step = stepTurn.step;
 
-    const isOwnFailure =
-      event?.name === internalEvents.FunctionFailed &&
-      typeof fn.opts.onFailure === "function" &&
-      event?.data?.function_id === fn.id(client.id);
-
-    let runCtx: Record<string, any> = {
+    const runCtx: FunctionRunHookArgs["ctx"] = {
       event,
       events,
       step,
@@ -383,227 +378,50 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       runId,
       attempt,
       maxAttempts,
-      ...(isOwnFailure
-        ? {
-            error: Object.assign(
-              new Error(event?.data?.error?.message ?? "Function failed"),
-              {
-                name: event?.data?.error?.name ?? "Error",
-                stack: event?.data?.error?.stack,
-              }
-            ),
-          }
-        : {}),
     };
 
-    // Initialize all middleware (client-level + function-level)
-    const allMiddleware = [...client.middleware, ...(fn.opts.middleware ?? [])];
-    const runHooksList: MiddlewareRunHooks[] = [];
-
-    for (const mw of allMiddleware) {
-      const reg = await mw.init({ client, fn });
-      if (reg.onFunctionRun) {
-        const hooks = await reg.onFunctionRun({
-          ctx: runCtx as any,
-          fn,
-          steps: memoizedSteps,
-          reqArgs: [req],
-        });
-        runHooksList.push(hooks);
-      }
-    }
-
-    // transformInput
-    for (const hooks of runHooksList) {
-      if (hooks.transformInput) {
-        const transformed = await hooks.transformInput({
-          ctx: runCtx,
-          fn,
-          steps: memoizedSteps,
-        });
-        if (transformed?.ctx) {
-          runCtx = { ...runCtx, ...transformed.ctx };
-        }
-      }
-    }
-
-    for (const hooks of runHooksList) {
-      if (hooks.beforeExecution) await hooks.beforeExecution();
-    }
-
-    const execTurn = async (): Promise<{
-      status: number;
-      headers: Record<string, string>;
-      body: string;
-    }> => {
-      let resultData: any = undefined;
-      let resultError: any = undefined;
-      let interrupt: StepInterrupt | undefined = undefined;
-
-      try {
-        const targetHandler = isOwnFailure ? fn.opts.onFailure! : fn.fn;
-        const outcome = await Promise.race([
-          Promise.resolve()
-            .then(() => targetHandler(runCtx))
-            .then((data) => ({ kind: "done" as const, data })),
-          stepTurn.turnInterrupt.then((intr) => ({ kind: "interrupt" as const, intr })),
-        ]);
-        if (outcome.kind === "interrupt") {
-          interrupt = outcome.intr;
-        } else {
-          resultData = outcome.data;
-        }
-      } catch (err) {
-        if (err instanceof StepInterrupt) {
-          interrupt = err;
-        } else {
-          resultError = err;
-        }
-      } finally {
-        stepTurn.dispose();
-      }
-
-      for (const hooks of runHooksList) {
-        if (hooks.afterExecution) await hooks.afterExecution();
-      }
-
-      if (interrupt) {
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-          "X-Inngest-SDK": SDK_HEADER,
-        };
-        if (interrupt.noRetry) {
-          headers["X-Inngest-No-Retry"] = "true";
-        }
-        for (const hooks of runHooksList) {
-          if (hooks.beforeResponse) await hooks.beforeResponse();
-        }
-        return { status: 206, headers, body: JSON.stringify(interrupt.opcodes) };
-      }
-
-      let resultBox: { data?: any; error?: any } = {
-        data: resultData,
-        error: resultError,
+    const { interrupt, result: resultBox } = await executeTurn(
+      fn, runCtx, memoizedSteps, stepTurn, [req], client.id
+    );
+    if (interrupt) {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Inngest-SDK": SDK_HEADER,
       };
-      for (const hooks of runHooksList) {
-        if (hooks.transformOutput) {
-          const transformed = await hooks.transformOutput({ result: resultBox });
-          if (transformed?.result) {
-            resultBox = { ...resultBox, ...transformed.result };
-          }
-        }
+      const delay = interrupt.retryAfter;
+      if (delay) headers["Retry-After"] = delay;
+      if (interrupt.noRetry) {
+        headers["X-Inngest-No-Retry"] = "true";
       }
-
-      for (const hooks of runHooksList) {
-        if (hooks.finished) {
-          await hooks.finished({ result: resultBox });
-        }
-      }
-
-      for (const hooks of runHooksList) {
-        if (hooks.beforeResponse) {
-          await hooks.beforeResponse();
-        }
-      }
-
-      if (resultBox.error !== undefined) {
-        const err = resultBox.error;
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-          "X-Inngest-SDK": SDK_HEADER,
-        };
-        let status = 500;
-        if (
-          err instanceof NonRetriableError ||
-          (err instanceof Error && (err as any).noRetry === true)
-        ) {
-          status = 400;
-          headers["X-Inngest-No-Retry"] = "true";
-        } else if (
-          err instanceof RetryAfterError ||
-          (err instanceof Error && err.name === "RetryAfterError")
-        ) {
-          status = 500;
-          headers["Retry-After"] = formatRetryAfterSeconds((err as any).retryAfter ?? 60);
-        }
-
-        const payload =
-          err instanceof Error
-            ? { name: err.name, message: err.message, stack: err.stack }
-            : { name: "Error", message: String(err) };
-
-        return { status, headers, body: JSON.stringify(payload) };
-      }
-
-      return {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Inngest-SDK": SDK_HEADER,
-        },
-        body: JSON.stringify(resultBox.data === undefined ? null : resultBox.data),
-      };
-    };
-
-    // Streaming keepalive mode (`streaming: 'force'`) prevents Vercel/proxy idle timeouts
-    // on long-running steps by emitting periodic whitespace bytes while executing.
-    if (opts.streaming === "force") {
-      const encoder = new TextEncoder();
-      const resultPromise = execTurn();
-      let settled = false;
-      resultPromise.finally(() => {
-        settled = true;
-      });
-
-      // Wait briefly (25ms) so fast turns return exact HTTP status (200/206/400/500)
-      // without streaming overhead; long turns stream keepalive spaces cleanly.
-      const fastOutcome = await Promise.race([
-        resultPromise.then((r) => ({ fast: true as const, r })),
-        new Promise<{ fast: false }>((res) => setTimeout(() => res({ fast: false }), 25)),
-      ]);
-
-      if (fastOutcome.fast) {
-        return new Response(fastOutcome.r.body, {
-          status: fastOutcome.r.status,
-          headers: fastOutcome.r.headers,
-        });
-      }
-
-      const stream = new ReadableStream({
-        async start(controller) {
-          const timer = setInterval(() => {
-            if (!settled) {
-              try {
-                controller.enqueue(encoder.encode(" "));
-              } catch {}
-            }
-          }, 5000);
-          try {
-            const finalRes = await resultPromise;
-            clearInterval(timer);
-            controller.enqueue(encoder.encode(finalRes.body));
-            controller.close();
-          } catch (e) {
-            clearInterval(timer);
-            controller.error(e);
-          }
-        },
-      });
-
-      return new Response(stream, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Inngest-SDK": SDK_HEADER,
-          "X-Vein-Streaming": "keepalive",
-        },
-      });
+      return Response.json(interrupt.opcodes, { status: 206, headers });
     }
 
-    const finalRes = await execTurn();
-    return new Response(finalRes.body, {
-      status: finalRes.status,
-      headers: finalRes.headers,
+    if (resultBox.error !== undefined) {
+      const err = resultBox.error;
+      const payload = describeError(err);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Inngest-SDK": SDK_HEADER,
+      };
+      let status = 500;
+      if (isTerminalError(err)) {
+        status = 400;
+        headers["X-Inngest-No-Retry"] = "true";
+      } else {
+        const { seconds, deadlineMs } = readRetryAfter(err, payload.name);
+        const delay = retryHeader(seconds, deadlineMs);
+        if (delay) headers["Retry-After"] = delay;
+      }
+
+      return Response.json(payload, { status, headers });
+    }
+
+    return new Response(resultBox.json, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Inngest-SDK": SDK_HEADER,
+      },
     });
   }
 

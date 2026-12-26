@@ -60,6 +60,11 @@ const multiStepFn = vein.createFunction(
   { id: "multi-step", name: "Multi Step Pipeline", retries: 1 },
   { event: "test/multi-step" },
   async ({ event, step, traceTag }) => {
+    const [data, error] = await Promise.all([
+      step.run("data-object", async () => { await Bun.sleep(45); return { data: 123 }; }),
+      step.run("error-object", () => ({ error: "none" })),
+    ]);
+    if (data.data !== 123 || error.error !== "none") throw new Error("step envelope lost");
     const a = await step.run("step-one", async () => {
       step1Executions.push(event.data.orderId);
       return { doubled: event.data.n * 2, tag: traceTag };
@@ -93,8 +98,10 @@ const childFn = vein.createFunction(
   { id: "child-worker" },
   { event: "test/child-unused" },
   async ({ event, step }) => {
+    if (event.data.slow) await step.sleep("delay", "2s");
     const res = await step.run("compute", async () => ({
       greeting: `hello ${event.data.who}`,
+      user: event.user, version: event.v,
     }));
     return res;
   }
@@ -107,8 +114,21 @@ const parentInvokeFn = vein.createFunction(
     const childResult = await step.invoke("call-child", {
       function: childFn,
       data: { who: event.data.who },
+      user: { id: "operator" }, v: "v2",
     });
-    return { parentSaw: childResult.greeting };
+    return { parentSaw: childResult.greeting, user: childResult.user, version: childResult.version };
+  }
+);
+
+const invokeTimeoutFn = vein.createFunction(
+  { id: "invoke-timeout", retries: 0 }, { event: "test/invoke-timeout" },
+  async ({ step }) => {
+    try {
+      await step.invoke("slow-child", { function: childFn, data: { slow: true }, timeout: "0.1s" });
+      return "unexpected success";
+    } catch (error: any) {
+      return [error.name, error.cause?.name, error.stepId];
+    }
   }
 );
 
@@ -118,10 +138,26 @@ const waitForEventFn = vein.createFunction(
   async ({ event, step }) => {
     const approval = await step.waitForEvent("await-approval", {
       event: "test/approved",
-      timeout: "10s",
+      timeout: new Date(Date.now() + 10000),
       if: "event.data.ticketId == async.data.ticketId",
     });
     return { approvedBy: approval?.data?.by ?? null };
+  }
+);
+
+const startedWrites: string[] = [];
+const retryWritesFn = vein.createFunction(
+  { id: "retry-writes", retries: 1 },
+  { event: "test/retry-writes" },
+  async ({ attempt, step }) => {
+    let written!: () => void;
+    const signal = new Promise<void>(resolve => { written = resolve; });
+    const [a, b] = await Promise.all([
+      step.run("write", () => { startedWrites.push("write"); written(); return 1; }),
+      step.run("slow", async () => { await Bun.sleep(25); startedWrites.push("slow"); return 2; }),
+      attempt === 0 ? signal.then(() => { throw new Error("transient"); }) : undefined,
+    ]);
+    return { sum: a + b, attempt };
   }
 );
 
@@ -144,12 +180,21 @@ const nonRetriableFn = vein.createFunction(
     onFailure: async ({ event, error }) => {
       onFailureReceived.push({
         fnId: event.data.function_id,
+        name: error.name,
+        hasStack: Boolean(error.stack?.includes(error.message)),
         msg: error.message,
       });
     },
   },
   { event: "test/fatal" },
-  async () => {
+  async ({ event, step }) => {
+    if (event.data.insideStep) {
+      return Promise.all([
+        step.run("fatal", () => { throw new NonRetriableError("Step failed"); }),
+        step.run("transient", () => { throw new Error("Network failed"); }),
+      ]);
+    }
+    await Bun.sleep(45);
     throw new NonRetriableError("Invalid input — do not retry");
   }
 );
@@ -204,6 +249,21 @@ async function waitFor<T>(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
+const registeredFunctions = [
+  multiStepFn,
+  downstreamFn,
+  childFn,
+  parentInvokeFn,
+  invokeTimeoutFn,
+  waitForEventFn,
+  flakyFn,
+  retryWritesFn,
+  nonRetriableFn,
+  cancelableFn,
+  debouncedFn,
+  idempotentFn,
+];
+
 beforeAll(async () => {
   tempDir = mkdtempSync(join(tmpdir(), "vein-e2e-"));
   const dbPath = join(tempDir, "vein.db");
@@ -234,19 +294,9 @@ beforeAll(async () => {
 
   // Start the app HTTP server with Vein SDK `serve(...)`
   const handler = serve({
+    streaming: "force",
     client: vein,
-    functions: [
-      multiStepFn,
-      downstreamFn,
-      childFn,
-      parentInvokeFn,
-      waitForEventFn,
-      flakyFn,
-      nonRetriableFn,
-      cancelableFn,
-      debouncedFn,
-      idempotentFn,
-    ],
+    functions: registeredFunctions,
   });
 
   appServer = Bun.serve({
@@ -267,7 +317,7 @@ beforeAll(async () => {
     body: JSON.stringify({ url: APP_URL }),
   });
   const syncJson = (await syncRes.json()) as { synced: number };
-  expect(syncJson.synced).toBe(10);
+  expect(syncJson.synced).toBe(registeredFunctions.length);
 });
 
 afterAll(() => {
@@ -281,7 +331,7 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
     const h = (await fetch(`${VEIN_URL}/health`).then((r) => r.json())) as any;
     expect(h.engine).toBe("vein");
     expect(h.language).toBe("blood");
-    expect(h.functions).toBe(10);
+    expect(h.functions).toBe(registeredFunctions.length);
 
     const ui = await fetch(`${VEIN_URL}/`).then((r) => r.text());
     expect(ui).toContain("VEIN");
@@ -326,7 +376,16 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
       );
     });
 
-    expect(parentRun.output).toEqual({ parentSaw: "hello Blood" });
+    expect(parentRun.output).toEqual({ parentSaw: "hello Blood", user: { id: "operator" }, version: "v2" });
+  });
+
+  test("step.invoke resumes the parent with a catchable timeout", async () => {
+    await vein.send({ name: "test/invoke-timeout", data: {} });
+    const run = await waitFor(async () => {
+      const runs = await fetch(`${VEIN_URL}/v1/runs`).then(r => r.json());
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-invoke-timeout" && r.status === "COMPLETED");
+    });
+    expect(run.output).toEqual(["StepError", "TimeoutError", "slow-child"]);
   });
 
   test("step.waitForEvent suspends and wakes on matching CEL event", async () => {
@@ -364,6 +423,16 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
     expect(doneRun.output).toEqual({ approvedBy: "alice" });
   });
 
+  test("a handler rejection commits started sibling writes before retry", async () => {
+    await vein.send({ name: "test/retry-writes", data: {} });
+    const done = await waitFor(async () => {
+      const runs = await fetch(`${VEIN_URL}/v1/runs`).then(r => r.json());
+      return runs.data.find((r: any) => r.functionId === "vein-e2e-retry-writes" && r.status === "COMPLETED");
+    });
+    expect(done.output).toEqual({ sum: 3, attempt: 1 });
+    expect(startedWrites).toEqual(["write", "slow"]);
+  });
+
   test("automatic retry recovers from transient failure", async () => {
     await vein.send({ name: "test/flaky", data: {} });
 
@@ -388,6 +457,15 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
     });
     expect(failedRun.attempt).toBe(0);
     expect(failedRun.error.message).toContain("Invalid input");
+    await waitFor(() => onFailureReceived.length > 0);
+    expect(onFailureReceived).toEqual([{
+      fnId: "vein-e2e-fatal-job", name: "NonRetriableError", hasStack: true, msg: "Invalid input — do not retry",
+    }]);
+    await vein.send({ name: "test/fatal", data: { insideStep: true } });
+    await waitFor(() => onFailureReceived.length === 2);
+    expect(onFailureReceived[1]).toEqual({
+      fnId: "vein-e2e-fatal-job", name: "NonRetriableError", hasStack: true, msg: "Step failed",
+    });
   });
 
   test("cancelOn cancels active sleeping run immediately", async () => {
