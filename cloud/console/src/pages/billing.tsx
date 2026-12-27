@@ -41,7 +41,7 @@ const KIND_LABELS: Record<string, string> = {
   adjust: "Payment adjustment",
 };
 
-export function BillingPage() {
+export function BillingPage({ embedded = false }: { embedded?: boolean }) {
   const { overview, isLocal, api, refreshOverview } = useCloud();
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [amount, setAmount] = useState("2900");
@@ -138,14 +138,22 @@ export function BillingPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Billing</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+        {!embedded ? (
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Billing</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {isLocal
+                ? "Simulated payments only. No card is charged in local mode."
+                : "Checkout uses the Vein Stripe sandbox."}
+            </p>
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
             {isLocal
-              ? "Simulated payments only. No card is charged in local demo mode."
+              ? "Simulated payments only. No card is charged in local mode."
               : "Checkout uses the Vein Stripe sandbox."}
           </p>
-        </div>
+        )}
         <Button onClick={() => setTopUpOpen(true)}>
           <Plus className="size-4" />
           Top up credits

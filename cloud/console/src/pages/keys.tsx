@@ -17,7 +17,7 @@ import type { ApiKey } from "@/lib/api";
 import { useCloud } from "@/lib/cloud-context";
 import { formatDateTime } from "@/lib/utils";
 
-export function KeysPage() {
+export function KeysPage({ embedded = false }: { embedded?: boolean }) {
   const { overview, selectedTenant, api, refreshOverview } = useCloud();
   const [createOpen, setCreateOpen] = useState(false);
   const [revokeKeyId, setRevokeKeyId] = useState<string | null>(null);
@@ -117,16 +117,26 @@ export function KeysPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">API keys</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+        {!embedded ? (
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">API keys</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Event ingestion keys scoped to{" "}
+              <span className="font-medium text-foreground">
+                {selectedTenant?.name ?? "your app"}
+              </span>
+              .
+            </p>
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
             Event ingestion keys scoped to{" "}
             <span className="font-medium text-foreground">
               {selectedTenant?.name ?? "your app"}
             </span>
             .
           </p>
-        </div>
+        )}
         <Button disabled={!selectedTenant} onClick={() => setCreateOpen(true)}>
           <Plus className="size-4" />
           Create key

@@ -45,6 +45,9 @@ interface CloudContextValue {
     body?: Record<string, unknown>,
   ) => Promise<T>;
   refreshOverview: () => Promise<void>;
+  // User preferences
+  advancedMode: boolean;
+  setAdvancedMode: (enabled: boolean) => void;
   // Local browser-only AES-256-GCM payload decryption key
   payloadKey: CryptoKey | null;
   unlockPayloadKey: (rawKey: string) => Promise<void>;
@@ -67,6 +70,21 @@ export function CloudProvider({ children }: { children: ReactNode }) {
   const [selectedTenantId, setSelectedTenantIdState] = useState<
     string | undefined
   >(undefined);
+  const [advancedMode, setAdvancedModeState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("vein-advanced") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const setAdvancedMode = useCallback((enabled: boolean) => {
+    setAdvancedModeState(enabled);
+    try {
+      localStorage.setItem("vein-advanced", enabled ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [payloadKey, setPayloadKey] = useState<CryptoKey | null>(null);
   const [decryptDialogOpen, setDecryptDialogOpen] = useState(false);
   const [pendingMagicToken, setPendingMagicToken] = useState<string | null>(
@@ -235,6 +253,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     api,
     tenantApi,
     refreshOverview,
+    advancedMode,
+    setAdvancedMode,
     payloadKey,
     unlockPayloadKey,
     forgetPayloadKey,

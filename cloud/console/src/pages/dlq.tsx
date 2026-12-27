@@ -29,7 +29,7 @@ interface BulkPreview {
   snapshot: unknown;
 }
 
-export function DlqPage() {
+export function DlqPage({ embedded = false }: { embedded?: boolean }) {
   const { selectedTenant, tenantApi } = useCloud();
   const [functionId, setFunctionId] = useState("");
   const [env, setEnv] = useState("prod");
@@ -166,15 +166,22 @@ export function DlqPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            Dead letters &amp; bulk actions
-          </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
+        {!embedded ? (
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">
+              Dead letters &amp; bulk actions
+            </h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Preview up to 10,000 runs using an exact function ID and
+              environment.
+            </p>
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">
             Preview up to 10,000 runs using an exact function ID and
             environment.
           </p>
-        </div>
+        )}
         <div className="flex items-center gap-2">
           <Button
             variant="outline"

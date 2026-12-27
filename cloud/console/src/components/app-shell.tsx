@@ -2,9 +2,6 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import {
   Activity,
   BookOpen,
-  CreditCard,
-  Inbox,
-  Key,
   Layers,
   Link2,
   LogOut,
@@ -13,6 +10,8 @@ import {
   Radio,
   RefreshCw,
   Server,
+  Settings,
+  SlidersHorizontal,
   Unlock,
   UserPlus,
   X,
@@ -36,25 +35,12 @@ import { beginOAuth } from "@/lib/api";
 import { useCloud } from "@/lib/cloud-context";
 import { cn } from "@/lib/utils";
 
-const NAV_GROUPS = [
-  {
-    label: "Platform",
-    items: [
-      { to: "/", label: "Overview", icon: Server },
-      { to: "/runs", label: "Runs", icon: Activity },
-      { to: "/events", label: "Events", icon: Radio },
-      { to: "/functions", label: "Functions & crons", icon: Layers },
-      { to: "/dlq", label: "DLQ & bulk", icon: Inbox },
-    ],
-  },
-  {
-    label: "Workspace",
-    items: [
-      { to: "/keys", label: "API keys", icon: Key },
-      { to: "/billing", label: "Billing", icon: CreditCard },
-      { to: "/quickstart", label: "Quickstart", icon: BookOpen },
-    ],
-  },
+const PRIMARY_NAV = [
+  { to: "/", label: "Overview", icon: Server },
+  { to: "/runs", label: "Runs", icon: Activity },
+  { to: "/events", label: "Events", icon: Radio },
+  { to: "/functions", label: "Functions", icon: Layers },
+  { to: "/settings", label: "Settings", icon: Settings },
 ] as const;
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -71,6 +57,8 @@ export function AppShell({ children }: { children: ReactNode }) {
     logout,
     api,
     token,
+    advancedMode,
+    setAdvancedMode,
     payloadKey,
     forgetPayloadKey,
     decryptDialogOpen,
@@ -132,96 +120,121 @@ export function AppShell({ children }: { children: ReactNode }) {
         </button>
       </div>
 
-      {/* Workspace & Tenant selectors */}
-      <div className="space-y-2.5 border-b border-sidebar-border px-3 py-3">
-        {isSessionToken && orgs.length > 0 && (
-          <div className="space-y-1">
-            <div className="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-              Workspace
+      {/* Workspace & App selectors */}
+      {(tenants.length > 0 || (isSessionToken && orgs.length > 0)) && (
+        <div className="space-y-2.5 border-b border-sidebar-border px-3 py-3">
+          {isSessionToken && orgs.length > 0 && (
+            <div className="space-y-1">
+              <div className="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                Workspace
+              </div>
+              <Select
+                ariaLabel="Workspace"
+                value={org ?? orgs[0]?.org ?? ""}
+                onValueChange={switchWorkspace}
+                options={orgs.map((row) => ({
+                  value: row.org,
+                  label: `${row.org} (${row.role})`,
+                }))}
+                className="h-8 text-xs"
+              />
             </div>
-            <Select
-              ariaLabel="Workspace"
-              value={org ?? orgs[0]?.org ?? ""}
-              onValueChange={switchWorkspace}
-              options={orgs.map((row) => ({
-                value: row.org,
-                label: `${row.org} (${row.role})`,
-              }))}
-              className="h-8 text-xs"
-            />
-          </div>
-        )}
-        <div className="space-y-1">
-          <div className="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-            App
-          </div>
-          {tenants.length > 0 ? (
-            <Select
-              ariaLabel="App"
-              value={selectedTenant?.id ?? ""}
-              onValueChange={setSelectedTenantId}
-              options={tenants.map((t) => ({
-                value: t.id,
-                label: `${t.name} · ${t.host.toUpperCase()}`,
-              }))}
-              className="h-8 text-xs"
-            />
-          ) : (
+          )}
+          {tenants.length > 0 && (
+            <div className="space-y-1">
+              <div className="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                App
+              </div>
+              <Select
+                ariaLabel="App"
+                value={selectedTenant?.id ?? ""}
+                onValueChange={setSelectedTenantId}
+                options={tenants.map((t) => ({
+                  value: t.id,
+                  label: `${t.name} · ${t.host.toUpperCase()}`,
+                }))}
+                className="h-8 text-xs"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Primary navigation */}
+      <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4">
+        {PRIMARY_NAV.map((item) => {
+          const Icon = item.icon;
+          const active =
+            item.to === "/"
+              ? pathname === "/"
+              : item.to === "/runs"
+                ? pathname.startsWith("/runs") || pathname.startsWith("/dlq")
+                : item.to === "/settings"
+                  ? pathname.startsWith("/settings") ||
+                    pathname.startsWith("/keys") ||
+                    pathname.startsWith("/billing")
+                  : pathname.startsWith(item.to);
+          const disabled =
+            tenants.length === 0 &&
+            (item.to === "/runs" ||
+              item.to === "/events" ||
+              item.to === "/functions");
+          return (
+            <Link
+              key={item.to}
+              to={item.to}
+              onClick={() => setMobileOpen(false)}
+              className={cn(
+                "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+                active
+                  ? "bg-primary/12 text-foreground border border-primary/25"
+                  : "text-sidebar-foreground/80 border border-transparent hover:bg-sidebar-accent hover:text-foreground",
+                disabled && "opacity-45",
+              )}
+            >
+              <Icon
+                className={cn(
+                  "size-4",
+                  active ? "text-primary" : "text-muted-foreground",
+                )}
+              />
+              {item.label}
+            </Link>
+          );
+        })}
+
+        {tenants.length === 0 && (
+          <div className="pt-3">
             <Link
               to="/"
               onClick={() => setMobileOpen(false)}
-              className="flex items-center gap-1.5 rounded-md border border-border bg-card/60 px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+              className="flex items-center gap-2 rounded-lg border border-dashed border-primary/35 bg-primary/5 px-2.5 py-2 text-xs font-medium text-rose-300 hover:bg-primary/10 transition-colors"
             >
               <Plus className="size-3.5" />
-              Create first app
+              Create your first app
             </Link>
-          )}
-        </div>
-      </div>
-
-      {/* Navigation */}
-      <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
-        {NAV_GROUPS.map((group) => (
-          <div key={group.label} className="space-y-1">
-            <div className="px-2.5 pb-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground/80">
-              {group.label}
-            </div>
-            {group.items.map((item) => {
-              const Icon = item.icon;
-              const active =
-                item.to === "/"
-                  ? pathname === "/"
-                  : pathname.startsWith(item.to);
-              return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  onClick={() => setMobileOpen(false)}
-                  className={cn(
-                    "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
-                    active
-                      ? "bg-primary/12 text-foreground border border-primary/25"
-                      : "text-sidebar-foreground/80 border border-transparent hover:bg-sidebar-accent hover:text-foreground",
-                  )}
-                >
-                  <Icon
-                    className={cn(
-                      "size-4",
-                      active ? "text-primary" : "text-muted-foreground",
-                    )}
-                  />
-                  {item.label}
-                </Link>
-              );
-            })}
           </div>
-        ))}
+        )}
       </nav>
 
-      {/* Footer controls (only shown for session users) */}
-      {isSessionToken && (
-        <div className="border-t border-sidebar-border p-3">
-          <div className="grid grid-cols-3 gap-1.5">
+      {/* Subtle footer */}
+      <div className="space-y-1.5 border-t border-sidebar-border p-3">
+        <Link
+          to="/quickstart"
+          onClick={() => setMobileOpen(false)}
+          className={cn(
+            "flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+            pathname === "/quickstart"
+              ? "bg-sidebar-accent text-foreground"
+              : "text-muted-foreground hover:bg-sidebar-accent hover:text-foreground",
+          )}
+        >
+          <BookOpen className="size-3.5" />
+          Quickstart &amp; SDK docs
+        </Link>
+
+        {isSessionToken && (
+          <div className="grid grid-cols-3 gap-1 pt-1">
             <Button
               type="button"
               variant="ghost"
@@ -250,15 +263,15 @@ export function AppShell({ children }: { children: ReactNode }) {
               <LogOut className="size-3.5" />
             </Button>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 
   return (
     <div className="min-h-screen flex bg-transparent">
       {/* Desktop sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 border-r border-sidebar-border bg-sidebar/95 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-60 shrink-0 border-r border-sidebar-border bg-sidebar/95 sticky top-0 h-screen">
         {sidebarContent}
       </aside>
 
@@ -269,7 +282,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             className="fixed inset-0 bg-black/70 backdrop-blur-xs"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="relative z-10 w-64 bg-sidebar border-r border-sidebar-border h-full">
+          <aside className="relative z-10 w-60 bg-sidebar border-r border-sidebar-border h-full">
             {sidebarContent}
           </aside>
         </div>
@@ -294,10 +307,14 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <span className="font-medium text-foreground">
                   {selectedTenant.name}
                 </span>
-                <span>/</span>
-                <code className="text-[11px] text-muted-foreground">
-                  {selectedTenant.id.slice(0, 8)}
-                </code>
+                {advancedMode && (
+                  <>
+                    <span>/</span>
+                    <code className="text-[11px] text-muted-foreground">
+                      {selectedTenant.id.slice(0, 8)}
+                    </code>
+                  </>
+                )}
                 <Badge
                   variant={selectedTenant.active ? "success" : "warning"}
                 >
@@ -322,6 +339,18 @@ export function AppShell({ children }: { children: ReactNode }) {
                 Forget key
               </Button>
             )}
+            {advancedMode && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                title="Advanced mode is enabled — click to disable"
+                onClick={() => setAdvancedMode(false)}
+              >
+                <SlidersHorizontal className="size-3 text-primary" />
+                Advanced
+              </Button>
+            )}
             {isLocal && (
               <Badge variant="outline" className="hidden sm:inline-flex font-mono">
                 Local
@@ -342,7 +371,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 py-6 lg:px-8 lg:py-8">
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 py-6 lg:px-8 lg:py-8">
           {children}
         </main>
       </div>

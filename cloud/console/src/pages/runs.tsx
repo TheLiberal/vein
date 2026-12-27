@@ -8,7 +8,9 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
+  SlidersHorizontal,
 } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { toast } from "sonner";
@@ -33,6 +35,8 @@ import {
 import { Input, Label, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { DlqPage } from "@/pages/dlq";
 import type { RunItem, WaitDiagnosis } from "@/lib/api";
 import { useCloud } from "@/lib/cloud-context";
 import {
@@ -56,11 +60,27 @@ const STATUS_OPTIONS = [
   { value: "CANCELLED", label: "Cancelled" },
 ];
 
-export function RunsPage({ initialRunId }: { initialRunId?: string }) {
-  const { selectedTenant, tenantApi } = useCloud();
+const QUICK_STATUSES = [
+  { value: "", label: "All" },
+  { value: "RUNNING", label: "Running" },
+  { value: "FAILED", label: "Failed" },
+  { value: "WAITING", label: "Waiting" },
+  { value: "COMPLETED", label: "Completed" },
+];
+
+export function RunsPage({
+  initialRunId,
+  initialTab = "all",
+}: {
+  initialRunId?: string;
+  initialTab?: "all" | "dlq";
+}) {
+  const { selectedTenant, tenantApi, advancedMode } = useCloud();
+  const [activeTab, setActiveTab] = useState<"all" | "dlq">(initialTab);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     initialRunId ?? null,
   );
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(advancedMode);
 
   // Filter draft & applied state
   const [status, setStatus] = useState("");
@@ -236,104 +256,165 @@ export function RunsPage({ initialRunId }: { initialRunId?: string }) {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Runs</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Inspect durable executions, step waterfalls, wait blockers, and
-            replays for{" "}
+            Durable workflow executions for{" "}
             <span className="font-medium text-foreground">
               {selectedTenant.name}
             </span>
             .
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => void runsQuery.refetch()}
-          disabled={runsQuery.isFetching}
-        >
-          <RefreshCw
-            className={`size-3.5 ${runsQuery.isFetching ? "animate-spin" : ""}`}
-          />
-          Refresh
-        </Button>
+        {activeTab === "all" && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void runsQuery.refetch()}
+            disabled={runsQuery.isFetching}
+          >
+            <RefreshCw
+              className={`size-3.5 ${runsQuery.isFetching ? "animate-spin" : ""}`}
+            />
+            Refresh
+          </Button>
+        )}
       </div>
 
-      {/* Filters */}
-      <Card>
-        <CardContent className="pt-5">
-          <form
-            onSubmit={applyFilters}
-            className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6"
-          >
-            <Select
-              ariaLabel="Run status"
-              value={status}
-              onValueChange={setStatus}
-              options={STATUS_OPTIONS}
-            />
-            <Input
-              placeholder="Function ID"
-              value={fnId}
-              onChange={(e) => setFnId(e.target.value)}
-            />
-            <Input
-              placeholder="Environment"
-              value={env}
-              onChange={(e) => setEnv(e.target.value)}
-            />
-            <Input
-              placeholder="Search payloads / fn"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <Input
-              type="number"
-              placeholder="Min ms"
-              value={minMs}
-              onChange={(e) => setMinMs(e.target.value)}
-            />
-            <div className="flex gap-2">
-              <Input
-                placeholder="Error contains"
-                value={errorFilter}
-                onChange={(e) => setErrorFilter(e.target.value)}
-              />
-              <Button type="submit" size="sm" className="shrink-0">
-                Apply
-              </Button>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as "all" | "dlq")}
+      >
+        <TabsList>
+          <TabsTrigger value="all">All runs</TabsTrigger>
+          <TabsTrigger value="dlq">Failed &amp; bulk actions</TabsTrigger>
+        </TabsList>
 
-      {runsQuery.error && (
-        <Card className="border-amber-500/30 bg-amber-500/5">
-          <CardContent className="flex items-center gap-3 py-4 text-sm text-amber-200">
-            <AlertTriangle className="size-4 shrink-0 text-amber-400" />
-            {runsQuery.error.message}
-          </CardContent>
-        </Card>
-      )}
+        <TabsContent value="dlq">
+          <DlqPage embedded />
+        </TabsContent>
 
-      <DataTable
-        data={allRuns}
-        columns={columns}
-        onRowClick={(r) => setSelectedRunId(r.id)}
-        emptyState={
-          <Card className="border-dashed">
-            <CardContent className="py-12 text-center text-sm text-muted-foreground">
-              {runsQuery.isLoading ? "Loading runs…" : "No matching runs found."}
+        <TabsContent value="all" className="space-y-4">
+          {/* Clean primary filter bar: status pills + search + Advanced Filters toggle */}
+          <Card>
+            <CardContent className="pt-4 pb-4 space-y-3">
+              <form
+                onSubmit={applyFilters}
+                className="flex flex-wrap items-center gap-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/60 p-1">
+                  {QUICK_STATUSES.map((s) => (
+                    <button
+                      key={s.value || "all"}
+                      type="button"
+                      onClick={() => {
+                        setStatus(s.value);
+                        setApplied((prev) => ({ ...prev, status: s.value }));
+                      }}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        status === s.value
+                          ? "bg-primary/15 text-foreground border border-primary/30"
+                          : "text-muted-foreground hover:text-foreground border border-transparent"
+                      }`}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground" />
+                  <Input
+                    className="pl-8 h-9"
+                    placeholder="Search function or payload…"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                </div>
+
+                <Button
+                  type="button"
+                  variant={showAdvancedFilters ? "secondary" : "outline"}
+                  size="sm"
+                  onClick={() => setShowAdvancedFilters((v) => !v)}
+                >
+                  <SlidersHorizontal className="size-3.5" />
+                  Filters
+                </Button>
+
+                <Button type="submit" size="sm">
+                  Apply
+                </Button>
+              </form>
+
+              {showAdvancedFilters && (
+                <div className="grid gap-2.5 pt-2 border-t border-border/70 sm:grid-cols-2 lg:grid-cols-5">
+                  <Select
+                    ariaLabel="All statuses"
+                    value={status}
+                    onValueChange={setStatus}
+                    options={STATUS_OPTIONS}
+                  />
+                  <Input
+                    placeholder="Function ID"
+                    value={fnId}
+                    onChange={(e) => setFnId(e.target.value)}
+                  />
+                  <Input
+                    placeholder="Environment"
+                    value={env}
+                    onChange={(e) => setEnv(e.target.value)}
+                  />
+                  <Input
+                    type="number"
+                    placeholder="Min duration (ms)"
+                    value={minMs}
+                    onChange={(e) => setMinMs(e.target.value)}
+                  />
+                  <Input
+                    placeholder="Error contains"
+                    value={errorFilter}
+                    onChange={(e) => setErrorFilter(e.target.value)}
+                  />
+                </div>
+              )}
             </CardContent>
           </Card>
-        }
-      />
 
-      {nextCursor && (
-        <div className="flex justify-center">
-          <Button variant="outline" onClick={loadMore} disabled={loadingMore}>
-            {loadingMore ? "Loading…" : "Load older runs"}
-          </Button>
-        </div>
-      )}
+          {runsQuery.error && (
+            <Card className="border-amber-500/30 bg-amber-500/5">
+              <CardContent className="flex items-center gap-3 py-4 text-sm text-amber-200">
+                <AlertTriangle className="size-4 shrink-0 text-amber-400" />
+                {runsQuery.error.message}
+              </CardContent>
+            </Card>
+          )}
+
+          <DataTable
+            data={allRuns}
+            columns={columns}
+            onRowClick={(r) => setSelectedRunId(r.id)}
+            emptyState={
+              <Card className="border-dashed">
+                <CardContent className="py-12 text-center text-sm text-muted-foreground">
+                  {runsQuery.isLoading
+                    ? "Loading runs…"
+                    : "No matching runs found."}
+                </CardContent>
+              </Card>
+            }
+          />
+
+          {nextCursor && (
+            <div className="flex justify-center">
+              <Button
+                variant="outline"
+                onClick={loadMore}
+                disabled={loadingMore}
+              >
+                {loadingMore ? "Loading…" : "Load older runs"}
+              </Button>
+            </div>
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }
@@ -786,91 +867,111 @@ function RunDetailView({
         </CardContent>
       </Card>
 
-      {/* Memoized step results */}
-      {run.steps && Object.keys(run.steps).length > 0 && (
-        <div className="space-y-3">
-          <h2 className="text-base font-semibold tracking-tight">
-            Step outputs
-          </h2>
-          <div className="grid gap-3">
-            {Object.entries(run.steps).map(([key, s]) => {
-              const dec = decodedSteps[key];
-              const isNested = isEncryptedPayload(
-                (s.data as Record<string, unknown> | undefined)?.data,
-              );
-              return (
-                <Card key={key}>
-                  <CardHeader className="pb-2 flex-row items-center justify-between space-y-0">
-                    <code className="text-xs font-medium text-foreground">
-                      {key}
-                    </code>
-                    {!isNested && run.endedAtMs && !run.parentRunId && !dec?.error && (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        onClick={() =>
-                          setStepReplay({
-                            stepId: key,
-                            json: JSON.stringify(dec?.value ?? null, null, 2),
-                            encrypted: Boolean(dec?.encrypted),
-                          })
-                        }
-                      >
-                        <Play className="size-3" />
-                        Replay from step
-                      </Button>
-                    )}
-                  </CardHeader>
-                  <CardContent>
-                    {dec?.error ? (
-                      <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
-                        <span>{dec.error}</span>
-                        {dec.encrypted && !payloadKey && (
+      {/* Tabbed inspection: Step outputs / Output / Trigger */}
+      <Tabs defaultValue="steps">
+        <TabsList>
+          <TabsTrigger value="steps">
+            Step outputs ({Object.keys(run.steps ?? {}).length})
+          </TabsTrigger>
+          <TabsTrigger value="output">Output</TabsTrigger>
+          <TabsTrigger value="trigger">Trigger event</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="steps">
+          {run.steps && Object.keys(run.steps).length > 0 ? (
+            <div className="grid gap-3">
+              {Object.entries(run.steps).map(([key, s]) => {
+                const dec = decodedSteps[key];
+                const isNested = isEncryptedPayload(
+                  (s.data as Record<string, unknown> | undefined)?.data,
+                );
+                return (
+                  <Card key={key}>
+                    <CardHeader className="pb-2 flex-row items-center justify-between space-y-0">
+                      <code className="text-xs font-medium text-foreground">
+                        {key}
+                      </code>
+                      {!isNested &&
+                        run.endedAtMs &&
+                        !run.parentRunId &&
+                        !dec?.error && (
                           <Button
-                            size="xs"
                             variant="outline"
-                            onClick={() => setDecryptDialogOpen(true)}
+                            size="xs"
+                            onClick={() =>
+                              setStepReplay({
+                                stepId: key,
+                                json: JSON.stringify(
+                                  dec?.value ?? null,
+                                  null,
+                                  2,
+                                ),
+                                encrypted: Boolean(dec?.encrypted),
+                              })
+                            }
                           >
-                            Unlock payload
+                            <Play className="size-3" />
+                            Replay from step
                           </Button>
                         )}
-                      </div>
-                    ) : (
-                      <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
-                        {JSON.stringify(dec?.value ?? s.error ?? s.data, null, 2)}
-                      </pre>
-                    )}
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                    </CardHeader>
+                    <CardContent>
+                      {dec?.error ? (
+                        <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
+                          <span>{dec.error}</span>
+                          {dec.encrypted && !payloadKey && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() => setDecryptDialogOpen(true)}
+                            >
+                              Unlock payload
+                            </Button>
+                          )}
+                        </div>
+                      ) : (
+                        <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
+                          {JSON.stringify(
+                            dec?.value ?? s.error ?? s.data,
+                            null,
+                            2,
+                          )}
+                        </pre>
+                      )}
+                    </CardContent>
+                  </Card>
+                );
+              })}
+            </div>
+          ) : (
+            <Card className="border-dashed">
+              <CardContent className="py-8 text-center text-xs text-muted-foreground">
+                No memoized step outputs recorded.
+              </CardContent>
+            </Card>
+          )}
+        </TabsContent>
 
-      {/* Output & Trigger */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle>Output</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
-              {JSON.stringify(run.output ?? null, null, 2)}
-            </pre>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle>Trigger event</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
-              {JSON.stringify(run.event ?? null, null, 2)}
-            </pre>
-          </CardContent>
-        </Card>
-      </div>
+        <TabsContent value="output">
+          <Card>
+            <CardContent className="pt-5">
+              <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
+                {JSON.stringify(run.output ?? null, null, 2)}
+              </pre>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="trigger">
+          <Card>
+            <CardContent className="pt-5">
+              <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
+                {JSON.stringify(run.event ?? null, null, 2)}
+              </pre>
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
 
       {/* Replay run dialog */}
       <Dialog open={replayOpen} onOpenChange={setReplayOpen}>
