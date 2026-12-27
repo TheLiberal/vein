@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { diffRuns } from "./diff.js";
 import { cloudOrigin, isCloud, login, pinCloudSession, pull } from "./cloud.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -23,7 +24,7 @@ function readCliVersion(): string {
 
 const CLI_VERSION = readCliVersion();
 const REPO = "TheLiberal/vein";
-const DEFAULT_URL = process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
+const DEFAULT_URL = process.env.VEIN_API_KEY !== undefined ? cloudOrigin() : process.env.VEIN_BASE_URL || process.env.INNGEST_BASE_URL || "http://127.0.0.1:8288";
 
 function metadata(row: object): string {
   const fields = ["env", "concurrency", "debounce", "throttle", "rateLimit", "batchEvents", "singleton", "idempotency", "cancelOn",
@@ -111,6 +112,12 @@ function printHelp() {
     vein dev [--port 8288] [--db vein.db] [--app http://localhost:3000/api/inngest]
     vein start [--port 8288] [--db /data/vein.db] (requires VEIN_SIGNING_KEY)
     vein runs|inspect|mcp --snapshot FILE           Inspect an offline copy (Node 22.13+)
+    vein mcp install [--client claude|cursor|codex|windsurf|all] [--skill] [--dry-run]
+    vein diff <runA> <runB>                         Compare two run traces
+    vein test <fileOrFnId> [--file FILE] --event JSON
+    vein envs|apps|webhooks                         List tenant inventory
+    vein push --in FILE [--sha256 HEX] [--operation UUID] [--replace] --dry-run|--confirm
+    vein push --activate --confirm                  Resume an imported cell
     vein login                                      Save Cloud token and tenant from environment
     vein pull --out FILE                            Download an owner snapshot
     vein mcp [--url http://127.0.0.1:8288]         Start MCP stdio server for AI agents
@@ -124,8 +131,8 @@ function printHelp() {
     vein resume <functionId> [--env ENV] [--url URL] [--json]  Release held runs
     vein rewind <runId> --step <stepId> [--env ENV] [--url URL] [--json]
                                                     Re-execute from this step (effects may repeat)
-    vein replay <runId | --failed [--fn ID]>        Replay a run or bulk-replay DLQ
-    vein cancel <runId | --fn ID>                   Cancel a run or all runs of a fn
+    vein replay <runId | --failed [--fn ID]> [--dry-run] Replay a run or bulk-replay DLQ
+    vein cancel <runId | --fn ID> [--dry-run]         Cancel a run or all runs of a fn
     vein events [--limit 25]                        List recent events
     vein init [file]                                Scaffold a Vein durable function
     vein doctor                                     Check engine binary & connectivity
@@ -153,6 +160,45 @@ async function main() {
     return pull(target, out);
   }
 
+  function flags(start: number, values: string[], switches: string[] = []) {
+    for (let i = start; i < args.length; i++) {
+      const arg = args[i];
+      if (switches.includes(arg) && i === args.lastIndexOf(arg)) continue;
+      if (!values.includes(arg)) throw Error("Unexpected argument " + arg);
+      getFlag(args,arg);
+      i++;
+    }
+  }
+  if (cmd === "mcp" && args[1] === "install") {
+    flags(2, ["--client"], ["--skill","--dry-run"]);
+    const { install } = await import("./install.js");
+    console.log(JSON.stringify(install(getFlag(args,"--client"),args.includes("--skill"),args.includes("--dry-run")),null,2));
+    return;
+  }
+  if (cmd === "push") {
+    flags(
+      1,
+      ["--url", "--in", "--sha256", "--operation"],
+      ["--dry-run", "--confirm", "--replace", "--activate"],
+    );
+    if (args.includes("--dry-run") === args.includes("--confirm"))
+      throw Error("Choose --dry-run or --confirm");
+    const { push } = await import("./push.js");
+    console.log(
+      JSON.stringify(
+        await push(
+          getFlag(args, "--url", cloudOrigin())!,
+          getFlag(args, "--in"),
+          getFlag(args, "--sha256"),
+          args.includes("--dry-run"),
+          args.includes("--replace"),
+          args.includes("--activate"),
+          getFlag(args, "--operation"),
+        ),
+      ),
+    );
+    return;
+  }
   const snapshot = ["runs", "inspect", "mcp"].includes(cmd) && getFlag(args, "--snapshot");
   if (snapshot) {
     if (args.includes("--url")) throw Error("Choose either --snapshot or --url");
@@ -229,6 +275,24 @@ async function main() {
     return args[1];
   };
 
+  if (cmd === "test") {
+    flags(2,["--file","--event"]);
+    const { testFunction } = await import("./local.js");
+    const trace = await testFunction(positional(),getFlag(args,"--event"),getFlag(args,"--file"));
+    print(trace);
+    if (trace.error) process.exitCode = 1;
+    return;
+  }
+  if (cmd === "diff") {
+    flags(3,["--url"]);
+    print(await diffRuns(baseUrl,positional(),args[2]));
+    return;
+  }
+  if (["envs","apps","webhooks"].includes(cmd)) {
+    flags(1,["--url"]);
+    print(await apiJson(baseUrl + "/v1/" + cmd));
+    return;
+  }
   if (cmd === "status") {
     print(await apiJson(baseUrl + "/health"));
     return;
@@ -314,6 +378,8 @@ async function main() {
       if (["--url", "--fn", "--env"].includes(arg)) {
         getFlag(args, arg);
         i++;
+      } else if (arg === "--dry-run" && i === args.lastIndexOf(arg)) {
+        continue;
       } else if (arg === "--failed" && cmd === "replay") {
         continue;
       } else if (i !== 1 || arg.startsWith("--") || hasFlag(args, "--failed") || hasFlag(args, "--fn")) {
@@ -323,8 +389,9 @@ async function main() {
     const functionId = getFlag(args, "--fn");
     if (cmd === "replay" ? hasFlag(args, "--failed") : !!functionId) {
       const action = cmd === "replay" ? "replay-failed" : "cancel-fn";
-      print(await post(`/v1/bulk/${action}`, { functionId, env: getFlag(args, "--env") }));
+      print(await post(`/v1/${args.includes("--dry-run") ? "preview" : "bulk"}/${action}`, { functionId, env: getFlag(args, "--env") }));
     } else {
+      if (hasFlag(args, "--dry-run")) throw Error("--dry-run requires a bulk action");
       if (hasFlag(args, "--env")) throw new Error("--env is supported only for bulk actions");
       print(await post(`/v1/runs/${encodeURIComponent(positional())}/${cmd}`));
     }

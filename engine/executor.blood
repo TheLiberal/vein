@@ -758,6 +758,9 @@ pub fn run_dispatcher(
     let last_maint_ms: i64 = 0
     let drain_deadline_ms: i64 = 0
     let draining = false
+    // Imports are installed only with the engine stopped. While paused, keep
+    // serving reads and renewing leases without advancing timers or retention.
+    let check_import = true
 
     while true {
         let stopping = std.sync.Shared.with(stop_flag, { a => a.load(std.sync.Ordering.Acquire) })
@@ -766,7 +769,12 @@ pub fn run_dispatcher(
         if cur_state == CELL_STATE_FENCED {
             break
         }
-        if cur_state == CELL_STATE_STANDBY {
+        if check_import && cur_state != CELL_STATE_STANDBY {
+            check_import = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                try { st.import_paused()? } catch { _ => true }
+            })
+        }
+        if check_import || cur_state == CELL_STATE_STANDBY {
             if stopping { break }
             let sb_ms = std.num.max(poll_ms, 10u64)
             let _ = try core.poll_once(Option.Some(sb_ms * 1_000_000u64))

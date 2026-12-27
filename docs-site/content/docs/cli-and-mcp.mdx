@@ -1,13 +1,13 @@
 ---
-title: CLI & 22-Tool MCP Server
-description: Complete reference for @vein-dev/cli commands, SHA-256 auto-binary downloads, AI agent MCP setup (Claude Code, Cursor, Codex, Antigravity), and all 22 MCP tools & 3 live resources.
+title: CLI & 23-Tool MCP Server
+description: Complete reference for @vein-dev/cli commands, SHA-256 auto-binary downloads, AI agent MCP setup (Claude Code, Cursor, Codex, Antigravity), and all 23 MCP tools & 3 live resources.
 ---
 
 `@vein-dev/cli` provides both a fast developer CLI (`vein`) and a native **Model Context Protocol (MCP) JSON-RPC 2.0 stdio server** (`vein mcp`) so AI coding agents can inspect step traces, emit test events, sync apps, search runs, and replay failed Dead-Letter Queue jobs directly.
 
 ## Installing & Auto-Binary Verification
 
-This reference describes the repository CLI. The npm 0.4.0 CLI needs an existing engine via `VEIN_BIN` and has a smaller tool set. For all 22 tools and automatic binary verification, build from the repository root with Bun:
+This reference describes the repository CLI. The npm 0.4.0 CLI needs an existing engine via `VEIN_BIN` and has a smaller tool set. For all 23 tools and automatic binary verification, build from the repository root with Bun:
 
 ```bash
 (cd cli && bun install --frozen-lockfile && bun run build)
@@ -25,6 +25,50 @@ Prebuilt binaries support Linux x64 and arm64 and Apple Silicon macOS. If no bin
 
 ---
 
+## Agent setup and local tests
+
+Put the built `vein` executable on PATH. Run the preview first, then restart your client after installation.
+
+```bash
+vein mcp install --client all --skill --dry-run
+vein mcp install --client codex --skill
+vein test vein.functions.ts --event '{"name":"app/user.created","data":{"email":"test@example.com"}}'
+vein test welcome-user --file vein.functions.ts --event '{"email":"test@example.com"}'
+vein diff RUN_A RUN_B
+vein replay --failed --fn welcome-user --env prod --dry-run
+vein cancel --fn welcome-user --env prod --dry-run
+```
+
+Omit `--client` to detect user configuration directories. Choose `claude`, `cursor`, `codex`, `windsurf` or `all` to create entries explicitly. The installer adds a stdio server running `vein mcp`, preserves unrelated entries and stops on conflicting custom entries. It writes each file atomically. Supply credentials through the client environment. The optional skill provides an investigation workflow. See [the agent reference](/llms-full.txt).
+
+Local tests load the project's installed `@vein-dev/sdk` and execute one exported function through TestEngine. An ID defaults to `vein.functions.ts`. Pass an event envelope or data object. Use a runtime that loads your module (Node with TypeScript support or Bun). Only load trusted code with test credentials. Real handler I/O still runs. Traces include opcodes, memoized steps, sleeps, sent events and errors. Failures exit nonzero.
+
+Diff reports B minus A in milliseconds when both runs have start and end times. It compares triggers, errors, step values and relative order using telemetry then memoized IDs. Previews and ID lists are clipped to fit 8 KiB. Bulk dry runs query the engine with the same filters as execution. Counts may change before execution.
+
+## Tenant credentials and inventory
+
+On an enabled Cloud deployment, an owner can POST `{"scope":"read","tenant":"TENANT_UUID"}` or the same body with `"write"` to the control plane's `/keys/issue`. Optional `expiresAt` is an ISO timestamp. Save the returned key once as `VEIN_API_KEY` in your secret manager. Use `vein status` or `vein mcp` directly. The key selects Cloud and takes precedence over legacy credentials. An explicit local `--url` never receives the key.
+
+Read keys (`vein_ro_`) permit inspection and previews. Write keys (`vein_rw_`) add send, sync, replay, cancel, pause, resume, rewind and other management writes. Both are bound to one tenant. List apps with `vein apps`. Cloud also exposes `vein envs` for the selected cell and `vein webhooks` for its source metadata. Neither returns webhook secrets.
+
+### Import a snapshot
+
+Use owner credentials and a standalone database from `vein pull` or a consistent SQLite backup. The CLI uses temporary local disk equal to the snapshot size. A dry run performs local integrity and schema checks and prints the digest without contacting Cloud. Compare it with a trusted SHA-256.
+
+```bash
+vein push --in copy.db --dry-run
+vein push --in copy.db --sha256 HEX --confirm
+```
+
+By default Cloud provisions a **new paused cell** in the selected tenant's region. This uses a plan slot or a prepaid reservation, including if upload later fails. The source stays live. Save the operation UUID printed before provisioning. Repeat the command with `--operation UUID` to reuse the reservation and continue an interrupted upload while the host retains progress. Uploads expire after 30 minutes of inactivity. A host change can require retransmission.
+
+To inspect the clone, set `VEIN_TENANT_ID` to the returned tenant UUID with your owner token. Check app URLs, signing credentials, pending work and the intended destination before running `vein push --activate --confirm`. Activation enables timers and dispatch. Previously running work is requeued and may repeat side effects.
+
+To overwrite the selected tenant, run `vein push --in copy.db --replace --dry-run` and then `vein push --in copy.db --replace --confirm`. This replaces workflow data, including any events received since the snapshot. Quiesce producers first. The host drains workers, takes a backup, imports the data and checks engine health before resuming automatically. If the health check fails while the host still holds the lease, it restores the prior data and restarts the previous engine. A lost lease stops local recovery to avoid competing writers.
+
+The per-snapshot limits are 500 MB for Free, 5 GB for prepaid, 25 GB for Pro and 100 GB by default for Enterprise. A new clone requires spare plan capacity. Cloud also checks available disk space. These limits apply to Cloud uploads only. Scoped keys cannot import or export.
+
+
 ## Engine compatibility
 
 Bulk replay and function cancellation require the [engine built from this checkout](/docs/self-hosting/deploy#build-a-compatible-engine). The downloaded v0.4.2 engine ignores environment filters on its original bulk routes. The repository CLI and MCP server use separate scoped routes, so these operations return an error on older engines. Do not use legacy clients for bulk changes on shared engines.
@@ -40,7 +84,12 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | `vein login` | Save the Cloud token and tenant from the environment |
 | `vein pull --out FILE` | Download a verified SQLite snapshot as a tenant owner |
 | `vein runs --snapshot FILE`, `vein inspect RUN_ID --snapshot FILE`, `vein mcp --snapshot FILE` | Inspect a local snapshot without starting workers |
-| `vein mcp [--url http://127.0.0.1:8288]` | Start the 22-tool MCP JSON-RPC 2.0 stdio server |
+| `vein mcp [--url http://127.0.0.1:8288]` | Start the 23-tool MCP JSON-RPC 2.0 stdio server |
+| `vein mcp install [--client CLIENT] [--skill] [--dry-run]` | Configure local agent clients |
+| `vein test <fileOrFnId> --event JSON [--file FILE]` | Run an exported function locally |
+| `vein diff <runA> <runB>` | Compare two runs in at most 8 KiB |
+| `vein apps`, `vein envs`, `vein webhooks` | Read app or Cloud cell inventory |
+| `vein push --in FILE [--sha256 HEX] --dry-run` | Validate a portable database. Replace `--dry-run` with `--confirm` to create a paused clone |
 | `vein status [--url URL]` | Print live `/health` JSON counters (`apps`, `functions`, `events`, `runs`) |
 | `vein sync <appUrl> [--url URL]` | Pull-sync an app's `/api/inngest` endpoint (`POST /api/v1/apps/sync`) |
 | `vein send <eventName> [jsonData] [--id ID] [--env ENV]` | Emit an event to `POST /e/{eventKey}` |
@@ -50,8 +99,8 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | `vein pause <functionId>` | Hold queued and future dispatch for one function |
 | `vein resume <functionId>` | Restore dispatch and original due times |
 | `vein rewind <runId> --step <stepId>` | Requeue a terminal run from the selected step, inclusive |
-| `vein replay <runId \| --failed [--fn ID]>` | Replay a single run or bulk-replay all `FAILED` runs in the DLQ |
-| `vein cancel <runId \| --fn ID>` | Cancel a single run or bulk-cancel all active runs of a function |
+| `vein replay <runId \| --failed [--fn ID] [--dry-run]>` | Replay a single run or bulk-replay all `FAILED` runs in the DLQ |
+| `vein cancel <runId \| --fn ID [--dry-run]>` | Cancel a single run or bulk-cancel all active runs of a function |
 | `vein events [--limit 25]` | List recently ingested events |
 | `vein init [file]` | Scaffold a starter `vein.functions.ts` durable function |
 | `vein doctor` | Verify engine binary availability and server `/health` connectivity |
@@ -92,7 +141,7 @@ vein mcp --snapshot ./vein-prod.db
 
 Local commands keep their normal target. For a private Cloud deployment, set `VEIN_CLOUD_URL` to its trusted HTTPS origin and pass the same origin to `--url`. Only loopback development servers may use HTTP. Login and pull default to the configured Cloud origin. Requests use a bearer token and `X-Vein-Tenant-Id`.
 
-The live Cloud server exposes all 22 tools and three resources. Read tokens permit inspection and bulk previews. Write tokens additionally permit mutations. For every Cloud MCP mutation supply either `dryRun: true` or `confirm: true`. Single-operation previews echo validated arguments locally. Bulk previews query the engine for affected runs. Confirmation never overrides server permissions. The tool table below describes the local schemas.
+The live Cloud server exposes all 23 tools and three resources. Read tokens permit inspection and bulk previews. Write tokens additionally permit mutations. For every Cloud MCP mutation supply either `dryRun: true` or `confirm: true`. Single-operation previews echo validated arguments locally. Bulk previews query the engine for affected runs. Confirmation never overrides server permissions. The tool table below describes the local schemas.
 
 Only owners can download a snapshot. The host checks database identity and integrity after copying committed SQLite state, including WAL changes. The portable copy excludes Cloud recovery metadata, journal receipts, cell fences and live worker claims. Pull verifies SHA-256 before publishing a private file and refuses existing destinations or SQLite sidecars. Keep the copy out of source control. It contains production payloads and handler registrations.
 
@@ -130,7 +179,7 @@ Offline mode requires Node 22.13+ with `node:sqlite`. It exposes **list, search,
 
 ---
 
-## All 22 MCP Tools
+## All 23 MCP Tools
 
 | # | Tool Name | Parameters | Description |
 |---|---|---|---|
@@ -156,6 +205,7 @@ Offline mode requires Node 22.13+ with `node:sqlite`. It exposes **list, search,
 | 20 | `vein_pause_function` | `functionId: string`, `env?: string`, guard | Pause dispatch. |
 | 21 | `vein_resume_function` | `functionId: string`, `env?: string`, guard | Release held runs. |
 | 22 | `vein_rewind_run` | `runId: string`, `stepId: string`, `env?: string`, guard | Re-execute the selected step and subsequent work. |
+| 23 | `vein_diff_runs` | `runA: string`, `runB: string` | Compare status, duration, trigger, steps and errors within 8 KiB. |
 
 For these three tools, the guard requires either `dryRun: true` to show the validated request locally or `confirm: true` to execute. This applies on local engines and Cloud. A preview does not check run eligibility.
 

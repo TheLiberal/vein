@@ -67,6 +67,7 @@ export async function snapshot(
   file: string,
   destination: string,
   uid = process.getuid!(),
+  timeout = 120000,
 ) {
   // The supervisor owns the parent of this temporary directory. Only the
   // slot process opens SQLite or creates WAL sidecars in the cell directory.
@@ -82,7 +83,7 @@ export async function snapshot(
         env: { PATH: process.env.PATH },
         stdout: "ignore",
         stderr: "ignore",
-        timeout: 120000,
+        timeout,
         killSignal: "SIGKILL",
       },
     );

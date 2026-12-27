@@ -1308,6 +1308,11 @@ pub fn Store.rollback_tx(mut s: Store) needs { std.sys.Fs } {
     s.rollback_if_in_tx()
 }
 
+pub fn Store.import_paused(mut s: Store) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_import_pause'", [])?
+    rows.rows.len() > 0u64
+}
+
 /// Read persisted split-brain fence state: `(fenced_epoch, observed_epoch)`.
 /// `fenced_epoch` is the highest local epoch that was itself fenced;
 /// `observed_epoch` is the highest epoch ever observed (active or from a peer/router).
@@ -4254,7 +4259,7 @@ pub fn Store.list_functions_json(mut s: Store) -> str
     // Pause tables are installed lazily. Count active work via idx_runs_fn_status,
     // independent of the inspector's search filters and page boundary.
     let holds = s.db.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_paused'", ep.view_of())?
-    let paused = if holds.rows.len() == 0 { "0" } else { "EXISTS(SELECT 1 FROM cloud_paused WHERE env=f.env AND fn_id=f.id)" }
+    let paused = if s.import_paused()? { "1" } else if holds.rows.len() == 0 { "0" } else { "EXISTS(SELECT 1 FROM cloud_paused WHERE env=f.env AND fn_id=f.id)" }
     let rs = s.db.query_params(
         "SELECT id, app_id, name, app_url, triggers_json, retries, concurrency_json, debounce_json, updated_at_ms, env, config_json, has_on_failure, $paused, (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status='QUEUED'), (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status='RUNNING'), (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status IN ('SLEEPING','WAITING','BATCHING','DEBOUNCING')) FROM functions f ORDER BY id ASC, env ASC",
         ep.view_of(),

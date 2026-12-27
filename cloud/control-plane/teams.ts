@@ -45,6 +45,8 @@ const routes = {
 };
 const roles = Object.keys(routes);
 const scopes: Record<string, string[]> = {
+  read: ["/manage/read"],
+  write: ["/manage/read", "/manage/write"],
   readonly: ["/overview", "/metrics", "/otlp", "/manage/read"],
   mcp: ["/overview", "/mcp/tenants", "/manage/read"],
   ingest: ["/ingest"],
@@ -93,6 +95,7 @@ export class Teams {
     token: string,
     requested?: string,
     ip?: string,
+    tenant?: string,
   ) {
     requireThat(requested === undefined || typeof requested === "string", 400);
     const hash = await digest(token);
@@ -112,10 +115,12 @@ export class Teams {
       actor = u.id;
     } else if (!org) {
       const [key] = await q(
-        "select id,org,scope from api_keys where digest=$1 and org is not null and revoked_at is null and (expires_at is null or expires_at>clock_timestamp())",
+        "select id,org,scope,scoped_tenant from api_keys where digest=$1 and org is not null and revoked_at is null and (expires_at is null or expires_at>clock_timestamp())",
         [hash],
       );
       requireThat(key, 401);
+      if (key.scope === "read" || key.scope === "write")
+        requireThat(tenant && isId(tenant) && key.scoped_tenant === tenant, 403);
       org = key.org;
       scope = key.scope;
       actor = "key:" + key.id;
@@ -310,11 +315,18 @@ export class Teams {
             [org],
           );
           requireThat(Number(count.n) < 100, 409);
-          const key = "vk_" + b.scope + "_" + code,
+          const scoped = b.scope === "read" || b.scope === "write";
+          if (scoped) {
+            requireThat(isId(b.tenant), 400);
+            requireThat((await q("select 1 from tenants where id=$1 and owner=$2 and reservation='captured'", [b.tenant, org])).length, 403);
+          } else requireThat(b.tenant === undefined, 400);
+          const key = scoped
+            ? "vein_" + (b.scope === "read" ? "ro_" : "rw_") + b.tenant + "_" + code
+            : "vk_" + b.scope + "_" + code,
             id = uuid(),
             prefix = key.slice(0, -35);
           await q(
-            "insert into api_keys(id,org,digest,prefix,scope,expires_at,issuer) values($1,$2,$3,$4,$5,$6,$7)",
+            "insert into api_keys(id,org,digest,prefix,scope,expires_at,issuer,scoped_tenant) values($1,$2,$3,$4,$5,$6,$7,$8)",
             [
               id,
               org,
@@ -323,6 +335,7 @@ export class Teams {
               b.scope,
               b.expiresAt ? new Date(b.expiresAt).toISOString() : null,
               actor,
+              scoped ? b.tenant : null,
             ],
           );
           await record("key.issue", id + " " + b.scope);
@@ -331,7 +344,7 @@ export class Teams {
         case "/keys/list": {
           requireThat(b.after === undefined || isId(b.after), 400);
           const rows = await q(
-            "select id,issuer,prefix,scope,expires_at,revoked_at from api_keys where org=$1 and ($2::uuid is null or id>$2) order by id limit 101",
+            "select id,issuer,prefix,scope,scoped_tenant,expires_at,revoked_at from api_keys where org=$1 and ($2::uuid is null or id>$2) order by id limit 101",
             [org, b.after ?? null],
           );
           return Response.json({

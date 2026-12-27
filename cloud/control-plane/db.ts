@@ -15,6 +15,7 @@ const MIGRATIONS = [
   "/003_auth_teams.sql",
   "/004_envs_webhooks.sql",
   "/005_billing_alerts.sql",
+  "/006_scoped_keys.sql",
 ];
 
 export async function local(): Promise<DB> {
