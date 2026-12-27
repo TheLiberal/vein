@@ -2305,7 +2305,7 @@ priv fn Store.enqueue_trigger(mut s: Store, fns_rs: bsqlite.RowSet, fi: u64,
         if !s.admit_singleton(env_name, fn_id, sv, sing_key, "", ts_now)? { return }
     }
 
-    let is_fail: i64 = if compensation { 1 } else { 0 }
+    let is_fail: i64 = if ev_name == "inngest/function.failed" { 1 } else { 0 }
     let eff_max_attempts: i64 = if is_fail != 0 { 2 } else { retries + 1 }
 
     // Parse timeouts (`start`, `finish`) BEFORE batchEvents/debounce so `start_timeout_at_ms`
