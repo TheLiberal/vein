@@ -31,6 +31,6 @@ cd .. && bun test --timeout 15000 bench/chaos-kill9.test.ts
 
 ## Preparing a release
 
-Run `bun scripts/bump-version.ts <version>` from the checkout, then review and commit the diff. The helper checks all eight files before replacing any of them. Use a SemVer version without build metadata. Select `latest` for stable versions or `next` or `canary` for prereleases when dispatching Release Vein on `main`.
+Run `bun scripts/bump-version.ts <version>` from the checkout, then review and commit the diff. The helper checks all seven files before replacing any of them. Use a SemVer version without build metadata. Select `latest` for stable versions or `next` or `canary` for prereleases when dispatching Release Vein on `main`.
 
 npm publishes independently of the platform builds. Until the matching GitHub Release assets are available, first-time CLI engine downloads may return 404. Retry after the binaries publish or point `VEIN_BIN` to a matching local build. If a binary job fails, repair the release before announcing CLI availability.

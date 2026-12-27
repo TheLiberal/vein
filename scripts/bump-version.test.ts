@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 
 const files = [
   "sdk/package.json", "sdk/src/version.ts", "cli/package.json", "cli/src/cli.ts",
-  "cli/src/mcp.ts", "cloud/Dockerfile.pool", "engine/main.blood", "engine/executor.blood",
+  "cli/src/mcp.ts", "engine/main.blood", "engine/executor.blood",
 ];
 
 test("bump-version updates all release markers together and refuses drift", () => {
@@ -27,7 +27,7 @@ test("bump-version updates all release markers together and refuses drift", () =
     expect(run(next)).toBe(0);
     const bumped = snapshot();
     for (const file of bumped) expect(file).toContain(next);
-    expect(bumped[6]!.split(next)).toHaveLength(3);
+    expect(bumped[files.indexOf("engine/main.blood")]!.split(next)).toHaveLength(3);
     expect(run(current)).toBe(0);
     expect(snapshot()).toEqual(before);
 
