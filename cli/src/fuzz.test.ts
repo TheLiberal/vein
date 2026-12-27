@@ -12,11 +12,11 @@ test("invalid MCP arguments return Invalid params before any API call", async ()
       fc.integer(), fc.oneof(fc.integer(), fc.boolean(), fc.constant(null), fc.array(fc.integer())),
       fc.integer({ max: -1 }), fc.string(), async (id, wrongType, limit, field) => {
         const cases = [
-          ["vein_replay_failed", { functionId: wrongType, dryRun: true }],
-          ["vein_list_runs", { limit }],
-          ["vein_cancel_function", { dryRun: true }],
-          ["vein_inspect_run", {}],
-          ["vein_replay_failed", { dryRun: true, ["unknown_" + field]: id }],
+          ["vein_run_action", { action: "replay", failed: true, functionId: wrongType }],
+          ["vein_runs", { limit }],
+          ["vein_run_action", { action: "cancel" }],
+          ["vein_run", {}],
+          ["vein_run_action", { action: "replay", failed: true, ["unknown_" + field]: id }],
         ] as const;
         for (const [name, args] of cases) {
           const response = await handleMcpRequest({

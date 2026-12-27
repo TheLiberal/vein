@@ -40,29 +40,27 @@ describe("Vein MCP Server", () => {
     expect(init?.result.serverInfo.name).toBe("vein-mcp");
 
     const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, URL);
-    expect(tools?.result.tools.length).toBe(23);
-
-    const metrics = await handleMcpRequest(
-      { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "vein_metrics", arguments: {} } },
-      URL
-    );
-    const metricsParsed = JSON.parse(metrics?.result.content[0].text);
-    expect(metricsParsed.metrics.vein_up).toBe(1);
-
+    expect(tools?.result.tools.map((t: any) => t.name)).toEqual([
+      "vein_status", "vein_functions", "vein_events", "vein_runs", "vein_run", "vein_run_action", "vein_envs", "vein_realtime",
+    ]);
+    expect(JSON.stringify(tools?.result.tools)).not.toMatch(/dryRun|confirm/);
     const status = await handleMcpRequest(
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "vein_status", arguments: {} } },
       URL
     );
     const parsed = JSON.parse(status?.result.content[0].text);
-    expect(parsed.engine).toBe("vein");
-    expect(parsed.language).toBe("blood");
+    expect(parsed.health.engine).toBe("vein");
+    expect(parsed.metrics.vein_up).toBe(1);
+    expect(parsed.queueDepth).toBe(parsed.health.runs.queued);
+    expect(parsed.apps).toBeArray();
+    expect(parsed.health.language).toBe("blood");
 
     const sent = await handleMcpRequest(
       {
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "vein_send_event", arguments: { name: "mcp/ping", data: { ok: true } } },
+        params: { name: "vein_events", arguments: { action: "send", name: "mcp/ping", data: { ok: true } } },
       },
       URL
     );
@@ -87,52 +85,27 @@ async function result(name: string, args: unknown, url = URL) {
   return JSON.parse(reply.result.content[0].text);
 }
 
-test("schema and confirmation failures are invalid params before any HTTP request", async () => {
+test("rejects ambiguous targets and invalid fields before HTTP", async () => {
   for (const [name, args] of [
-    ["pause_function", { functionId: "x" }],
-    ["pause_function", { functionId: " x", confirm: true }],
-    ["resume_function", { functionId: "x", confirm: true, dryRun: true }],
-    ["resume_function", { functionId: "x", env: "dev", extra: true, confirm: true }],
-    ["rewind_run", { runId: "x", confirm: true }],
-    ["rewind_run", { runId: "../run", stepId: "x", confirm: true }],
-    ["rewind_run", { runId: "run", stepId: " ", dryRun: true }],
-    ["rewind_run", { runId: "run", stepId: "s", confirm: "true" }],
-    ["replay_failed", { functionId: 123, confirm: true }],
-    ["replay_failed", { functionID: "typo", confirm: true }],
-    ["replay_failed", { functionId: " ", confirm: true }],
-    ["replay_failed", { env: null, confirm: true }],
-    ["replay_failed", { confirm: "true" }],
-    ["replay_failed", {}],
-    ["delete_env", { env: "preview" }],
-    ["delete_env", { env: "prod", confirm: true }],
-    ["cancel_function", { functionId: "x", confirm: true, dryRun: true }],
-    ["cancel_run", { functionId: "x" }],
-    ["cancel_run", { functionId: "x", runId: "y", confirm: true }],
-    ["inspect_run", { runId: "\t " }],
-    ["inspect_run", {}],
-    ["list_functions", { limit: 0 }],
-    ["list_functions", { limit: 101 }],
-    ["list_functions", { limit: 1.5 }],
-    ["list_functions", { cursor: "0" }],
-    ["list_functions", { cursor: 1 }],
-    ["list_functions", { cursor: "1x" }],
-    ["list_functions", { compact: "true" }],
-    ["list_functions", { typo: true }],
-    ["send_event", { name: "x", env: "dev\n" }],
-    ["send_event", { name: "x", env: "café" }],
-    ["list_runs", { status: "done" }],
-    ["list_runs", { limit: 1.5 }],
-    ["list_runs", { cursor: "0" }],
-    ["list_runs", { limit: 101 }],
-    ["list_events", { limit: NaN }],
-    ["trigger_and_wait", { name: "x", timeoutMs: -1 }],
-    ["trigger_and_wait", { name: "x", env: "café" }],
-    ["trigger_and_wait", { name: "x", env: "プレ" }],
-    ["trigger_and_wait", { name: "x", env: "a\tb" }],
-    ["send_event", { name: "x", data: [] }],
-    ["sync_app", { url: "file:///tmp/x" }],
-    ["status", []],
-    ["status", null],
+    ["functions", { action: "pause", functionId: " x" }],
+    ["functions", { action: "sync", url: "file:///tmp/x" }],
+    ["functions", { action: "resume", functionId: "x", confirm: true }],
+    ["events", { action: "send", name: "x", env: "café" }],
+    ["events", { action: "send", name: "x", data: [] }],
+    ["events", { action: "list", data: {} }],
+    ["runs", { cursor: "9223372036854775808" }],
+    ["runs", { limit: 101 }],
+    ["runs", { status: "done" }],
+    ["run", { runId: "../run" }],
+    ["run", { runId: "x", view: "step" }],
+    ["run", { runId: "x", view: "full", stepId: "x" }],
+    ["run_action", { action: "replay" }],
+    ["run_action", { action: "replay", failed: false }],
+    ["run_action", { action: "replay", failed: true, runId: "x" }],
+    ["run_action", { action: "cancel", runId: "x", functionId: "y" }],
+    ["run_action", { action: "rewind", runId: "x", stepId: " " }],
+    ["envs", { action: "delete", env: "prod" }],
+    ["status", null], ["status", []], ["realtime", { channel: "x" }],
   ] as const) {
     expect((await call("vein_" + name, args, "http://127.0.0.1:1"))?.error?.code).toBe(-32602);
   }
@@ -152,9 +125,9 @@ test("filtered run and event pages reach older rows, omit payloads and keep insp
     })();
   } finally { db.close(); }
   for (const [tool, filters] of [
-    ["vein_list_runs", { functionId: "old / %", status: "FAILED" }],
-    ["vein_search_runs", { query: "old / %" }],
-    ["vein_list_events", { name: "old / %" }],
+    ["vein_runs", { functionId: "old / %", status: "FAILED" }],
+    ["vein_runs", { query: "old / %" }],
+    ["vein_events", { action: "list", name: "old / %" }],
   ] as const) {
     const first = await result(tool, { ...filters, limit: 2 });
     expect(first.data.map((r: any) => r.id)).toEqual(["2", "1"]);
@@ -165,7 +138,8 @@ test("filtered run and event pages reach older rows, omit payloads and keep insp
     expect(last.data.map((r: any) => r.id)).toEqual(["0"]);
     expect(last.nextCursor).toBeNull();
   }
-  expect((await result("vein_inspect_run", { runId: "1" })).steps.memo).toBe("large");
+  expect((await result("vein_events", { action: "list", name: "old / %", compact: false })).data[0]).toHaveProperty("data");
+  expect((await result("vein_run", { view: "full", runId: "1" })).steps.memo).toBe("large");
   for (const path of ["/v1/runs?status=FAILED", "/v1/runs/search/old?compact=false"]) {
     const full = await fetch(URL + path).then(r => r.json()) as any;
     expect(full.data[0].steps).toEqual({ memo: "large" });
@@ -181,51 +155,34 @@ test("filtered run and event pages reach older rows, omit payloads and keep insp
     }
   }
   const scope = { functionId: "old / %" };
-  expect((await result("vein_replay_failed", { ...scope, dryRun: true })).affectedRuns).toBe(3);
-  expect((await result("vein_replay_failed", { ...scope, confirm: true })).count).toBe(3);
-  expect((await result("vein_cancel_function", { ...scope, dryRun: true })).affectedRuns).toBe(3);
-  expect((await result("vein_cancel_run", { ...scope, confirm: true })).count).toBe(3);
+  expect((await result("vein_run_action", { action: "replay", failed: true, ...scope })).count).toBe(3);
+  expect((await result("vein_run_action", { action: "cancel", ...scope })).count).toBe(3);
 });
 
-test("preview and execution distinguish missing targets and existing event-only environments", async () => {
-  for (const [tool, args] of [
-    ["vein_replay_failed", { functionId: "missing" }],
-    ["vein_cancel_function", { functionId: "missing" }],
-    ["vein_delete_env", { env: "missing" }],
-  ] as const) {
-    for (const guard of [{ dryRun: true }, { confirm: true }]) {
-      expect((await call(tool, { ...args, ...guard }))?.result.content[0].text).toContain("HTTP 404");
-    }
-  }
-  for (const name of ["inspect_run", "replay_run", "cancel_run"]) {
-    expect((await call("vein_" + name, { runId: "missing" }))?.result.content[0].text).toContain("HTTP 404");
-  }
+test("missing scopes fail and event-only environments can be deleted", async () => {
+  for (const [name, args] of [
+    ["run_action", { action: "replay", failed: true, functionId: "missing" }],
+    ["run_action", { action: "cancel", functionId: "missing" }],
+    ["run_action", { action: "replay", runId: "missing" }],
+    ["run_action", { action: "cancel", runId: "missing" }],
+    ["run", { runId: "missing" }],
+    ["envs", { action: "delete", env: "missing" }],
+  ] as const) expect((await call("vein_" + name, args))?.result.content[0].text).toContain("HTTP 404");
   const env = "feature/foo +42";
   await fetch(URL + "/e/test", { method: "POST", headers: { "X-Inngest-Env": env }, body: '{"name":"example"}' });
-  expect((await result("vein_delete_env", { env, dryRun: true })).dryRun).toBe(true);
-  expect((await result("vein_delete_env", { env, confirm: true })).status).toBe("deleted");
-  expect((await call("vein_delete_env", { env, confirm: true }))?.result.isError).toBe(true);
+  expect((await result("vein_envs", { action: "delete", env })).status).toBe("deleted");
+  expect((await call("vein_envs", { action: "delete", env }))?.result.isError).toBe(true);
 });
 
-test("trigger waits past 500ms, reads subsequent pages and reports timeout", async () => {
-  let start = 0;
-  const server = Bun.serve({ port: 0, fetch(req) {
-    const url = new globalThis.URL(req.url);
-    if (req.method === "POST") {
-      start = Date.now();
-      return Response.json({ ids: ["ev"] });
-    }
-    if (url.pathname !== "/v1/runs") return Response.json({ id: url.pathname.split("/").pop(), steps: {}, status: "COMPLETED" });
-    if (Date.now() - start < 620 || url.searchParams.get("eventId") !== "ev") return Response.json({ data: [], nextCursor: null });
-    const first = !url.searchParams.has("cursor");
-    return Response.json({ data: [{ id: first ? "2" : "1", status: "COMPLETED", env: "prod", eventId: "ev" }], nextCursor: first ? "2" : null });
-  } });
-  try {
-    const run = (timeoutMs: number) => result("vein_trigger_and_wait", { name: "slow", id: "ev", timeoutMs }, server.url.href);
-    expect((await run(100)).timedOut).toBe(true);
-    expect((await run(2000)).runs.map((r: any) => r.id)).toEqual(["2", "1"]);
-  } finally { server.stop(true); }
-});
+async function sendAndList(name: string, id: string, env = "prod") {
+  await result("vein_events", { action: "send", name, id, env });
+  for (let i = 0; i < 100; i++) {
+    const { data } = await result("vein_runs", { eventId: id, env });
+    if (!data.length || data[0].status === "COMPLETED") return { runs: data };
+    await Bun.sleep(20);
+  }
+  throw Error("Run did not complete");
+}
 
 test("secondary batch events find their original run", async () => {
   const app = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ ok: true }) });
@@ -238,18 +195,18 @@ test("secondary batch events find their original run", async () => {
       }),
     });
     expect(registered.status).toBe(200);
-    await result("vein_send_event", { name: "batch/start", id: "primary" });
-    const data = await result("vein_trigger_and_wait", { name: "batch/start", id: "secondary", timeoutMs: 2000 });
-    expect(data.timedOut).toBe(false);
+    await result("vein_events", { action: "send", name: "batch/start", id: "primary" });
+    const data = await sendAndList("batch/start", "secondary");
+
     expect(data.runs[0].eventId).toBe("primary");
     const registrations = await fetch(URL + "/v1/functions").then(r => r.json());
     const batch = registrations.data.find((f: any) => f.id === "batch-test-fn");
-    expect((await result("vein_list_functions", { search: "batch-test-fn" })).data[0]).toEqual(batch);
+    expect((await result("vein_functions", { action: "list", search: "batch-test-fn" })).data[0]).toEqual(batch);
     if (batch.batchEvents !== undefined) expect(batch.batchEvents.maxSize).toBe(2);
     const runs = await fetch(URL + "/v1/runs?functionId=batch-test-fn&limit=25&compact=true").then(r => r.json());
-    expect(await result("vein_list_runs", { functionId: "batch-test-fn" })).toEqual(runs);
+    expect(await result("vein_runs", { functionId: "batch-test-fn" })).toEqual(runs);
     const detail = await fetch(URL + "/v1/runs/" + data.runs[0].id).then(r => r.json());
-    expect(await result("vein_inspect_run", { runId: data.runs[0].id })).toEqual(detail);
+    expect(await result("vein_run", { view: "full", runId: data.runs[0].id })).toEqual(detail);
     if (detail.stepTelemetry !== undefined) {
       expect(runs.data[0].stepTelemetry).toEqual(detail.stepTelemetry);
       expect(runs.data[0].runKind).toBe(detail.runKind);
@@ -258,114 +215,20 @@ test("secondary batch events find their original run", async () => {
   } finally { app.stop(true); }
 });
 
-test("wait deadlines interrupt slow requests, including final trace retrieval", async () => {
-  const server = Bun.serve({ port: 0, async fetch(req) {
-    if (req.method === "POST") return Response.json({ ids: ["x"] });
-    if (req.url.includes("runs?")) return Response.json({ nextCursor: null, data: [{ id: "x", status: "COMPLETED" }] });
-    await Bun.sleep(500);
-    return Response.json({ status: "COMPLETED" });
-  } });
-  try {
-    for (const [tool, args] of [["vein_wait_for_run", { runId: "x" }], ["vein_trigger_and_wait", { name: "x", id: "x" }]] as const) {
-      const reply = await result(tool, { ...args, timeoutMs: 60 }, server.url.href);
-      expect(reply.timedOut).toBe(true);
-      if (tool === "vein_trigger_and_wait") expect(reply.runs[0].id).toBe("x");
-    }
-  } finally { server.stop(true); }
-});
-
 test("legacy engines cannot receive mutations on endpoints that discard scope", async () => {
   const server = Bun.serve({ port: 0, fetch(req) {
     if (req.url.includes("/v1/bulk/")) return new Response("unknown route", { status: 404 });
     return Response.json({ data: [] });
   } });
   try {
-    for (const name of ["vein_replay_failed", "vein_cancel_function", "vein_delete_env", "vein_list_runs"]) {
-      const args = name === "vein_list_runs" ? { status: "FAILED" }
-        : { env: "preview", confirm: true, ...(name === "vein_delete_env" ? {} : { functionId: "demo" }) };
+    for (const [name, args] of [
+      ["vein_run_action", { action: "replay", failed: true, env: "preview" }],
+      ["vein_run_action", { action: "cancel", functionId: "demo" }],
+      ["vein_envs", { action: "delete", env: "preview" }],
+      ["vein_runs", {}],
+    ] as const) {
       expect((await call(name, args, server.url.href))?.result.isError).toBe(true);
     }
-  } finally { server.stop(true); }
-});
-
-test("diagnosis separates failed invocations from completed steps", async () => {
-  const server = Bun.serve({ port: 0, fetch: () => Response.json({ steps: { ok: false, invoke: { error: { message: "missing function" } } } }) });
-  try {
-    const diagnosis = await result("vein_diagnose_run", { runId: "x" }, server.url.href);
-    expect(diagnosis.completedSteps).toEqual([{ id: "ok", hasData: true }]);
-    expect(diagnosis.failedSteps[0].id).toBe("invoke");
-  } finally { server.stop(true); }
-});
-
-test("trigger timeout preserves active run IDs for follow-up", async () => {
-  const running = { id: "in-flight", status: "RUNNING", eventId: "e", env: "prod" };
-  const server = Bun.serve({ port: 0, fetch(req) {
-    return Response.json(req.method === "POST" ? { ids: ["e"] } : { data: [running], nextCursor: null });
-  } });
-  try {
-    const reply = await result("vein_trigger_and_wait", { name: "work", id: "e", timeoutMs: 150 }, server.url.href);
-    expect(reply.timedOut).toBe(true);
-    expect(reply.runs).toEqual([running]);
-  } finally { server.stop(true); }
-});
-
-test("trigger preflights read compatibility and preserves the event ID on later HTTP errors", async () => {
-  let sent = 0;
-  let legacy = true;
-  const server = Bun.serve({ port: 0, fetch(req) {
-    if (req.method === "POST") {
-      sent++;
-      return Response.json({ ids: ["accepted"] });
-    }
-    if (legacy) return Response.json({ data: [] });
-    if (sent) return new Response("denied", { status: 401 });
-    return Response.json({ data: [], nextCursor: null });
-  } });
-  try {
-    expect((await call("vein_trigger_and_wait", { name: "work", id: "accepted" }, server.url.href))?.result.isError).toBe(true);
-    expect(sent).toBe(0);
-    legacy = false;
-    const reply = await result("vein_trigger_and_wait", { name: "work", id: "accepted" }, server.url.href);
-    expect(sent).toBe(1);
-    expect(reply.acknowledged).toBe(true);
-    expect(reply.eventId).toBe("accepted");
-    expect(reply.waitError).toContain("HTTP 401");
-  } finally { server.stop(true); }
-});
-
-test("fan-out trace reads overlap with bounded concurrency and preserve order", async () => {
-  const data = Array.from({ length: 25 }, (_, i) => ({ id: String(i), status: "COMPLETED" }));
-  let active = 0, peak = 0;
-  const server = Bun.serve({ port: 0, async fetch(req) {
-    if (req.method === "POST") return Response.json({ ids: ["ev"] });
-    if (req.url.includes("runs?")) return Response.json({ data, nextCursor: null });
-    const index = Number(req.url.split("/").pop());
-    peak = Math.max(peak, ++active);
-    await Bun.sleep(index % 2 ? 5 : 20);
-    active--;
-    return Response.json({ ...data[index], steps: {} });
-  } });
-  try {
-    const reply = await result("vein_trigger_and_wait", { name: "work", id: "ev" }, server.url.href);
-    expect(reply.timedOut).toBe(false);
-    expect(reply.runs.map((r: any) => r.id)).toEqual(data.map(r => r.id));
-    expect(peak).toBeGreaterThan(1);
-    expect(peak).toBeLessThanOrEqual(8);
-  } finally { server.stop(true); }
-});
-
-test("trigger rechecks run state when a failed run is replayed during trace retrieval", async () => {
-  let detailReads = 0;
-  const server = Bun.serve({ port: 0, fetch(req) {
-    if (req.method === "POST") return Response.json({ ids: ["ev"] });
-    if (req.url.includes("runs?")) return Response.json({ data: [{ id: "run", status: "FAILED" }], nextCursor: null });
-    return Response.json({ id: "run", status: ++detailReads === 1 ? "QUEUED" : "COMPLETED" });
-  } });
-  try {
-    const reply = await result("vein_trigger_and_wait", { name: "work", id: "ev", timeoutMs: 2000 }, server.url.href);
-    expect(reply.timedOut).toBe(false);
-    expect(reply.runs[0].status).toBe("COMPLETED");
-    expect(detailReads).toBe(2);
   } finally { server.stop(true); }
 });
 
@@ -397,69 +260,17 @@ test("reused event IDs never return historical primary or secondary batch runs",
       }),
     });
     expect(reg.status).toBe(200);
-    await result("vein_send_event", { name: "reuse/batch", id: "reuse-a" });
-    const first = await result("vein_trigger_and_wait", { name: "reuse/batch", id: "reuse-b", timeoutMs: 2000 });
+    await result("vein_events", { action: "send", name: "reuse/batch", id: "reuse-a" });
+    const first = await sendAndList("reuse/batch", "reuse-b");
     expect(first.runs[0].status).toBe("COMPLETED");
     for (const id of ["reuse-a", "reuse-b"]) {
-      const duplicate = await result("vein_trigger_and_wait", { name: "reuse/batch", id, timeoutMs: 1000 });
-      expect(duplicate.runs[0].id).toBe(first.runs[0].id);
+      const duplicate = await sendAndList("reuse/batch", id);
       db.run("UPDATE events SET received_at_ms = ? WHERE env='prod' AND id=?", [Date.now() - 86401000, id]);
-      const reused = await result("vein_trigger_and_wait", { name: "reuse/no-listeners", id, timeoutMs: 180 });
-      expect(reused).toMatchObject({ timedOut: false, matchedFunctions: 0, acknowledged: true });
+      const reused = await sendAndList("reuse/no-listeners", id);
+      expect(duplicate.runs[0].id).toBe(first.runs[0].id);
       expect(reused.runs).toEqual([]);
     }
   } finally { db.close(); app.stop(true); }
-});
-
-test("preflight and POST timeouts distinguish unsent from uncertain delivery", async () => {
-  for (const phase of ["preflight", "post", "disconnect"]) {
-    let postedId: string | undefined;
-    const server = Bun.serve({ port: 0, async fetch(req) {
-      if (req.method === "POST") {
-        postedId = (await req.json() as any).id;
-        if (phase === "disconnect") server.stop(true);
-        await Bun.sleep(400);
-        return Response.json({ ids: [postedId] });
-      }
-      if (phase === "preflight") await Bun.sleep(400);
-      return Response.json({ data: [], nextCursor: null });
-    } });
-    try {
-      const reply = await result("vein_trigger_and_wait", { name: "work", timeoutMs: 150 }, server.url.href);
-      expect(reply.eventId).toBeTruthy();
-      if (phase !== "disconnect") expect(reply.timedOut).toBe(true);
-      if (phase === "preflight") {
-        expect(postedId).toBeUndefined();
-        expect(reply.acknowledged).toBe(false);
-      } else {
-        expect(reply.eventId).toBe(postedId);
-        expect(reply.acknowledged).toBe("unknown");
-      }
-    } finally { server.stop(true); }
-  }
-});
-
-test("trigger reports rejected POSTs as tool errors and retains IDs for uncertain responses", async () => {
-  let status = 401;
-  let postedId = "";
-  const server = Bun.serve({ port: 0, async fetch(req) {
-    if (req.method !== "POST") return Response.json({ data: [], nextCursor: null });
-    postedId = (await req.json() as any).id;
-    return Response.json(status === 200 ? { ids: ["mismatch"] } : { error: "rejected" }, { status });
-  } });
-  try {
-    for (status of [400, 401, 403, 429]) {
-      const reply = await call("vein_trigger_and_wait", { name: "work" }, server.url.href);
-      expect(reply?.result.isError).toBe(true);
-      expect(reply?.result.content[0].text).toContain(`HTTP ${status}`);
-      expect(reply?.result.content[0].text).toContain(postedId);
-    }
-    for (status of [408, 503, 200]) {
-      const reply = await result("vein_trigger_and_wait", { name: "work" }, server.url.href);
-      expect(reply.acknowledged).toBe("unknown");
-      expect(reply.eventId).toBe(postedId);
-    }
-  } finally { server.stop(true); }
 });
 
 test("upgrade backfills large batch history without linking prior occurrences of identical JSON", async () => {
@@ -567,7 +378,7 @@ test("undecodable and empty environment headers never fall back to prod", async 
     });
     expect(response).toMatch(/^HTTP\/1\.1 400/);
   }
-  expect((await result("vein_list_events", { name: "invalid/scope" })).data).toEqual([]);
+  expect((await result("vein_events", { action: "list", name: "invalid/scope" })).data).toEqual([]);
 });
 
 test("retention prunes multiple pages of expired runs and links while keeping failures and recent runs", async () => {
@@ -658,35 +469,6 @@ test("an invalid VEIN_BIN never falls back to another engine", () => {
   }
 });
 
-test("vein_diagnose_run summarizes step IDs without exposing memoized values", async () => {
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(req) {
-      return Response.json({
-        status: "FAILED",
-        steps: req.url.endsWith("/empty") ? {} : { charge: { id: "private" }, retry: false, sleep: null },
-      });
-    },
-  });
-  try {
-    for (const runId of ["empty", "populated"]) {
-      const result = await handleMcpRequest({
-        jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name: "vein_diagnose_run", arguments: { runId } },
-      }, server.url.origin);
-      expect(result?.result.isError).toBeUndefined();
-      expect(JSON.parse(result?.result.content[0].text).completedSteps).toEqual(runId === "empty" ? [] : [
-        { id: "charge", hasData: true },
-        { id: "retry", hasData: true },
-        { id: "sleep", hasData: false },
-      ]);
-    }
-  } finally {
-    server.stop(true);
-  }
-});
-
 test("function resource and tool page a large registry and filter before slicing", async () => {
   const scheduling = {
     throttle: { limit: 1 }, rateLimit: { period: "1m" }, batchEvents: { maxSize: 5 }, singleton: { mode: "skip" },
@@ -708,9 +490,11 @@ test("function resource and tool page a large registry and filter before slicing
     const second = await result(first.next.name, first.next.arguments, url);
     expect(second.data[0].id).toBe("025");
     expect(second.data[0]).not.toHaveProperty("throttle");
-    const page = await result("vein_list_functions", { search: "SPECIAL", limit: 1 }, url);
+    expect((await result("vein_functions", { action: "list", env: "prod" }, url)).total).toBe(0);
+    expect(await result("vein_envs", { action: "list" }, url)).toEqual({ data: [{ env: "preview" }] });
+    const page = await result("vein_functions", { action: "list", search: "SPECIAL", limit: 1 }, url);
     expect(page.data[0]).toMatchObject({ ...scheduling, id: "639" });
-    const last = await result("vein_list_functions", { search: "special", cursor: page.nextCursor }, url);
+    const last = await result("vein_functions", { action: "list", search: "special", cursor: page.nextCursor }, url);
     expect(last.data.map((f: any) => f.id)).toEqual(["640"]);
     expect(last.nextCursor).toBeNull();
   } finally { server.stop(true); }
@@ -723,33 +507,11 @@ test("send forwards env only as a header and apps expose either SDK spelling", a
   } });
   try {
     const url = server.url.href;
-    expect(await result("vein_send_event", { name: "go", env: "pr-1" }, url))
+    expect(await result("vein_events", { action: "send", name: "go", env: "pr-1" }, url))
       .toEqual({ header: "pr-1", body: { name: "go", data: {} } });
-    expect((await result("vein_send_event", { name: "go" }, url)).header).toBeNull();
-    expect((await result("vein_list_apps", {}, url)).data)
+    expect((await result("vein_events", { action: "send", name: "go" }, url)).header).toBeNull();
+    expect((await result("vein_status", {}, url)).apps)
       .toEqual([{ sdk: "a", sdkVersion: "a" }, { sdk: "b", sdkVersion: "b" }]);
-  } finally { server.stop(true); }
-});
-
-test("trigger checks the full registry in the target environment and waits for delayed matches", async () => {
-  let polls = 0;
-  const server = Bun.serve({ port: 0, fetch(req) {
-    if (req.method === "POST") return Response.json({ ids: ["ev"] });
-    if (req.url.endsWith("/functions")) return Response.json({ data: [
-      ...Array(100).fill({ id: "other", env: "prod", triggers: [{ event: "other" }] }),
-      { id: "go", env: "preview", triggers: [{ event: "go" }] },
-    ] });
-    if (req.url.endsWith("/runs/r")) return Response.json({ id: "r", status: "COMPLETED" });
-    const ready = req.url.includes("eventId=") && ++polls === 3;
-    return Response.json({ data: ready ? [{ id: "r", status: "COMPLETED" }] : [], nextCursor: null });
-  } });
-  try {
-    const trigger = (name: string) => result("vein_trigger_and_wait", { name, env: "preview", id: "ev", timeoutMs: 1500 }, server.url.href);
-    const miss = await trigger("other");
-    expect(miss).toMatchObject({ acknowledged: true, matchedFunctions: 0, timedOut: false, runs: [] });
-    expect(miss.guidance).toContain("other");
-    expect(polls).toBe(1);
-    expect((await trigger("go")).runs[0].id).toBe("r");
   } finally { server.stop(true); }
 });
 
@@ -761,9 +523,9 @@ test("run lists, CLI and inspection expose optional telemetry and failure lineag
     ? run : { data: [run], nextCursor: null }) });
   try {
     const url = server.url.href;
-    expect((await result("vein_list_runs", {}, url)).data[0]).toEqual(run);
-    expect(await result("vein_inspect_run", { runId: "r" }, url)).toEqual(run);
-    expect(await result("vein_inspect_run", { runId: "r", view: "summary" }, url)).toMatchObject({ compact: true, steps: [] });
+    expect((await result("vein_runs", {}, url)).data[0]).toEqual(run);
+    expect(await result("vein_run", { view: "full", runId: "r" }, url)).toEqual(run);
+    expect(await result("vein_run", { runId: "r", view: "summary" }, url)).toMatchObject({ compact: true, steps: [] });
     const command = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), "runs", "--url", url], { stdout: "pipe" });
     const output = await new Response(command.stdout).text();
     expect(await command.exited).toBe(0);
@@ -782,7 +544,7 @@ test("641 live registrations are reachable exactly once across compact pages", a
   const ids = [];
   let cursor: string | undefined;
   do {
-    const page = await result("vein_list_functions", { search: "catalog-job-", compact: true, limit: 100, ...(cursor && { cursor }) });
+    const page = await result("vein_functions", { action: "list", search: "catalog-job-", compact: true, limit: 100, ...(cursor && { cursor }) });
     expect(page.data.length).toBeLessThanOrEqual(100);
     ids.push(...page.data.map((f: any) => f.id));
     cursor = page.nextCursor;
@@ -795,7 +557,7 @@ test("compact discovery tolerates malformed trigger entries", async () => {
   const data = [{ id: "broken", triggers: {} }, { id: "mixed", triggers: [null, 1, { event: "go" }, { cron: "* * * * *" }] }];
   const server = Bun.serve({ port: 0, fetch: () => Response.json({ data }) });
   try {
-    const page = await result("vein_list_functions", { compact: true }, server.url.href);
+    const page = await result("vein_functions", { action: "list", compact: true }, server.url.href);
     expect(page.data).toEqual([{ id: "broken", triggers: [] },
       { id: "mixed", triggers: [{ event: "go" }, { cron: "* * * * *" }] }]);
   } finally { server.stop(true); }
@@ -808,19 +570,17 @@ test("a prod-only listener cannot produce a preview run, even on engines omittin
       functions: [{ id: "prod-only-fn", triggers: [{ event: name }] }] }),
   });
   expect(registration.status).toBe(200);
-  const registry = await result("vein_list_functions", { search: "prod-only-fn" });
-  const reply = await result("vein_trigger_and_wait", { name, env: "preview", timeoutMs: 400 });
-  expect(reply).toMatchObject({ acknowledged: true, runs: [] });
-  if (registry.data[0].env === "prod") expect(reply.matchedFunctions).toBe(0);
-  else expect(reply.timedOut).toBe(true);
+  const registry = await result("vein_functions", { action: "list", search: "prod-only-fn" });
+  expect(registry.data).toHaveLength(1);
+  expect((await sendAndList(name, "preview-only", "preview")).runs).toEqual([]);
 });
 
 test("function pages break ID ties across environments even if re-sync reverses registry order", async () => {
   const data = [{ id: "job", env: "prod" }, { id: "job", env: "preview" }];
   const server = Bun.serve({ port: 0, fetch: () => Response.json({ data: data.reverse() }) });
   try {
-    const first = await result("vein_list_functions", { limit: 1 }, server.url.href);
-    const last = await result("vein_list_functions", { cursor: first.nextCursor }, server.url.href);
+    const first = await result("vein_functions", { action: "list", limit: 1 }, server.url.href);
+    const last = await result("vein_functions", { action: "list", cursor: first.nextCursor }, server.url.href);
     expect([first.data[0].env, last.data[0].env]).toEqual(["preview", "prod"]);
   } finally { server.stop(true); }
 });
@@ -838,11 +598,11 @@ test("registry reads follow opaque engine cursors and reject incomplete or cycli
   } });
   try {
     const url = server.url.href;
-    expect((await result("vein_list_functions", { search: "last" }, url)).data).toEqual([{ id: "last" }]);
+    expect((await result("vein_functions", { action: "list", search: "last" }, url)).data).toEqual([{ id: "last" }]);
     next = "a + b";
     for (malformed of [false, true]) {
-      for (const name of ["vein_list_functions", "vein_list_apps"]) {
-        const response = await call(name, {}, url);
+      for (const name of ["vein_functions", "vein_status"]) {
+        const response = await call(name, name === "vein_functions" ? { action: "list" } : {}, url);
         expect(response?.result.isError).toBe(true);
         expect(response?.result.content[0].text).toContain("Invalid");
       }
@@ -861,7 +621,7 @@ test("CLI and MCP share durable pause, inclusive rewind and resume on a live eng
     return JSON.parse(output);
   };
   const scope = { env: "dev", functionId: "hold" };
-  const rewind = { env: "dev", runId: "terminal", stepId: "chosen", confirm: true };
+  const rewind = { env: "dev", runId: "terminal", stepId: "chosen", action: "rewind" };
   const row = (id: string) => db.query("SELECT run_after_ms,steps_json,status FROM runs WHERE id=?").get(id) as any;
   const seed = (id: string, status = "QUEUED", env = "dev") =>
     db.run("INSERT INTO runs(id,env,fn_id,app_url,event_id,event_json,events_json,status,run_after_ms,created_at_ms,steps_json) VALUES(?,?,'hold','connect://',?,'{}','[]',?,123,1,?)",
@@ -877,32 +637,31 @@ test("CLI and MCP share durable pause, inclusive rewind and resume on a live eng
       expect((await fetch(URL + "/v1/" + path, { method: "POST", body: JSON.stringify(body) })).status).toBe(400);
     }
     db.run("UPDATE functions SET debounce_json='{}' WHERE id='hold'");
-    expect((await call("vein_pause_function", { ...scope, confirm: true }))?.result.isError).toBeTrue();
+    expect((await call("vein_functions", { action: "pause", ...scope }))?.result.isError).toBeTrue();
     db.run("UPDATE functions SET debounce_json='' WHERE id='hold'");
     seed("before");
     seed("terminal", "COMPLETED");
     seed("other", "QUEUED", "prod");
-    expect(await result("vein_pause_function", { ...scope, dryRun: true })).toMatchObject({ dryRun: true });
     expect(row("before").run_after_ms).toBe(123);
     expect(await invoke("pause", "hold", "--env", "dev")).toEqual({ paused: true });
     seed("after");
-    expect(await result("vein_pause_function", { ...scope, confirm: true })).toEqual({ paused: true });
+    expect(await result("vein_functions", { action: "pause", ...scope })).toEqual({ paused: true });
     expect(row("before").run_after_ms).toBeGreaterThan(Date.now());
     expect(row("after").run_after_ms).toBe(row("before").run_after_ms);
     expect(row("other").run_after_ms).toBe(123);
     for (const invalid of [{ env: "prod" }, { stepId: "absent" }, { runId: "before" }])
-      expect((await call("vein_rewind_run", { ...rewind, ...invalid }))?.result.isError).toBeTrue();
+      expect((await call("vein_run_action", { ...rewind, ...invalid }))?.result.isError).toBeTrue();
     expect(row("terminal").status).toBe("COMPLETED");
-    expect(await result("vein_rewind_run", rewind)).toEqual({ status: "rewound" });
+    expect(await result("vein_run_action", rewind)).toEqual({ status: "rewound" });
     expect(row("terminal")).toEqual({ status: "QUEUED", steps_json: '{"z":{"data":9007199254740993}}', run_after_ms: row("before").run_after_ms });
-    expect(await result("vein_resume_function", { ...scope, confirm: true })).toEqual({ paused: false });
+    expect(await result("vein_functions", { action: "resume", ...scope })).toEqual({ paused: false });
     expect(row("before").run_after_ms).toBe(123);
     expect(row("after").run_after_ms).toBe(123);
     expect(row("terminal").run_after_ms).toBeLessThanOrEqual(Date.now());
     seed("failed", "FAILED");
     expect(await invoke("rewind", "failed", "--step", "z", "--env", "dev")).toEqual({ status: "rewound" });
     expect(row("failed").steps_json).toBe("{}");
-    expect(await result("vein_pause_function", { ...scope, confirm: true })).toEqual({ paused: true });
+    expect(await result("vein_functions", { action: "pause", ...scope })).toEqual({ paused: true });
     expect(await invoke("resume", "hold", "--env", "dev")).toEqual({ paused: false });
   } finally { db.close(); }
 });
@@ -919,23 +678,23 @@ test("large traces stay compact and log pages resume without gaps under the MCP 
         db.run("INSERT INTO run_logs(env,run_id,entry) VALUES('prod','huge',?)",
           [JSON.stringify({ ts: i, stepId: "stage/0", level: "info", message: "x".repeat(1000), meta: null })]);
     })();
-    const run = await result("vein_inspect_run", { runId: "huge" });
+    const run = await result("vein_run", { runId: "huge" });
     expect(run.compact).toBeTrue();
     expect(run.totalSteps).toBe(185);
-    expect(await result("vein_inspect_run", { runId: "huge", view: "summary" })).toEqual(run);
-    expect(await result("vein_inspect_run", { runId: "huge", view: "full" })).toMatchObject({ truncated: true });
+    expect(await result("vein_run", { runId: "huge", view: "summary" })).toEqual(run);
+    expect(await result("vein_run", { runId: "huge", view: "full" })).toMatchObject({ truncated: true });
     expect(JSON.stringify(run)).not.toContain("payload");
     expect(Buffer.byteLength(JSON.stringify(run))).toBeLessThan(24576);
-    expect(await result("vein_inspect_run", { runId: "huge", view: "step", stepId: "stage/1" })).toEqual(steps["stage/1"]);
-    const first = await result("vein_inspect_run", { view: "logs", runId: "huge" });
+    expect(await result("vein_run", { runId: "huge", view: "step", stepId: "stage/1" })).toEqual(steps["stage/1"]);
+    const first = await result("vein_run", { view: "logs", runId: "huge" });
     expect(first.total).toBe(1000);
     expect(first.logs[0].ts).toBe(2);
     expect(first.logs.length).toBeLessThan(50);
     expect(first.truncated).toBeTrue();
-    const second = await result("vein_inspect_run", { view: "logs", runId: "huge", cursor: first.nextCursor });
+    const second = await result("vein_run", { view: "logs", runId: "huge", cursor: first.nextCursor });
     expect(second.logs[0].ts).toBe(first.logs.at(-1).ts + 1);
     expect((await fetch(URL + "/v1/runs/huge/logs?limit=201")).status).toBe(400);
-    const empty = await result("vein_inspect_run", { view: "logs", runId: "huge", level: "error" });
+    const empty = await result("vein_run", { view: "logs", runId: "huge", level: "error" });
     expect(empty).toMatchObject({ logs: [], total: 0, truncated: true, nextCursor: null });
     db.run("DELETE FROM runs WHERE id='huge'");
     expect(db.query("SELECT count(*) FROM run_logs WHERE run_id='huge'").values()).toEqual([[0]]);

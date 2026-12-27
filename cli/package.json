@@ -1,7 +1,7 @@
 {
   "name": "@vein-dev/cli",
   "version": "0.5.7",
-  "description": "Vein CLI and Model Context Protocol (MCP) server with 23 tools and 3 resources, client setup, local function tests, paginated logs, compact traces, bounded run diffs, scoped Cloud access and guarded SQLite transfers.",
+  "description": "Vein CLI and Model Context Protocol (MCP) server with 8 tools and 3 resources, client setup, local function tests, paginated logs, compact traces, bounded run diffs, scoped Cloud access and guarded SQLite transfers.",
   "license": "MIT",
   "repository": {
     "type": "git",

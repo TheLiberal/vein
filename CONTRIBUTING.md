@@ -4,7 +4,7 @@ Contributions are welcome! Vein is MIT-licensed and organized as a small, fast m
 
 - `engine/` — Pure-Blood durable execution engine (`blood check && blood test`)
 - `sdk/` — Zero-dependency drop-in TypeScript SDK (`@vein-dev/sdk`, `bun run build && bun test`)
-- `cli/` — CLI + 23-tool MCP server (`@vein-dev/cli`, `bun run build && bun test`)
+- `cli/` — CLI + 8-tool MCP server (`@vein-dev/cli`, `bun run build && bun test`)
 - `docs-site/` — Fumadocs documentation (`bun run build`)
 - `bench/` — Reproducible `tsc`, concurrency, `kill -9` chaos, and soak benchmarks
 
