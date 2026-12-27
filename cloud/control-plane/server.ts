@@ -1,3 +1,4 @@
+import { Ops } from "./ops";
 import { tenantProxy } from "./proxy";
 import { Plans, replica, seal, open, region } from "./plans";
 import { Alerts } from "./alerts";
@@ -27,9 +28,8 @@ if (
       .size !== 4)
 )
   throw Error("independent lease databases required");
-const quorum = dev
-  ? undefined
-  : new Quorum(urls.map((url) => catalog(url, true)));
+const voters = urls.map((url) => catalog(url, true));
+const quorum = dev ? undefined : new Quorum(voters);
 const service = new Service(
   db,
   dev ? uuid() : env("ROOT_SECRET"),
@@ -138,6 +138,31 @@ if (!dev)
         .catch(() => console.error("Environment reconciliation failed")),
     15000,
   );
+// Do not elevate an existing organization, machine or service credential
+// if it is accidentally copied into the dashboard configuration.
+const admin = process.env.OPS_ADMIN_TOKEN;
+const adminDigest = admin && (await digest(admin));
+const dedicated =
+  adminDigest &&
+  ![machines, orgs, exporters].some((m) => m.has(adminDigest)) &&
+  ![
+    edge,
+    operator,
+    mirrorToken,
+    retirementToken,
+    watermarkToken,
+    service.root,
+    service.signer,
+  ].includes(admin!);
+const ops = new Ops({
+  db,
+  voters,
+  hosts: service.hosts,
+  machines,
+  auth,
+  token: dedicated ? admin : undefined,
+  emails: process.env.OPS_ADMIN_EMAILS,
+});
 const projecting = new Set<string>();
 const json = Response.json;
 async function api(req: Request, ip?: string) {
@@ -147,6 +172,10 @@ async function api(req: Request, ip?: string) {
     req.method === "GET" &&
     [
       "/",
+      "/ops",
+      "/ops.html",
+      "/ops.js",
+      "/ops.css",
       "/style.css",
       "/app.js",
       "/login.js",
@@ -159,11 +188,12 @@ async function api(req: Request, ip?: string) {
       Bun.file(
         import.meta.dir +
           "/../console/public" +
-          (path === "/" ? "/index.html" : path),
+          (path === "/" ? "/index.html" : path === "/ops" ? "/ops.html" : path),
       ),
     );
   if (req.method === "GET" && path === "/healthz") return json({});
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
+  if (path === "/ops" || path.startsWith("/ops/")) return ops.handle(req);
   const metrics = req.method === "GET" && ["/metrics", "/otlp"].includes(path);
   requireThat(metrics || req.method === "POST", 405);
   if (!dev && path.startsWith("/wh/")) {
@@ -676,6 +706,19 @@ Bun.serve({
         ? e
         : new Response(null, { status: e.code === "23505" ? 409 : 500 }),
     );
+    const path = new URL(req.url).pathname;
+    if (
+      !path.startsWith("/ops") &&
+      path !== "/healthz" &&
+      req.method !== "OPTIONS"
+    ) {
+      ops.traffic.record(res.status);
+      if (res.status >= 500) {
+        if (path === "/renew")
+          ops.logs.add("quorum", "error", "Quorum unavailable");
+        else ops.logs.add("control-plane", "error", "Request failed");
+      }
+    }
     for (const [k, v] of Object.entries({
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Headers": "Authorization, Content-Type",

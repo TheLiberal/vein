@@ -1,3 +1,12 @@
+import { telemetryPath, type Runtime } from "../control-plane/telemetry";
+import {
+  drain,
+  failure,
+  logs,
+  replicaMonitor,
+  telemetry,
+  traffic,
+} from "./telemetry";
 import { consoleRequest } from "./console";
 import { managementRequest } from "./export";
 import {
@@ -81,6 +90,11 @@ async function authority(url: string, path: string, body: object) {
   return r.json() as any;
 }
 type Cell = {
+  heartbeat: number;
+  runtime: () => Pick<
+    Runtime,
+    "pid" | "replicating" | "lastSnapshot" | "lastReplica"
+  >;
   id: string;
   epoch: number;
   slot: number;
@@ -304,8 +318,10 @@ async function run(
         throw Error("bad grant");
       lease.renew(sent);
       const cell = cells.get(id);
-      if (cell?.lease === lease)
+      if (cell?.lease === lease) {
+        cell.heartbeat = Date.now();
         cell.version = Math.max(cell.version, grant.version);
+      }
       return grant;
     };
     const grant = await heartbeat();
@@ -385,7 +401,29 @@ async function run(
         },
       );
     let replica = replicate();
+    let child: Bun.Subprocess | undefined;
+    const metadata = replicaMonitor(
+      path,
+      () =>
+        new Bun.S3Client({
+          endpoint: env("R2_ENDPOINT"),
+          bucket: env("R2_BUCKET"),
+          region: process.env.REPLICA_REGION ?? "auto",
+          accessKeyId: replicaEnv.AWS_ACCESS_KEY_ID,
+          secretAccessKey: replicaEnv.AWS_SECRET_ACCESS_KEY,
+          sessionToken: replicaEnv.AWS_SESSION_TOKEN,
+        }),
+    );
     cells.set(id, {
+      heartbeat: Date.now(),
+      runtime: () => ({
+        pid:
+          child && child.exitCode === null && child.signalCode === null
+            ? child.pid
+            : null,
+        replicating: replica.exitCode === null && replica.signalCode === null,
+        ...metadata(),
+      }),
       id,
       epoch,
       slot,
@@ -466,14 +504,20 @@ async function run(
             "--no-new-privs",
             ...shellArgs,
           ];
-      return Bun.spawn(launchCmd, {
+      const processHandle = Bun.spawn(launchCmd, {
         env: { PATH: process.env.PATH },
         stdin: Buffer.from(Object.values(secrets).join("\n") + "\n"),
-        stdout: "ignore",
-        stderr: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
       });
+      logs.add("host-agent", "info", "Engine launched", id);
+      void drain(processHandle.stdout, id);
+      void drain(processHandle.stderr, id);
+      void processHandle.exited.then((code) =>
+        logs.add("host-agent", code ? "error" : "info", "Engine stopped", id),
+      );
+      return processHandle;
     };
-    let child: Bun.Subprocess | undefined;
     const stop = async () => {
       const proc = child;
       if (!proc) return;
@@ -591,12 +635,11 @@ async function run(
           const target = await binary(attempted).catch(() => null);
           if (target) {
             engine = await rolling(runtime, engine, target);
-            if (engine !== target)
-              console.error("Upgrade rolled back", id, epoch);
+            if (engine !== target) failure("Upgrade rolled back", id, epoch);
           } else {
             attempted = "";
             retryVersionAt = Date.now() + 60000;
-            console.error("Unavailable release", id, epoch);
+            failure("Unavailable release", id, epoch);
           }
           await rpc("upgrade-status", {
             id,
@@ -662,6 +705,7 @@ async function run(
             const result = await rpc("renew", { id, epoch, session });
             if (result.epoch !== epoch) throw Error();
             lease.renew(sent);
+            cell.heartbeat = Date.now();
           }
           if (
             process.env.GRANT_URL &&
@@ -676,7 +720,7 @@ async function run(
                 next = g;
               })
               .catch(() => {
-                console.error("Grant refresh failed", id, epoch);
+                failure("Grant refresh failed", id, epoch);
                 retryAt = Date.now() + 5000 + Math.random() * 5000;
               })
               .finally(() => {
@@ -738,7 +782,7 @@ async function run(
                     uid,
                   );
                 })
-                .catch(() => console.error("Usage sample failed", id, epoch))
+                .catch(() => failure("Usage sample failed", id, epoch))
                 .finally(() => {
                   measuring = false;
                 });
@@ -1041,6 +1085,25 @@ export async function sessionRequest(
   }
 }
 
+function monitored(
+  dispatch: (
+    req: Request,
+    server: Bun.Server<Session>,
+  ) => Promise<Response | undefined>,
+) {
+  return async (req: Request, server: Bun.Server<Session>) => {
+    if (new URL(req.url).pathname === telemetryPath)
+      return telemetry(req, cells.values());
+    try {
+      const response = await dispatch(req, server);
+      traffic.record(response?.status ?? 101);
+      return response;
+    } catch (error) {
+      traffic.record(500);
+      throw error;
+    }
+  };
+}
 if (import.meta.main && process.argv[2] === "stage") {
   const id = env("TENANT"),
     epoch = Number(env("EPOCH")),
@@ -1062,6 +1125,7 @@ if (import.meta.main && process.argv[2] === "stage") {
   inspect(file, id, lineage);
   await rpc("staged", { id, epoch, lineage, sha: await hash(file) });
 } else if (import.meta.main) {
+  logs.add("host-agent", "info", "Agent started");
   const slots = Number(env("SLOTS"));
   if (!Number.isInteger(slots) || slots < 1 || slots > 254) throw Error();
   // Only the local egress proxy can resolve a namespace address to its active assignment.
@@ -1102,9 +1166,10 @@ if (import.meta.main && process.argv[2] === "stage") {
     port: 9092,
     hostname: "0.0.0.0",
     maxRequestBodySize: connectLimit,
-    async fetch(req, server) {
+    fetch: monitored(async (req, server) => {
       const url = new URL(req.url);
       const path = url.pathname;
+
       const manageMatch = /^\/manage\/([a-f0-9-]{36})(\/.*)$/.exec(path);
       if (manageMatch) {
         const [, manageId, subPath] = manageMatch;
@@ -1113,8 +1178,7 @@ if (import.meta.main && process.argv[2] === "stage") {
           return new Response(null, { status: 503 });
         if (req.headers.get("x-vein-cell-epoch") !== String(cell.epoch))
           return new Response(null, { status: 421 });
-        if (!leaseStillHeld(cell))
-          return new Response(null, { status: 503 });
+        if (!leaseStillHeld(cell)) return new Response(null, { status: 503 });
         cell.last = Date.now();
         if (!cell.serving || cell.suspended) {
           cell.wake = true;
@@ -1135,10 +1199,7 @@ if (import.meta.main && process.argv[2] === "stage") {
         const slot = cell.slot;
         const ip = "10.77." + slot + ".2";
         const generation = cell.generation;
-        const rewritten = new Request(
-          url.origin + subPath + url.search,
-          req,
-        );
+        const rewritten = new Request(url.origin + subPath + url.search, req);
         return managementRequest(rewritten, async (_digest, tenant) =>
           tenant === cell.id
             ? {
@@ -1241,13 +1302,16 @@ if (import.meta.main && process.argv[2] === "stage") {
         if (consoleRoute) {
           // Keep the cell busy until the console operation finishes, including
           // its final lease check and any dispatch wakeup.
-          return await consoleRequest(data, cell, () =>
-            cell.serving &&
-            !cell.suspended &&
-            !expired(id) &&
-            generation === cell.generation &&
-            slot === cell.slot &&
-            leaseStillHeld(cell),
+          return await consoleRequest(
+            data,
+            cell,
+            () =>
+              cell.serving &&
+              !cell.suspended &&
+              !expired(id) &&
+              generation === cell.generation &&
+              slot === cell.slot &&
+              leaseStillHeld(cell),
           );
         }
         if (inspect || replay) {
@@ -1332,12 +1396,15 @@ if (import.meta.main && process.argv[2] === "stage") {
       } finally {
         cell.busy--;
       }
-    },
+    }),
   });
   const pool = new Slots(slots),
     started = new Set<string>();
   for (;;) {
-    const assignments = await rpc("assignments", {}).catch(() => []);
+    const assignments = await rpc("assignments", {}).catch(() => {
+      logs.add("host-agent", "warn", "Assignments unavailable");
+      return [];
+    });
     for (const policy of assignments) policies.set(policy.tenant, policy);
     for (const {
       tenant,
@@ -1385,7 +1452,7 @@ if (import.meta.main && process.argv[2] === "stage") {
         allocation,
         staged_digest,
       )
-        .catch(() => console.error("Fenced", tenant, epoch))
+        .catch(() => failure("Fenced", tenant, epoch))
         .finally(() => {
           if (!claimed) started.delete(key);
         });

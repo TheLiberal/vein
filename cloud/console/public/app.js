@@ -175,9 +175,33 @@ async function load() {
     report(e);
   }
 }
+// Keep the signed-in session in memory, including when opening operations.
+async function openOperations() {
+  const { start } = await import("/ops.js");
+  const response = await fetch("/ops");
+  const page = new DOMParser().parseFromString(
+    await response.text(),
+    "text/html",
+  );
+  if (!page.getElementById("fleet")) throw Error("Operations unavailable");
+  if (location.hash !== "#ops") return;
+  window.onhashchange = () => location.reload();
+  forget();
+  const css = document.createElement("link");
+  css.rel = "stylesheet";
+  css.href = "/ops.css";
+  document.head.append(css);
+  document.title = page.title;
+  document.body.replaceWith(page.body);
+  start(token, () => api("auth/logout"));
+}
 function render() {
   if (!state) return;
   const page = location.hash.slice(1) || "overview";
+  if (page === "ops" && token) {
+    void openOperations().catch(report);
+    return;
+  }
   document
     .querySelectorAll("nav a")
     .forEach((a) => a.toggleAttribute("aria-current", a.hash === "#" + page));
