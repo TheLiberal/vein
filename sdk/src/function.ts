@@ -150,6 +150,7 @@ export class InngestFunction<
       };
       stepState?: Record<string, { id?: string; data?: unknown; error?: unknown }>;
       requestedRunStep?: string;
+      stepMode?: string;
       reqArgs?: readonly any[];
     };
     data?: {
@@ -161,6 +162,7 @@ export class InngestFunction<
     };
     stepState?: Record<string, { id?: string; data?: unknown; error?: unknown }>;
     requestedRunStep?: string;
+    stepMode?: string;
     reqArgs?: readonly any[];
   }) {
     const fn = this;
@@ -229,6 +231,7 @@ export class InngestFunction<
           appId: fn.client.id,
           runId: data.runId,
           requestedRunStep: resolved.requestedRunStep,
+          discoverParallel: resolved.stepMode === "async" && !resolved.requestedRunStep,
         });
         const event = data.event;
         const events = data.events?.length ? data.events : [event];
@@ -272,7 +275,7 @@ export class InngestFunction<
           }
           return { type: "steps-found", steps: ops };
         }
-        if ("error" in result) {
+        if (result.error !== undefined) {
           const err = result.error;
           const retriable = isTerminalError(err)
             ? false

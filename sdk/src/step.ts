@@ -163,6 +163,7 @@ export interface StepRunnerContext {
   legacyStepIds?: boolean;
   finalAttempt?: boolean;
   requestedRunStep?: string;
+  discoverParallel?: boolean;
 }
 
 export interface StepCodec {
@@ -207,6 +208,7 @@ export function createStepTurn(ctx: StepRunnerContext): StepTurnController {
 function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnController {
   const seenCounts = new Map<string, number>();
   const pendingTasks: Promise<StepOpcode>[] = [];
+  const plannedRuns: Array<{ id: string; name: string }> = [];
   let started: Promise<StepOpcode[]> | undefined;
   let releaseTasks!: () => void;
   const ready = new Promise<void>(resolve => { releaseTasks = resolve; });
@@ -256,6 +258,15 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     // on a sleep, wait or child once all runnable branches have drained.
     if (!pendingTasks.length && !pendingControl) {
       flushScheduled = false;
+      return;
+    }
+    if (ctx.discoverParallel && (pendingTasks.length > 1 || (pendingTasks.length >= 1 && pendingControl))) {
+      disposed = true;
+      const ops: StepOpcode[] = [
+        ...plannedRuns.map(({ id, name }) => ({ op: "Step" as const, id, name })),
+        ...(pendingControl ? [pendingControl] : []),
+      ];
+      resolveTurn(new StepInterrupt(ops));
       return;
     }
     if (pendingTasks.length) {
@@ -512,6 +523,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
       }
 
       if (batchClosed || !matchesTarget(id)) return neverResolve<never>();
+      plannedRuns.push({ id, name });
       const args = snapshot(() => copyInput(input));
       return executeRun<StepReturn<Awaited<T>>>(id, name, () => fn(...args()));
     },
