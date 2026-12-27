@@ -51,7 +51,23 @@ On an enabled Cloud deployment, an owner can POST `{"scope":"read","tenant":"TEN
 
 Read keys (`vein_ro_`) permit inspection and previews. Write keys (`vein_rw_`) add send, sync, replay, cancel, pause, resume, rewind and other management writes. Both are bound to one tenant. List apps with `vein apps`. Cloud also exposes `vein envs` for the selected cell and `vein webhooks` for its source metadata. Neither returns webhook secrets.
 
-With owner credentials, use `vein push --in copy.db --dry-run` to validate a standalone snapshot up to 32 MiB. Compare the digest against a trusted copy, then use `vein push --in copy.db --sha256 HEX --confirm`. Cloud verifies the digest and SQLite integrity and stages one pending import for operator recovery. The live database stays active. Scoped keys cannot import or export.
+### Import a snapshot
+
+Use owner credentials and a standalone database from `vein pull` or a consistent SQLite backup. The CLI uses temporary local disk equal to the snapshot size. A dry run performs local integrity and schema checks and prints the digest without contacting Cloud. Compare it with a trusted SHA-256.
+
+```bash
+vein push --in copy.db --dry-run
+vein push --in copy.db --sha256 HEX --confirm
+```
+
+By default Cloud provisions a **new paused cell** in the selected tenant's region. This uses a plan slot or a prepaid reservation, including if upload later fails. The source stays live. Save the operation UUID printed before provisioning. Repeat the command with `--operation UUID` to reuse the reservation and continue an interrupted upload while the host retains progress. Uploads expire after 30 minutes of inactivity. A host change can require retransmission.
+
+To inspect the clone, set `VEIN_TENANT_ID` to the returned tenant UUID with your owner token. Check app URLs, signing credentials, pending work and the intended destination before running `vein push --activate --confirm`. Activation enables timers and dispatch. Previously running work is requeued and may repeat side effects.
+
+To overwrite the selected tenant, run `vein push --in copy.db --replace --dry-run` and then `vein push --in copy.db --replace --confirm`. This replaces workflow data, including any events received since the snapshot. Quiesce producers first. The host drains workers, takes a backup, imports the data and checks engine health before resuming automatically. If the health check fails while the host still holds the lease, it restores the prior data and restarts the previous engine. A lost lease stops local recovery to avoid competing writers.
+
+The per-snapshot limits are 500 MB for Free, 5 GB for prepaid, 25 GB for Pro and 100 GB by default for Enterprise. A new clone requires spare plan capacity. Cloud also checks available disk space. These limits apply to Cloud uploads only. Scoped keys cannot import or export.
+
 
 ## Engine compatibility
 
@@ -73,7 +89,7 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | `vein test <fileOrFnId> --event JSON [--file FILE]` | Run an exported function locally |
 | `vein diff <runA> <runB>` | Compare two runs in at most 8 KiB |
 | `vein apps`, `vein envs`, `vein webhooks` | Read app or Cloud cell inventory |
-| `vein push --in FILE [--sha256 HEX] --dry-run` | Validate a portable database. Replace `--dry-run` with `--confirm` to stage it |
+| `vein push --in FILE [--sha256 HEX] --dry-run` | Validate a portable database. Replace `--dry-run` with `--confirm` to create a paused clone |
 | `vein status [--url URL]` | Print live `/health` JSON counters (`apps`, `functions`, `events`, `runs`) |
 | `vein sync <appUrl> [--url URL]` | Pull-sync an app's `/api/inngest` endpoint (`POST /api/v1/apps/sync`) |
 | `vein send <eventName> [jsonData] [--id ID] [--env ENV]` | Emit an event to `POST /e/{eventKey}` |

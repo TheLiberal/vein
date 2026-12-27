@@ -12,6 +12,8 @@ import { inspect } from "./backup";
 
 export type ManagementGrant = {
   tenant: string;
+  importRuntime?: import("./import").ImportRuntime;
+  importPolicy?: import("../route").ImportPolicy;
   scope: "read" | "write" | "owner";
   file: string;
   lineage: string;
@@ -165,7 +167,7 @@ export async function managementRequest(
     return deny(403);
   if (!grant.active()) return deny(503);
   const { pathname, search } = new URL(req.url);
-  if (req.method === "POST" && pathname === "/v1/snapshot/import")
+  if (req.method === "POST" && pathname.startsWith("/v1/snapshot/"))
     return stageImport(req,grant);
   if (req.method === "GET" && pathname === "/v1/snapshot")
     return grant.scope === "owner" ? snapshot(grant, req.signal) : deny(403);

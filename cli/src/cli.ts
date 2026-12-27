@@ -112,7 +112,8 @@ function printHelp() {
     vein diff <runA> <runB>                         Compare two run traces
     vein test <fileOrFnId> [--file FILE] --event JSON
     vein envs|apps|webhooks                         List tenant inventory
-    vein push --in FILE [--sha256 HEX] --dry-run|--confirm
+    vein push --in FILE [--sha256 HEX] [--operation UUID] [--replace] --dry-run|--confirm
+    vein push --activate --confirm                  Resume an imported cell
     vein login                                      Save Cloud token and tenant from environment
     vein pull --out FILE                            Download an owner snapshot
     vein mcp [--url http://127.0.0.1:8288]         Start MCP stdio server for AI agents
@@ -171,10 +172,10 @@ async function main() {
     return;
   }
   if (cmd === "push") {
-    flags(1, ["--url","--in","--sha256"], ["--dry-run","--confirm"]);
+    flags(1, ["--url","--in","--sha256","--operation"], ["--dry-run","--confirm","--replace","--activate"]);
     if (args.includes("--dry-run") === args.includes("--confirm")) throw Error("Choose --dry-run or --confirm");
     const { push } = await import("./push.js");
-    console.log(JSON.stringify(await push(getFlag(args,"--url",cloudOrigin())!,getFlag(args,"--in"),getFlag(args,"--sha256"),args.includes("--dry-run"))));
+    console.log(JSON.stringify(await push(getFlag(args,"--url",cloudOrigin())!,getFlag(args,"--in"),getFlag(args,"--sha256"),args.includes("--dry-run"),args.includes("--replace"),args.includes("--activate"),getFlag(args,"--operation"))));
     return;
   }
   const snapshot = ["runs", "inspect", "mcp"].includes(cmd) && getFlag(args, "--snapshot");

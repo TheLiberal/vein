@@ -71,6 +71,14 @@ export class Service {
     );
     return { tenant, token: await this.snapshot(tenant) };
   }
+  async reserveImport(owner:string,operation:string,actor:string,host:string) {
+    requireThat(isId(operation) && Object.hasOwn(this.hosts,host),400);
+    return this.db.transaction(async q => {
+      const cell = await this.reserve(q, owner, "import-" + operation, operation, actor, host);
+      await q("insert into environments(cell,workspace,kind,concurrency,per_minute,revision) values($1,$1,'production',300,300,$2) on conflict(cell) do nothing", [cell, uuid()]);
+      return cell;
+    });
+  }
   async reserve(
     q: Query,
     owner: string,

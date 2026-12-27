@@ -59,7 +59,7 @@ The VPS command above requires a source-built engine. The CLI can download a rel
 
 ## MCP reference
 
-With the built CLI on PATH, preview `vein mcp install --client all --skill --dry-run`. Choose a client and remove `--dry-run` to install. The [agent reference](docs-site/public/llms-full.txt) covers local `vein test`, bounded `vein diff`, inventory, bulk previews and owner-only snapshot staging with `vein push`. On enabled Cloud deployments, set just `VEIN_API_KEY` to a tenant read key (`vein_ro_`) or write key (`vein_rw_`).
+With the built CLI on PATH, preview `vein mcp install --client all --skill --dry-run`. Choose a client and remove `--dry-run` to install. The [agent reference](docs-site/public/llms-full.txt) covers local `vein test`, bounded `vein diff`, inventory, bulk previews and owner-only snapshot imports with `vein push`. Confirmed imports create a paused cell by default. Overwriting the selected tenant requires `--replace --confirm`. On enabled Cloud deployments, set just `VEIN_API_KEY` to a tenant read key (`vein_ro_`) or write key (`vein_rw_`).
 
 Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 23 tools below are in the repository CLI. The npm 0.4.0 CLI has fewer tools and requires an existing engine for local development. The [tool and resource reference](docs-site/content/docs/cli-and-mcp.mdx) lists parameters and authentication settings.
 

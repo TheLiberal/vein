@@ -38,32 +38,7 @@ function pause(db: Database, b: Row, on: boolean) {
       409,
     );
   }
-  db.run(
-    "create table if not exists cloud_paused(env text,fn_id text,primary key(env,fn_id))",
-  );
-  db.run(
-    "create table if not exists cloud_due(id text primary key,due integer)",
-  );
-  for (const op of ["insert", "update"]) {
-    db.run(`create trigger if not exists cloud_hold_${op} after ${op === "insert" ? "insert" : "update of status,run_after_ms"} on runs
- when new.status in ('QUEUED','SLEEPING','BATCHING','DEBOUNCING') and new.run_after_ms<>${held}
- and exists(select 1 from cloud_paused where env=new.env and fn_id=new.fn_id)
- begin
- delete from cloud_due where id=new.id; insert into cloud_due values(new.id,new.run_after_ms);
- update runs set run_after_ms=${held} where id=new.id;
- end`);
-  }
-  db.run(
-    "create trigger if not exists cloud_forget after delete on runs begin delete from cloud_due where id=old.id; end",
-  );
-  db.run(
-    "create trigger if not exists cloud_unpause after delete on functions begin delete from cloud_paused where fn_id=old.id and env=old.env; end",
-  );
-  // Reject a change to grouping rules until held deadlines are restored.
-  db.run(`create trigger if not exists cloud_group_guard before insert on functions
-    when (new.debounce_json<>'' or new.batch_events_json<>'') and exists
-    (select 1 from cloud_paused where env=new.env and fn_id=new.id)
-    begin select raise(abort,'Resume dispatch before enabling grouping'); end`);
+  installPauseRules(db);
   if (on) {
     db.run("insert or ignore into cloud_paused values(?,?)", args);
     db.run(
@@ -399,4 +374,33 @@ export async function consoleRequest(
   } catch (e) {
     return e instanceof Response ? e : new Response(null, { status: 503 });
   }
+}
+
+export function installPauseRules(db:Database) {
+  db.run(
+    "create table if not exists cloud_paused(env text,fn_id text,primary key(env,fn_id))",
+  );
+  db.run(
+    "create table if not exists cloud_due(id text primary key,due integer)",
+  );
+  for (const op of ["insert", "update"]) {
+    db.run(`create trigger if not exists cloud_hold_${op} after ${op === "insert" ? "insert" : "update of status,run_after_ms"} on runs
+ when new.status in ('QUEUED','SLEEPING','BATCHING','DEBOUNCING') and new.run_after_ms<>${held}
+ and exists(select 1 from cloud_paused where env=new.env and fn_id=new.fn_id)
+ begin
+ delete from cloud_due where id=new.id; insert into cloud_due values(new.id,new.run_after_ms);
+ update runs set run_after_ms=${held} where id=new.id;
+ end`);
+  }
+  db.run(
+    "create trigger if not exists cloud_forget after delete on runs begin delete from cloud_due where id=old.id; end",
+  );
+  db.run(
+    "create trigger if not exists cloud_unpause after delete on functions begin delete from cloud_paused where fn_id=old.id and env=old.env; end",
+  );
+  // Reject a change to grouping rules until held deadlines are restored.
+  db.run(`create trigger if not exists cloud_group_guard before insert on functions
+    when (new.debounce_json<>'' or new.batch_events_json<>'') and exists
+    (select 1 from cloud_paused where env=new.env and fn_id=new.id)
+    begin select raise(abort,'Resume dispatch before enabling grouping'); end`);
 }

@@ -1,5 +1,5 @@
 // Keep the normal RPC budget even when accepting larger owner snapshots.
-export const importLimit = 32 * 1024 * 1024;
+export const importLimit = 8 * 1024 * 1024;
 export async function readBody(req: Request, limit: number) {
   const reader = req.body?.getReader();
   const chunks: Uint8Array[] = [];

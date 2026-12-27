@@ -31,7 +31,7 @@ export async function bounded(req: Request) {
   return JSON.parse(text + decoder.decode());
 }
 function managementScope(method: string, pathname: string) {
-  if (method === "POST" && pathname === "/v1/snapshot/import") return "owner" as const;
+  if (method === "POST" && /^\/v1\/snapshot\/(prepare|import|status|activate)$/.test(pathname)) return "owner" as const;
   if (method === "GET" && pathname === "/v1/snapshot") return "owner" as const;
   if (
     (method === "GET" &&
@@ -67,7 +67,9 @@ async function management(req: Request, env: Env) {
   if (scoped && (!scope || scope === "owner" || (scoped[1] === "ro" && scope !== "read"))) return fail(403);
   if (!scope) return null;
   const inventory = /^\/v1\/(envs|webhooks)$/.exec(url.pathname)?.[1];
-  const importing = url.pathname === "/v1/snapshot/import";
+  const action = url.pathname.match(/^\/v1\/snapshot\/(prepare|import|status|activate)$/)?.[1];
+  const importing = !!action;
+  const query = url.searchParams;
   if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(tenant))
     return fail(401);
   const token = auth.slice(7);
@@ -82,6 +84,11 @@ async function management(req: Request, env: Env) {
       id: tenant,
       inventory,
       importing,
+      ...(importing && {
+        action, operation: query.get("operation"),
+        bytes: Number(query.get("bytes")), replace: query.get("replace") === "true",
+        first: query.get("offset") === "0",
+      }),
       token,
       scope,
       ip: req.headers.get("cf-connecting-ip") ?? undefined,
@@ -90,6 +97,11 @@ async function management(req: Request, env: Env) {
   });
   if (authRes.status >= 300 && authRes.status < 400) return fail(502);
   if (!authRes.ok) return fail(authRes.status);
+  if (action === "prepare") {
+    const {tenant: target, limit} = await authRes.json() as {tenant:string;limit:number};
+    if (!target || !Number.isSafeInteger(limit)) return fail(502);
+    return Response.json({tenant:target,limit});
+  }
   if (inventory) {
     // Older directories ignore inventory and return a private cell grant.
     const { data } = await authRes.json() as { data?: unknown };

@@ -1,3 +1,6 @@
+import { promote, slotCopy, worker } from "./restore-import";
+import { importStatus, type ImportRuntime } from "./import";
+import type { ImportPolicy } from "../route";
 import { importLimit, readBody } from "./body";
 import { consoleRequest } from "./console";
 import { managementRequest } from "./export";
@@ -102,6 +105,7 @@ type Cell = {
   file: string;
   lineage: string;
   ceiling: number;
+  importRuntime?: ImportRuntime;
   parked?: Set<string>;
   generation: string;
 };
@@ -541,6 +545,51 @@ async function run(
       bytes = 0,
       lastSample = 0,
       lastIdleCheck = 0;
+    const available = () => runtime.active() && !cell.suspended;
+    const backup = pending + ".pre-import";
+    cell.importRuntime = {
+      path: pending+".upload",
+      async activate(){
+        if(transition || !available() || !cell.serving)throw Error("busy");
+        cell.busy++;
+        try {await worker(file,"","activate",uid,available);}
+        finally {cell.busy--;}
+      },
+      async install(source,replace){
+        if(transition || !available() || !cell.serving)throw Error("busy");
+        let ok=false;
+        const task=slotCopy(source,uid,async input=>{
+          await worker(file,input,"validate",uid,available);
+          const deadline=Date.now()+120000;
+          cell.parked=new Set();
+          let stopping=false;
+          try {
+            // Park new dispatch while existing Connect workers can still finish.
+            while(!(await drained(file,uid,cell.parked))){
+              if(!available() || Date.now()>deadline)throw Error("drain failed");
+              await Bun.sleep(200);
+            }
+            cell.serving=false;
+            while(cell.busy || measuring){
+              if(!available() || Date.now()>deadline)throw Error("busy");
+              await Bun.sleep(100);
+            }
+            stopping=true;
+            ok=await promote({...runtime,active:available,snapshot:()=>snapshot(file,backup,uid,3600000)},engine,replace,
+              mode=>mode==="rollback"?slotCopy(backup,uid,copy=>worker(file,copy,mode,uid,available)):worker(file,input,mode,uid,available));
+          } catch(error) {
+            if(stopping)failed=true;
+            throw error;
+          } finally {
+            cell.parked=undefined;
+            cell.serving=!failed && available();
+          }
+        });
+        transition=task.catch(()=>{}).finally(()=>{transition=undefined;});
+        await task;
+        return ok;
+      },
+    };
     const transitionTo = async () => {
       lastIdleCheck = Date.now();
 
@@ -1119,7 +1168,7 @@ if (import.meta.main && process.argv[2] === "stage") {
         if (!leaseStillHeld(cell))
           return new Response(null, { status: 503 });
         cell.last = Date.now();
-        if (!cell.serving || cell.suspended) {
+        if ((!cell.serving || cell.suspended) && subPath !== "/v1/snapshot/status") {
           cell.wake = true;
           return new Response(null, { status: 503 });
         }
@@ -1127,14 +1176,18 @@ if (import.meta.main && process.argv[2] === "stage") {
           req.headers.get("authorization") ?? "",
         )?.[1];
         if (!rawBearer) return new Response(null, { status: 401 });
+        const claims:{importPolicy?:ImportPolicy}={};
         const scope = await verifyManagementGrant(
           rawBearer,
           cell.id,
           cell.epoch,
           cell.admin,
+          claims,
         );
         if (!scope) return new Response(null, { status: 403 });
-        server.timeout(req, 0);
+        if (subPath==="/v1/snapshot/status" && scope==="owner" && claims.importPolicy?.action==="status")
+          return importStatus(cell.id,claims.importPolicy.operation);
+        server.timeout(req, subPath==="/v1/snapshot/import"?60:0);
         const slot = cell.slot;
         const ip = "10.77." + slot + ".2";
         const generation = cell.generation;
@@ -1147,6 +1200,8 @@ if (import.meta.main && process.argv[2] === "stage") {
             ? {
                 tenant: cell.id,
                 scope,
+                importRuntime:cell.importRuntime,
+                importPolicy:claims.importPolicy,
                 file: cell.file,
                 lineage: cell.lineage,
                 active: () =>
@@ -1156,17 +1211,17 @@ if (import.meta.main && process.argv[2] === "stage") {
                   generation === cell.generation &&
                   slot === cell.slot &&
                   leaseStillHeld(cell),
-                dispatch: (p, init) => {
+                dispatch: async (p, init) => {
                   const targetPath = p.startsWith("/e/cloud")
                     ? "/e/" + cell.event + p.slice(8)
                     : p;
                   const headers = new Headers(init.headers);
                   headers.set("Authorization", "Bearer " + cell.admin);
                   headers.set("X-Vein-Cell-Epoch", String(cell.epoch));
-                  return fetch("http://" + ip + ":8288" + targetPath, {
-                    ...init,
-                    headers,
-                  });
+                  cell.busy++;
+                  try {
+                    return await fetch("http://" + ip + ":8288" + targetPath, {...init,headers});
+                  } finally { cell.busy--; }
                 },
               }
             : undefined,

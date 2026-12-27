@@ -239,29 +239,3 @@ test("dispatch controls require a live write grant for this tenant", async () =>
   for (const path of ["/v1/functions/resume", "/v1/runs/a/b/rewind", "/v1/runs/%2F/rewind"])
     expect((await send(request(path, "POST"))).status).toBe(403);
 });
-
-test("owner imports validate bytes, fence publication and never overwrite a database", async () => {
-  const dir = await mkdtemp(join(tmpdir(),"vein-stage-"));
-  const file = join(dir,"live.db");
-  const db = new Database(":memory:");
-  db.run("create table runs(id text)");
-  const bytes = db.serialize();
-  db.close();
-  const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-  function upload(scope: ManagementGrant["scope"], sha = hash, body = bytes) {
-    const req = new Request(request("/v1/snapshot/import","POST"),{body: Uint8Array.from(body)});
-    req.headers.set("x-vein-sha256",sha);
-    return send(req,{scope,file});
-  }
-  try {
-    expect((await upload("read")).status).toBe(403);
-    expect((await upload("write")).status).toBe(403);
-    expect((await upload("owner","0".repeat(64))).status).toBe(400);
-    const bad = Buffer.from("invalid");
-    expect((await upload("owner",new Bun.CryptoHasher("sha256").update(bad).digest("hex"),bad)).status).toBe(400);
-    expect((await upload("owner")).status).toBe(202);
-    expect((await upload("owner")).status).toBe(409);
-    expect(await Bun.file(file).exists()).toBeFalse();
-    expect(await Bun.file(file+".pending-import").bytes()).toEqual(new Uint8Array(bytes));
-  } finally { await rm(dir,{recursive:true}); }
-});

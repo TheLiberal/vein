@@ -1,5 +1,5 @@
 import { tenantProxy } from "./proxy";
-import { Plans, replica, seal, open, region } from "./plans";
+import { snapshotLimit, Plans, replica, seal, open, region } from "./plans";
 import { Alerts } from "./alerts";
 import { Environments } from "./envs";
 import { Sources } from "./webhooks";
@@ -229,7 +229,8 @@ async function api(req: Request, ip?: string) {
       b.id,
     );
     const [row] = await db.query(
-      `select e.host, p.epoch, l.session, l.ready
+      `select e.host, p.epoch, l.session, l.ready, t.operation, t.name,
+        (select tier from plans where owner=t.owner) tier
        from tenants t
        join cell_placement p on p.tenant = t.id
        join epochs e using (tenant, epoch)
@@ -248,6 +249,16 @@ async function api(req: Request, ip?: string) {
     );
     requireThat(row, 404);
     requireThat(row.ready && row.session, 503);
+    const limit = b.importing ? snapshotLimit(row.tier ?? "prepaid") : undefined;
+    if (b.importing) {
+      requireThat(b.scope === "owner" && isId(b.operation), 403);
+      if (b.action === "prepare" || b.action === "import") {
+        requireThat(isId(b.operation) && Number.isSafeInteger(b.bytes) && b.bytes > 0, 400);
+        requireThat(b.bytes <= limit!, 413);
+        if (b.action === "import" && !b.replace)
+          requireThat(row.operation === b.operation && row.name === "import-" + b.operation,403);
+      }
+    }
     if (b.inventory !== undefined) {
       requireThat(b.scope === "read" && ["envs","webhooks"].includes(b.inventory), 400);
       const data = await db.query(b.inventory === "envs"
@@ -258,14 +269,21 @@ async function api(req: Request, ip?: string) {
     const hostOrigin = service.hosts[row.host];
     requireThat(hostOrigin && new URL(hostOrigin).protocol === "https:", 503);
     if (quorum) await quorum.verify(b.id, row.epoch, row.host, row.session);
-    if (b.scope === "owner")
-      await audit(db.query, owner, b.importing ? "snapshot.import.request" : "snapshot.export", b.id, actor);
+    if (b.importing && b.action === "prepare") {
+      if (b.replace) return json({tenant:b.id, limit});
+      await teams.authorize(db.query, "/provision", b.token, owner, b.ip);
+      const tenant = await service.reserveImport(owner,b.operation,actor,row.host);
+      return json({tenant,limit});
+    }
+    if (b.scope === "owner" && (!b.importing || b.action === "activate" || b.first))
+      await audit(db.query, owner, b.importing ? "snapshot." + b.action + ".request" : "snapshot.export", b.id, actor);
     const admin = service.derive("admin:" + row.epoch + ":" + b.id);
     const grant = await signManagementGrant(
       {
         tenant: b.id,
         epoch: row.epoch,
         scope: b.scope,
+        ...(b.importing && { importPolicy: {limit,action:b.action,operation:b.operation,replace:b.replace,bytes:b.bytes} }),
         expires: Date.now() + 60000,
       },
       admin,

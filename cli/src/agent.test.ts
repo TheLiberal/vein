@@ -151,22 +151,40 @@ test("one-shot runner uses the project SDK for files and IDs", async () => {
 test("push requires a guard, checks sidecars and SHA, and verifies a receipt", async () => {
   const home = temp();
   let requests = 0;
+  let hash = new Bun.CryptoHasher("sha256"), digest = "", received=0;
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     async fetch(req) {
       requests++;
-      expect(new URL(req.url).pathname).toBe("/v1/snapshot/import");
-      const sha256 = new Bun.CryptoHasher("sha256")
-        .update(await req.arrayBuffer())
-        .digest("hex");
-      expect(req.headers.get("x-vein-sha256")).toBe(sha256);
-      return Response.json({ staged: true, sha256 }, { status: 202 });
+      const {pathname,searchParams:q}=new URL(req.url);
+      const replace=q.get("replace")==="true";
+      const tenant=replace?"tenant":"clone";
+      if(pathname.endsWith("/prepare")){
+        received=0;hash=new Bun.CryptoHasher("sha256");
+        return Response.json({tenant,limit:500000000});
+      }
+      expect(req.headers.get("x-vein-tenant-id")).toBe(tenant);
+      if(pathname.endsWith("/status"))return Response.json({state:replace?"active":"paused",sha256:digest});
+      expect(pathname).toBe("/v1/snapshot/import");
+      const chunk=await req.arrayBuffer();
+      expect(chunk.byteLength).toBeLessThanOrEqual(8*1024*1024);
+      expect(Number(q.get("offset"))).toBe(received);
+      received+=chunk.byteLength;
+      hash.update(chunk);
+      if(received===Number(q.get("bytes"))){
+        digest=hash.digest("hex");
+        expect(req.headers.get("x-vein-sha256")).toBe(digest);
+      }
+      return Response.json({offset:received},{status:202});
     },
   });
   try {
     const db = new Database(join(home, "copy.db"));
-    db.run("create table runs(id text)");
+    db.run("create table runs(id text,fn_id,env,status,event_json,steps_json)");
+    for(const table of "apps functions events function_events event_waiters cron_state throttle_buckets realtime_messages grouped_event_keys event_runs event_counter".split(" "))
+      db.run("create table "+table+"(id)");
+    db.run("insert into events values(zeroblob(34603008))");
     db.close();
     const push = (...flags: string[]) =>
       command(home, ["push", "--in", "copy.db", ...flags], {
@@ -183,11 +201,14 @@ test("push requires a guard, checks sidecars and SHA, and verifies a receipt", a
     expect(
       (await push("--confirm", "--sha256", JSON.parse(dry.out).sha256)).code,
     ).toBe(0);
+    expect(received).toBeGreaterThan(32*1024*1024);
+    expect(requests).toBe(7);
+    expect(JSON.parse((await push("--confirm","--replace")).out).state).toBe("active");
     writeFileSync(join(home, "copy.db-wal"), "pending");
     expect((await push("--confirm")).code).toBe(1);
-    expect(requests).toBe(1);
+    expect(requests).toBe(14);
   } finally {
     server.stop(true);
     rmSync(home, { recursive: true });
   }
-});
+},20000);
