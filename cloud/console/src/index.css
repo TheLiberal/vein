@@ -1,0 +1,106 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  color-scheme: dark;
+  --radius: 0.625rem;
+  --background: #060608;
+  --foreground: #f4f4f6;
+  --card: #0c0c10;
+  --card-foreground: #f4f4f6;
+  --popover: #101016;
+  --popover-foreground: #f4f4f6;
+  --primary: #e11d48;
+  --primary-foreground: #fff5f7;
+  --secondary: #15151c;
+  --secondary-foreground: #e4e4ea;
+  --muted: #13131a;
+  --muted-foreground: #8c8c9a;
+  --accent: #1a1a24;
+  --accent-foreground: #f4f4f6;
+  --destructive: #ef4444;
+  --destructive-foreground: #fef2f2;
+  --border: #1f1f29;
+  --input: #1d1d27;
+  --ring: #e11d48;
+  --sidebar: #09090d;
+  --sidebar-foreground: #d4d4dc;
+  --sidebar-border: #191922;
+  --sidebar-accent: #16161f;
+  --sidebar-accent-foreground: #f4f4f6;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans;
+    background-image: radial-gradient(
+      ellipse 80% 45% at 75% -15%,
+      rgba(159, 18, 57, 0.14),
+      transparent 65%
+    );
+    background-attachment: fixed;
+  }
+
+  code,
+  pre,
+  kbd {
+    @apply font-mono;
+  }
+}
+
+/* Subtle custom scrollbars for dense logs & tables */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #22222d;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #323242;
+}

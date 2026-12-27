@@ -3,6 +3,8 @@
   "type": "module",
   "scripts": {
     "dev": "bun control-plane/server.ts --local",
+    "dev:console": "bun run --cwd console dev",
+    "build:console": "bun run --cwd console build",
     "check": "tsc --noEmit",
     "test:edge": "bun build edge-gateway/worker.ts --outdir dist --target browser && node tests/edge.mjs"
   },

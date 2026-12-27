@@ -14,6 +14,7 @@ test "$(litestream version)" = "0.5.21"
 bun run check
 bun test
 bun run test:edge
+(cd console && bun install --frozen-lockfile && bun run build)
 for dir in edge-gateway console; do
  WRANGLER_SEND_METRICS=false bunx wrangler deploy --dry-run --config "$dir/wrangler.toml"
 done

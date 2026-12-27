@@ -145,23 +145,15 @@ async function api(req: Request, ip?: string) {
   if (
     dev &&
     req.method === "GET" &&
-    [
-      "/",
-      "/style.css",
-      "/app.js",
-      "/login.js",
-      "/inspect.js",
-      "/payload.js",
-      "/favicon.svg",
-    ].includes(path)
-  )
-    return new Response(
-      Bun.file(
-        import.meta.dir +
-          "/../console/public" +
-          (path === "/" ? "/index.html" : path),
-      ),
-    );
+    !["/healthz", "/metrics", "/otlp"].includes(path) &&
+    !path.includes("..")
+  ) {
+    const dist = import.meta.dir + "/../console/dist";
+    const file = Bun.file(dist + (path === "/" ? "/index.html" : path));
+    if (await file.exists()) return new Response(file);
+    const fallback = Bun.file(dist + "/index.html");
+    if (await fallback.exists()) return new Response(fallback);
+  }
   if (req.method === "GET" && path === "/healthz") return json({});
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
   const metrics = req.method === "GET" && ["/metrics", "/otlp"].includes(path);
