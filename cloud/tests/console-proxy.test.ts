@@ -551,3 +551,20 @@ test("expired and archived environments stop console traffic before host policy 
     await db.query("delete from environments where cell=$1", [tenant]);
   }
 });
+
+test("console log pages enforce ownership and forward scoped filters", async () => {
+  let calls = 0;
+  const send = (async (_url, init) => {
+    calls++;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      route: "runs/run/logs",
+      input: { stepId: "a/b", cursor: "7" },
+    });
+    return Response.json({ logs: [], total: 0, nextCursor: null, truncated: false });
+  }) as typeof fetch;
+  const filter = { stepId: "a/b", cursor: "7" };
+  await expect(proxy("runs/run/logs", filter, send, "two")).rejects.toBeDefined();
+  expect(calls).toBe(0);
+  expect((await proxy("runs/run/logs", filter, send)).status).toBe(200);
+  expect(calls).toBe(1);
+});

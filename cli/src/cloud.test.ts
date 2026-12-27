@@ -24,7 +24,7 @@ async function cli(args: string[], env: Record<string, string>, requests: object
   return { code: await proc.exited, stdout, stderr };
 }
 
-test("all 22 tools share tenant auth, including metrics, pagination, polling and writes", async () => {
+test("all 23 tools share tenant auth, including metrics, pagination, polling and writes", async () => {
   const seen: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -39,6 +39,7 @@ test("all 22 tools share tenant auth, including metrics, pagination, polling and
       seen.push(path);
       if (path === "/metrics") return new Response("total 42");
       if (path === "/e/cloud") return Response.json({ ids: [(await req.json()).id] });
+      if (path === "/v1/runs/run/logs") return Response.json({ logs: [], total: 0, truncated: false, nextCursor: null });
       if (path === "/v1/runs/run") return Response.json(run);
       return Response.json({ data: [run], nextCursor: null });
     },
@@ -77,6 +78,7 @@ test("all 22 tools share tenant auth, including metrics, pagination, polling and
       call("resume_function", { functionId: "fn", ...write }),
       call("rewind_run", { ...id, stepId: "charge", ...write }),
       call("cancel_run", { ...id, dryRun: true }),
+      call("run_logs", id),
       call("cancel_run", id),
       { method: "tools/list" },
     ];
@@ -88,7 +90,7 @@ test("all 22 tools share tenant auth, including metrics, pagination, polling and
       .map((line) => JSON.parse(line))
       .sort((a, b) => a.id - b.id);
     expect(replies).toHaveLength(requests.length);
-    for (const r of replies.slice(0, 23)) {
+    for (const r of replies.slice(0, 24)) {
       expect(r.error).toBeUndefined();
       expect(r.result.isError).toBeFalsy();
     }
@@ -96,8 +98,8 @@ test("all 22 tools share tenant auth, including metrics, pagination, polling and
       failingStep: "charge",
       cause: "declined",
     });
-    expect(replies[23].error.code).toBe(-32602);
-    expect(replies[24].result.tools).toHaveLength(22);
+    expect(replies[24].error.code).toBe(-32602);
+    expect(replies[25].result.tools).toHaveLength(23);
     for (const path of ["/v1/functions/pause", "/v1/functions/unpause", "/v1/runs/run/rewind"])
       expect(seen).toContain(path);
     expect(seen.filter((path) => path.endsWith("/cancel"))).toHaveLength(1);

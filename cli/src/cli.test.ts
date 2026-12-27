@@ -40,7 +40,7 @@ describe("Vein MCP Server", () => {
     expect(init?.result.serverInfo.name).toBe("vein-mcp");
 
     const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, URL);
-    expect(tools?.result.tools.length).toBe(22);
+    expect(tools?.result.tools.length).toBe(23);
 
     const metrics = await handleMcpRequest(
       { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "vein_metrics", arguments: {} } },
@@ -757,12 +757,13 @@ test("run lists, CLI and inspection expose optional telemetry and failure lineag
   const telemetry = { env: "test", runKind: "onFailure", isFailureHandler: true,
     stepTelemetry: { task: { durationMs: 4 } }, parentRunId: "parent", childRunIds: ["child"] };
   const run = { id: "r", status: "FAILED", functionId: "fn", attempt: 1, maxAttempts: 2, ...telemetry };
-  const server = Bun.serve({ port: 0, fetch: req => Response.json(req.url.endsWith("/runs/r")
+  const server = Bun.serve({ port: 0, fetch: req => Response.json(req.url.split("?")[0].endsWith("/runs/r")
     ? run : { data: [run], nextCursor: null }) });
   try {
     const url = server.url.href;
     expect((await result("vein_list_runs", {}, url)).data[0]).toEqual(run);
     expect(await result("vein_inspect_run", { runId: "r" }, url)).toEqual(run);
+    expect(await result("vein_inspect_run", { runId: "r", compact: true }, url)).toMatchObject({ compact: true, steps: [] });
     const command = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), "runs", "--url", url], { stdout: "pipe" });
     const output = await new Response(command.stdout).text();
     expect(await command.exited).toBe(0);
@@ -903,5 +904,38 @@ test("CLI and MCP share durable pause, inclusive rewind and resume on a live eng
     expect(row("failed").steps_json).toBe("{}");
     expect(await result("vein_pause_function", { ...scope, confirm: true })).toEqual({ paused: true });
     expect(await invoke("resume", "hold", "--env", "dev")).toEqual({ paused: false });
+  } finally { db.close(); }
+});
+
+test("large traces stay compact and log pages resume without gaps under the MCP byte budget", async () => {
+  const db = new Database(join(tempDir, "mcp.db"));
+  const steps = Object.fromEntries(Array.from({ length: 185 }, (_, i) =>
+    ["stage/" + i, { data: "payload".repeat(1600) }]));
+  try {
+    db.exec("PRAGMA busy_timeout=2000");
+    db.run("INSERT INTO runs(id,fn_id,app_url,event_id,event_json,events_json,status,run_after_ms,created_at_ms,steps_json) VALUES('huge','test','connect://','e','{}','[]','COMPLETED',0,1,?)", [JSON.stringify(steps)]);
+    db.transaction(() => {
+      for (let i = 0; i < 1002; i++)
+        db.run("INSERT INTO run_logs(env,run_id,entry) VALUES('prod','huge',?)",
+          [JSON.stringify({ ts: i, stepId: "stage/0", level: "info", message: "x".repeat(1000), meta: null })]);
+    })();
+    const run = await result("vein_inspect_run", { runId: "huge" });
+    expect(run.compact).toBeTrue();
+    expect(run.totalSteps).toBe(185);
+    expect(JSON.stringify(run)).not.toContain("payload");
+    expect(Buffer.byteLength(JSON.stringify(run))).toBeLessThan(24576);
+    expect(await result("vein_inspect_run", { runId: "huge", stepId: "stage/1" })).toEqual(steps["stage/1"]);
+    const first = await result("vein_run_logs", { runId: "huge" });
+    expect(first.total).toBe(1000);
+    expect(first.logs[0].ts).toBe(2);
+    expect(first.logs.length).toBeLessThan(50);
+    expect(first.truncated).toBeTrue();
+    const second = await result("vein_run_logs", { runId: "huge", cursor: first.nextCursor });
+    expect(second.logs[0].ts).toBe(first.logs.at(-1).ts + 1);
+    expect((await fetch(URL + "/v1/runs/huge/logs?limit=201")).status).toBe(400);
+    const empty = await result("vein_run_logs", { runId: "huge", level: "error" });
+    expect(empty).toMatchObject({ logs: [], total: 0, truncated: true, nextCursor: null });
+    db.run("DELETE FROM runs WHERE id='huge'");
+    expect(db.query("SELECT count(*) FROM run_logs WHERE run_id='huge'").values()).toEqual([[0]]);
   } finally { db.close(); }
 });

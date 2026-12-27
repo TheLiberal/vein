@@ -266,6 +266,9 @@ pub fn apply_run_response(
     let body_str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
     let trimmed = body_str.trim()
 
+    if resp.headers.get("x-vein-logs") is .Some(raw) {
+        if (try st.record_logs(run, raw, (resp.headers.get("x-vein-logs-truncated") ?? "") == "true")).is_err() { return false }
+    }
     // 200 OK -> Run completed! Check the parent’s waiting_child_id inside the commit transaction so detached children never wake replayed parents.
     if resp.status == 200u16 {
         let out_json = if trimmed.is_empty() { "null" } else { trimmed }

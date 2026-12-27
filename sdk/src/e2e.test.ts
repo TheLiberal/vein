@@ -60,7 +60,7 @@ const vein = new Inngest({
 const multiStepFn = vein.createFunction(
   { id: "multi-step", name: "Multi Step Pipeline", retries: 1 },
   { event: "test/multi-step" },
-  async ({ event, step, traceTag }) => {
+  async ({ event, step, traceTag, logger }) => {
     const health = await durableFetch(VEIN_URL + "/v1/runs");
     if (!health.ok) throw new Error("Durable fetch failed");
     const [data, error] = await Promise.all([
@@ -69,6 +69,8 @@ const multiStepFn = vein.createFunction(
     ]);
     if (data.data !== 123 || error.error !== "none") throw new Error("step envelope lost");
     const a = await step.run("step-one", async () => {
+      logger.info("Started café", { authorization: "Bearer sensitive-value", count: 2 });
+      logger.warn("Finished task");
       step1Executions.push(event.data.orderId);
       return { doubled: event.data.n * 2, tag: traceTag };
     });
@@ -403,6 +405,20 @@ describe("Vein Blood Engine + TypeScript SDK E2E", () => {
       final: 52,
       tag: "traced:multi-step",
     });
+    const path = VEIN_URL + "/v1/runs/" + completedRun.id;
+    const compact = await fetch(path + "?compact=true").then(r => r.json());
+    expect(compact).not.toHaveProperty("event");
+    const summary = compact.steps.find((s: any) => s.stepId.endsWith("step-one"));
+    expect(summary.durationMs).toBeNumber();
+    const id = encodeURIComponent(summary.stepId);
+    expect(await fetch(path + "/steps/" + id).then(r => r.json())).toEqual(completedRun.steps[summary.stepId]);
+    const first = await fetch(path + "/logs?limit=1&stepId=" + id).then(r => r.json());
+    expect(first.total).toBe(2);
+    expect(first.logs).toHaveLength(1);
+    expect(first.logs[0]).toMatchObject({ message: "Started café", meta: { authorization: "[REDACTED]", count: 2 } });
+    const last = await fetch(path + "/logs?cursor=" + first.nextCursor + "&q=TASK&level=warn").then(r => r.json());
+    expect(last.logs[0].message).toBe("Finished task");
+    expect(last.nextCursor).toBeNull();
     // Step 1 must have executed EXACTLY ONCE across all replay turns!
     expect(step1Executions).toEqual(["ord-1"]);
     // Downstream event emitted via step.sendEvent must have been delivered!

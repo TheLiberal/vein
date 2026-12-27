@@ -7,6 +7,7 @@ import { homedir, platform, arch, constants as osConstants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseAsset, installBinary } from "./binary.js";
+import { inspect, logs, runPath } from "./inspection.js";
 import { apiJson, listPage, queryString } from "./http.js";
 import { controlRequest, executeControl } from "./controls.js";
 import { functionPage, registry } from "./functions.js";
@@ -115,7 +116,9 @@ function printHelp() {
     vein send <eventName> [jsonData] [--id ID] [--env ENV]  Emit an event
     vein functions [--limit N] [--cursor OFFSET]        List functions, optionally paged
     vein runs [--status STATUS] [--fn ID]           List recent runs
-    vein inspect <runId>                            Show full step trace for a run
+    vein inspect <runId> [--compact | --step ID]    Show trace, summary or one result
+    vein logs <runId> [--step ID] [--level LEVEL] [--search Q] [--limit N] [--cursor C]
+    vein tail [--fn ID | --run ID]                  Follow logs from recent runs
     vein pause <functionId> [--env ENV] [--url URL] [--json]   Hold dispatch
     vein resume <functionId> [--env ENV] [--url URL] [--json]  Release held runs
     vein rewind <runId> --step <stepId> [--env ENV] [--url URL] [--json]
@@ -155,10 +158,13 @@ async function main() {
     if (cmd === "mcp") return runMcpStdioServer("snapshot:", snapshot);
     const { inspectSnapshot } = await import("./snapshot.js");
     if (cmd === "inspect" && (!args[1] || args[1].startsWith("--"))) throw Error("Missing run ID");
-    console.log(JSON.stringify(inspectSnapshot(snapshot, {
+    const data = inspectSnapshot(snapshot, {
       runId: cmd === "inspect" ? args[1] : undefined, limit: getFlag(args, "--limit"), cursor: getFlag(args, "--cursor"),
       functionId: getFlag(args, "--fn"), status: getFlag(args, "--status"), env: getFlag(args, "--env"),
-    }), null, 2));
+    });
+    const stepId = getFlag(args, "--step");
+    const compact = args.includes("--compact");
+    console.log(JSON.stringify(cmd === "inspect" && (stepId || compact) ? inspect(data, { stepId, compact }) : data, null, 2));
     return;
   }
   if (cmd === "mcp") {
@@ -282,8 +288,38 @@ async function main() {
     if (res.nextCursor) console.error(`Next page: --cursor ${res.nextCursor}`);
     return;
   }
+  if (cmd === "logs") {
+    print(await logs(baseUrl, { runId: positional(), stepId: getFlag(args, "--step"), level: getFlag(args, "--level"),
+      search: getFlag(args, "--search"), limit: getFlag(args, "--limit"), cursor: getFlag(args, "--cursor") }));
+    return;
+  }
+  if (cmd === "tail") {
+    const runId = getFlag(args, "--run");
+    const functionId = getFlag(args, "--fn");
+    if (runId && functionId) throw Error("Choose either --fn or --run");
+    const cursors = new Map<string, string>();
+    for (;;) {
+      const runs = runId ? [{ id: runId }] : (await listPage(baseUrl + "/v1/runs?" +
+        queryString({ functionId, compact: "true", limit: 25 }))).data;
+      for (const { id } of runs) {
+        let page;
+        do {
+          page = await logs(baseUrl, { runId: id, cursor: cursors.get(id), limit: 200 });
+          if (page.nextCursor && page.nextCursor === cursors.get(id)) throw Error("Log cursor did not advance");
+          for (const entry of page.logs) {
+            console.log(JSON.stringify({ runId: id, ...entry }));
+            cursors.set(id, entry.id);
+          }
+          if (page.nextCursor) cursors.set(id, page.nextCursor);
+        } while (page.nextCursor);
+      }
+      for (const id of cursors.keys()) if (!runs.some((r: any) => r.id === id)) cursors.delete(id);
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
   if (cmd === "inspect") {
-    print(await apiJson(`${baseUrl}/v1/runs/${encodeURIComponent(positional())}`));
+    const step = getFlag(args, "--step");
+    print(await apiJson(baseUrl + runPath(positional(), step) + (!step && args.includes("--compact") ? "?compact=true" : "")));
     return;
   }
   if (cmd === "pause" || cmd === "resume" || cmd === "rewind") {

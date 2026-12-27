@@ -25,14 +25,17 @@ const mf = new Miniflare({
     if (new URL(req.url).pathname === "/management/authorize") {
       const body = await req.json();
       assert.equal(body.id, tenant);
+      if (body.scope === "read" && body.token === "reader")
+        return Response.json({ origin: "https://host.test", epoch, grant: "cell-read" });
       assert.equal(body.scope, "write");
       if (body.token !== "writer") return new Response(null, { status: 403 });
       return Response.json({ origin: "https://host.test", epoch, grant: "cell-write" });
     }
     if (new URL(req.url).pathname.startsWith("/manage/")) {
-      assert.equal(req.headers.get("authorization"), "Bearer cell-write");
+      assert.equal(req.headers.get("authorization"), req.method === "GET" ? "Bearer cell-read" : "Bearer cell-write");
       assert.equal(req.headers.get("x-vein-tenant-id"), tenant);
       assert.equal(req.headers.get("x-vein-cell-epoch"), String(epoch));
+      if (req.method === "GET") return Response.json({ path: new URL(req.url).pathname + new URL(req.url).search });
       return Response.json({ path: new URL(req.url).pathname, body: await req.json() });
     }
     if (offline) return new Response(null, { status: 503 });
@@ -84,6 +87,12 @@ async function wait(count) {
   assert.equal(received.length, count);
 }
 try {
+  for (const path of ["/v1/runs/r/logs?level=warn&cursor=1", "/v1/runs/r/steps/charge", "/v1/runs/r?compact=true"]) {
+    const response = await mf.dispatchFetch("https://api.vein.run" + path, {
+      headers: { authorization: "Bearer reader", "x-vein-tenant-id": tenant },
+    });
+    assert.deepEqual(await response.json(), { path: "/manage/" + tenant + path });
+  }
   for (const path of ["/v1/functions/pause", "/v1/functions/unpause", "/v1/runs/run-1/rewind"]) {
     const body = path.endsWith("rewind") ? { env: "dev", stepId: "s" } : { env: "dev", functionId: "f" };
     const control = (token) => mf.dispatchFetch("https://api.vein.run" + path, {
