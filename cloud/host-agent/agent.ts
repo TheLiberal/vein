@@ -1,3 +1,4 @@
+import { importLimit, readBody } from "./body";
 import { consoleRequest } from "./console";
 import { managementRequest } from "./export";
 import {
@@ -1023,7 +1024,9 @@ export async function sessionRequest(
     });
   }
   try {
-    const data = (await req.json().catch(() => null)) as any;
+    const payload = await readBody(req, connectLimit);
+    if (!payload) return new Response(null, {status:413});
+    const data = await new Response(payload).json().catch(() => null);
     if (
       !data ||
       typeof data !== "object" ||
@@ -1101,7 +1104,7 @@ if (import.meta.main && process.argv[2] === "stage") {
     idleTimeout: 30,
     port: 9092,
     hostname: "0.0.0.0",
-    maxRequestBodySize: connectLimit,
+    maxRequestBodySize: importLimit,
     async fetch(req, server) {
       const url = new URL(req.url);
       const path = url.pathname;
@@ -1235,9 +1238,10 @@ if (import.meta.main && process.argv[2] === "stage") {
       const generation = cell.generation;
       cell.busy++;
       try {
-        const data = await req.arrayBuffer();
-        if (data.byteLength > 131072)
+        const payload = await readBody(req, 131072);
+        if (!payload)
           return new Response(null, { status: 413 });
+        const data = Uint8Array.from(payload).buffer;
         if (consoleRoute) {
           // Keep the cell busy until the console operation finishes, including
           // its final lease check and any dispatch wakeup.

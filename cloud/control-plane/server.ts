@@ -222,6 +222,7 @@ async function api(req: Request, ip?: string) {
       b.token,
       undefined,
       typeof b.ip === "string" ? b.ip : undefined,
+      b.id,
     );
     const [row] = await db.query(
       `select e.host, p.epoch, l.session, l.ready
@@ -243,11 +244,18 @@ async function api(req: Request, ip?: string) {
     );
     requireThat(row, 404);
     requireThat(row.ready && row.session, 503);
+    if (b.inventory !== undefined) {
+      requireThat(b.scope === "read" && ["envs","webhooks"].includes(b.inventory), 400);
+      const data = await db.query(b.inventory === "envs"
+        ? "select cell,kind,branch,expires,deployed_at from environments where cell=$1"
+        : "select id,provider,event_name from webhook_sources where cell=$1 order by id", [b.id]);
+      return json({ data });
+    }
     const hostOrigin = service.hosts[row.host];
     requireThat(hostOrigin && new URL(hostOrigin).protocol === "https:", 503);
     if (quorum) await quorum.verify(b.id, row.epoch, row.host, row.session);
     if (b.scope === "owner")
-      await audit(db.query, owner, "snapshot.export", b.id, actor);
+      await audit(db.query, owner, b.importing ? "snapshot.import.request" : "snapshot.export", b.id, actor);
     const admin = service.derive("admin:" + row.epoch + ":" + b.id);
     const grant = await signManagementGrant(
       {

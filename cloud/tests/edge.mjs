@@ -10,6 +10,8 @@ let offline = false,
   keys = [await digest(key)],
   version = 1;
 const received = [];
+const readerKey = "vein_ro_" + tenant + "_" + "a".repeat(43);
+const writerKey = "vein_rw_" + tenant + "_" + "b".repeat(43);
 const mf = new Miniflare({
   modules: true,
   scriptPath: "dist/worker.js",
@@ -25,8 +27,15 @@ const mf = new Miniflare({
     if (new URL(req.url).pathname === "/management/authorize") {
       const body = await req.json();
       assert.equal(body.id, tenant);
+      if (body.token === readerKey) {
+        assert.equal(body.scope, "read");
+        if (body.inventory === "webhooks")
+          return Response.json({origin:"https://host.test",epoch,grant:"legacy-grant"});
+        assert.equal(body.inventory, "envs");
+        return Response.json({data:[{cell:tenant}]});
+      }
       assert.equal(body.scope, "write");
-      if (body.token !== "writer") return new Response(null, { status: 403 });
+      if (body.token !== "writer" && body.token !== writerKey) return new Response(null, { status: 403 });
       return Response.json({ origin: "https://host.test", epoch, grant: "cell-write" });
     }
     if (new URL(req.url).pathname.startsWith("/manage/")) {
@@ -84,6 +93,15 @@ async function wait(count) {
   assert.equal(received.length, count);
 }
 try {
+  const inventory = await mf.dispatchFetch("https://api.vein.run/v1/envs", {
+    headers:{authorization:"Bearer " + readerKey},
+  });
+  assert.deepEqual(await inventory.json(), {data:[{cell:tenant}]});
+  const legacy = await mf.dispatchFetch("https://api.vein.run/v1/webhooks", {
+    headers:{authorization:"Bearer " + readerKey},
+  });
+  assert.equal(legacy.status,502);
+  assert.equal(await legacy.text(),"");
   for (const path of ["/v1/functions/pause", "/v1/functions/unpause", "/v1/runs/run-1/rewind"]) {
     const body = path.endsWith("rewind") ? { env: "dev", stepId: "s" } : { env: "dev", functionId: "f" };
     const control = (token) => mf.dispatchFetch("https://api.vein.run" + path, {
@@ -92,6 +110,11 @@ try {
       body: JSON.stringify(body),
     });
     assert.equal((await control("reader")).status, 403);
+    assert.equal((await control(readerKey)).status,403);
+    const write = await mf.dispatchFetch("https://api.vein.run" + path, {
+      method:"POST", headers:{authorization:"Bearer " + writerKey}, body:JSON.stringify(body),
+    });
+    assert.deepEqual(await write.json(), {path:"/manage/" + tenant + path,body});
     assert.deepEqual(await (await control("writer")).json(), { path: "/manage/" + tenant + path, body });
   }
   const upgrade = await mf.dispatchFetch(

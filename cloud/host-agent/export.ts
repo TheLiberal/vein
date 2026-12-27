@@ -1,3 +1,5 @@
+import { readBody } from "./body";
+import { stageImport } from "./import";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdtemp, open, rm, stat, statfs } from "node:fs/promises";
@@ -141,7 +143,7 @@ export type ManagementAuthorizer = (
   tenant: string,
 ) => Promise<ManagementGrant | undefined>;
 
-// Mount with maxRequestBodySize: 131072 and server.timeout(req, 0) for
+// Mount with maxRequestBodySize: importLimit and server.timeout(req, 0) for
 // snapshots. Proxies must allow time for VACUUM, integrity check and hashing.
 // The authority resolves a token digest and requested tenant together. Never
 // derive a filename, engine address or privilege from a client header.
@@ -163,6 +165,8 @@ export async function managementRequest(
     return deny(403);
   if (!grant.active()) return deny(503);
   const { pathname, search } = new URL(req.url);
+  if (req.method === "POST" && pathname === "/v1/snapshot/import")
+    return stageImport(req,grant);
   if (req.method === "GET" && pathname === "/v1/snapshot")
     return grant.scope === "owner" ? snapshot(grant, req.signal) : deny(403);
   const read =
@@ -180,7 +184,9 @@ export async function managementRequest(
         pathname,
       ));
   if (!read && !preview && !(write && grant.scope !== "read")) return deny(403);
-  let body = read ? undefined : await req.arrayBuffer();
+  const payload = read ? undefined : await readBody(req, 1048576);
+  if (payload === null) return deny(413);
+  let body = payload && Uint8Array.from(payload).buffer;
   if (dispatchControl(pathname)) {
     if (search || req.headers.has("x-inngest-env") || !body || body.byteLength > 8192)
       return deny(400);

@@ -1,3 +1,4 @@
+import { diffRuns } from "./diff.js";
 // Full-featured Model Context Protocol (MCP) server for Vein (JSON-RPC 2.0 over stdio).
 // Gives AI coding agents (Claude Code, Cursor, Codex, Antigravity) native control over
 // durable runs, Dead-Letter Queue replays, event emission, app syncing, and live step traces.
@@ -127,6 +128,11 @@ const TOOLS = [
         ...page,
       },
     },
+  },
+  {
+    name: "vein_diff_runs",
+    description: "Compare two run traces, including duration (B minus A), trigger, error and step changes. Output capped at 8 KiB.",
+    inputSchema: { type: "object", required: ["runA", "runB"], properties: { runA: controlId, runB: controlId } },
   },
   {
     name: "vein_inspect_run",
@@ -672,6 +678,9 @@ export async function handleMcpRequest(
           result = await listPage(`${api}/v1/${endpoint}?${query}`, signal);
           break;
         }
+        case "vein_diff_runs":
+          result = await diffRuns(api, args.runA, args.runB, signal);
+          break;
         case "vein_inspect_run":
           result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
           break;

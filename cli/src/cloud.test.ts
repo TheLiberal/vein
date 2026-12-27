@@ -24,7 +24,7 @@ async function cli(args: string[], env: Record<string, string>, requests: object
   return { code: await proc.exited, stdout, stderr };
 }
 
-test("all 22 tools share tenant auth, including metrics, pagination, polling and writes", async () => {
+test("live tools share tenant auth, including metrics, pagination, polling and writes", async () => {
   const seen: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -97,7 +97,7 @@ test("all 22 tools share tenant auth, including metrics, pagination, polling and
       cause: "declined",
     });
     expect(replies[23].error.code).toBe(-32602);
-    expect(replies[24].result.tools).toHaveLength(22);
+    expect(replies[24].result.tools).toHaveLength(23);
     for (const path of ["/v1/functions/pause", "/v1/functions/unpause", "/v1/runs/run/rewind"])
       expect(seen).toContain(path);
     expect(seen.filter((path) => path.endsWith("/cancel"))).toHaveLength(1);
@@ -285,4 +285,30 @@ test("Cloud CLI validates targets before sending and prefers the primary tenant 
       ["POST", "/v1/functions/pause", "Bearer writer", tenant, { env: "dev", functionId: "fn" }],
     ]);
   } finally { server.stop(true); }
+});
+
+test("single key selects Cloud for CLI and MCP, including previews and comparison",async () => {
+  const key = "vein_ro_"+tenant+"_"+"a".repeat(43);
+  const seen:string[]=[];
+  const server = Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+    expect(req.headers.get("authorization")).toBe("Bearer "+key);
+    expect(req.headers.get("x-vein-tenant-id")).toBe(tenant);
+    const path = new URL(req.url).pathname;
+    seen.push(path);
+    if(req.method==="POST") {
+      expect(path.startsWith("/v1/preview/")).toBeTrue();
+      expect(await req.json()).toEqual({functionId:"fn",env:"dev"});
+    }
+    return Response.json(run);
+  }});
+  try {
+    const env = {VEIN_API_KEY:key,VEIN_CLOUD_URL:server.url.origin};
+    for (const cmd of [["envs"],["webhooks"],["apps"],["diff","a","b"],["replay","--failed","--dry-run","--fn","fn","--env","dev"],["cancel","--fn","fn","--env","dev","--dry-run"]])
+      expect((await cli(cmd,env)).code).toBe(0);
+    const mcp = await cli(["mcp"],env,[call("diff_runs",{runA:"a",runB:"b"})]);
+    expect(JSON.parse(JSON.parse(mcp.stdout).result.content[0].text).status).toEqual(["FAILED","FAILED"]);
+    expect(seen.slice(0,3)).toEqual(["/v1/envs","/v1/webhooks","/v1/apps"]);
+    expect(seen.filter(path=>path.startsWith("/v1/preview/"))).toEqual(["/v1/preview/replay-failed","/v1/preview/cancel-fn"]);
+    expect(seen.filter(path=>path.startsWith("/v1/runs/"))).toHaveLength(4);
+  } finally {server.stop(true);}
 });

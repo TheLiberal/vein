@@ -31,10 +31,11 @@ export async function bounded(req: Request) {
   return JSON.parse(text + decoder.decode());
 }
 function managementScope(method: string, pathname: string) {
+  if (method === "POST" && pathname === "/v1/snapshot/import") return "owner" as const;
   if (method === "GET" && pathname === "/v1/snapshot") return "owner" as const;
   if (
     (method === "GET" &&
-      /^\/(health|metrics|v1\/(apps|events|functions|runs(\/[\w-]+)?))$/.test(
+      /^\/(health|metrics|v1\/(envs|webhooks|apps|events|functions|runs(\/[\w-]+)?))$/.test(
         pathname,
       )) ||
     (method === "POST" &&
@@ -53,12 +54,20 @@ function managementScope(method: string, pathname: string) {
 }
 
 async function management(req: Request, env: Env) {
-  const tenant = req.headers.get("x-vein-tenant-id");
+  let tenant = req.headers.get("x-vein-tenant-id");
   const auth = req.headers.get("authorization") ?? "";
+  const scoped = /^Bearer vein_(ro|rw)_([a-f0-9-]{36})_[\w-]{43}$/.exec(auth);
+  if (scoped) {
+    if (tenant !== null && tenant !== scoped[2]) return fail(403);
+    tenant = scoped[2];
+  }
   if (!tenant || !auth.startsWith("Bearer ")) return null;
   const url = new URL(req.url);
   const scope = managementScope(req.method, url.pathname);
+  if (scoped && (!scope || scope === "owner" || (scoped[1] === "ro" && scope !== "read"))) return fail(403);
   if (!scope) return null;
+  const inventory = /^\/v1\/(envs|webhooks)$/.exec(url.pathname)?.[1];
+  const importing = url.pathname === "/v1/snapshot/import";
   if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(tenant))
     return fail(401);
   const token = auth.slice(7);
@@ -71,6 +80,8 @@ async function management(req: Request, env: Env) {
     },
     body: JSON.stringify({
       id: tenant,
+      inventory,
+      importing,
       token,
       scope,
       ip: req.headers.get("cf-connecting-ip") ?? undefined,
@@ -79,6 +90,12 @@ async function management(req: Request, env: Env) {
   });
   if (authRes.status >= 300 && authRes.status < 400) return fail(502);
   if (!authRes.ok) return fail(authRes.status);
+  if (inventory) {
+    // Older directories ignore inventory and return a private cell grant.
+    const { data } = await authRes.json() as { data?: unknown };
+    if (!Array.isArray(data)) return fail(502);
+    return Response.json({ data }, { headers: { "Cache-Control": "private, no-store" } });
+  }
   const { origin, epoch, grant } = (await authRes.json()) as {
     origin: string;
     epoch: number;
@@ -90,6 +107,7 @@ async function management(req: Request, env: Env) {
     "X-Vein-Tenant-Id": tenant,
     "X-Vein-Cell-Epoch": String(epoch),
   });
+  if (importing) headers.set("X-Vein-SHA256", req.headers.get("X-Vein-SHA256") ?? "");
   const envHeader = req.headers.get("x-inngest-env");
   if (envHeader !== null) headers.set("X-Inngest-Env", envHeader);
   const contentType = req.headers.get("content-type");
@@ -105,6 +123,8 @@ async function management(req: Request, env: Env) {
 
 export default {
   async fetch(req: Request, env: Env) {
+    if (/^Bearer vein_(ro|rw)_/.test(req.headers.get("authorization") ?? ""))
+      return (await management(req, env)) ?? fail(403);
     const session = await gateway(req, env, bounded);
     if (session) return session;
     const managed = await management(req, env);

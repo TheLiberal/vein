@@ -507,3 +507,23 @@ test("admins cannot replace an owner's pending invitations", async () => {
     expect((await access("/overview", recipient.token, org)).role).toBe(role);
   }
 });
+
+test("tenant keys are bound to one cell and role even within an organization", async () => {
+  const tenant = uuid(), other = uuid();
+  for (const id of [tenant, other])
+    await db.query("insert into tenants(id,owner,name,operation,reservation) values($1,'legacy',$2,$3,'captured')", [id, id, uuid()]);
+  for (const scope of ["read", "write"]) {
+    const {key,id} = await body(teams.handle("/keys/issue", {scope, tenant}, bootstrap));
+    expect(key.startsWith((scope === "read" ? "vein_ro_" : "vein_rw_") + tenant + "_")).toBeTrue();
+    const check = (role: string, cell = tenant) => teams.authorize(db.query, "/manage/" + role,key,undefined,undefined,cell);
+    await check("read");
+    if (scope === "read") await denied(check("write"));
+    else await check("write");
+    await denied(check("owner"));
+    await denied(check("read",other));
+    await denied(access("/manage/read",key));
+    await denied(access("/overview",key));
+    await teams.handle("/keys/revoke",{keyId:id},bootstrap);
+    await denied(check("read"),401);
+  }
+});
