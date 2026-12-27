@@ -1,13 +1,13 @@
 ---
-title: CLI & 19-Tool MCP Server
-description: Complete reference for @vein-dev/cli commands, SHA-256 auto-binary downloads, AI agent MCP setup (Claude Code, Cursor, Codex, Antigravity), and all 19 MCP tools & 3 live resources.
+title: CLI & 22-Tool MCP Server
+description: Complete reference for @vein-dev/cli commands, SHA-256 auto-binary downloads, AI agent MCP setup (Claude Code, Cursor, Codex, Antigravity), and all 22 MCP tools & 3 live resources.
 ---
 
 `@vein-dev/cli` provides both a fast developer CLI (`vein`) and a native **Model Context Protocol (MCP) JSON-RPC 2.0 stdio server** (`vein mcp`) so AI coding agents can inspect step traces, emit test events, sync apps, search runs, and replay failed Dead-Letter Queue jobs directly.
 
 ## Installing & Auto-Binary Verification
 
-This reference describes the repository CLI (0.5.0). The npm 0.4.0 CLI needs an existing engine via `VEIN_BIN` and has a smaller tool set. For all 19 tools and automatic binary verification, build from the repository root with Bun:
+This reference describes the repository CLI. The npm 0.4.0 CLI needs an existing engine via `VEIN_BIN` and has a smaller tool set. For all 22 tools and automatic binary verification, build from the repository root with Bun:
 
 ```bash
 (cd cli && bun install --frozen-lockfile && bun run build)
@@ -40,13 +40,16 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | `vein login` | Save the Cloud token and tenant from the environment |
 | `vein pull --out FILE` | Download a verified SQLite snapshot as a tenant owner |
 | `vein runs --snapshot FILE`, `vein inspect RUN_ID --snapshot FILE`, `vein mcp --snapshot FILE` | Inspect a local snapshot without starting workers |
-| `vein mcp [--url http://127.0.0.1:8288]` | Start the 19-tool MCP JSON-RPC 2.0 stdio server |
+| `vein mcp [--url http://127.0.0.1:8288]` | Start the 22-tool MCP JSON-RPC 2.0 stdio server |
 | `vein status [--url URL]` | Print live `/health` JSON counters (`apps`, `functions`, `events`, `runs`) |
 | `vein sync <appUrl> [--url URL]` | Pull-sync an app's `/api/inngest` endpoint (`POST /api/v1/apps/sync`) |
 | `vein send <eventName> [jsonData] [--id ID] [--env ENV]` | Emit an event to `POST /e/{eventKey}` |
 | `vein functions [--limit 25] [--cursor OFFSET] [--url URL]` | List all functions by default. Supply a limit or cursor to page through registrations |
 | `vein runs [--status STATUS] [--fn ID] [--limit 25] [--cursor ID] [--env ENV]` | List recent runs with optional status/function filters |
 | `vein inspect <runId>` | Print full JSON step-by-step memoized trace, input event, output, and error |
+| `vein pause <functionId>` | Hold queued and future dispatch for one function |
+| `vein resume <functionId>` | Restore dispatch and original due times |
+| `vein rewind <runId> --step <stepId>` | Requeue a terminal run from the selected step, inclusive |
 | `vein replay <runId \| --failed [--fn ID]>` | Replay a single run or bulk-replay all `FAILED` runs in the DLQ |
 | `vein cancel <runId \| --fn ID>` | Cancel a single run or bulk-cancel all active runs of a function |
 | `vein events [--limit 25]` | List recently ingested events |
@@ -56,6 +59,21 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 ---
 
 Before running `vein start` in production, point `VEIN_BIN` at the source-built engine. GitHub v0.4.2 can leave routes open if credentials are missing. Set `VEIN_PROD=true` and supply distinct random values for `VEIN_SIGNING_KEY`, `VEIN_EVENT_KEY` and `VEIN_ADMIN_TOKEN` through your secret manager. Full synchronization alone leaves the default admin and event routes unauthenticated. Use the environment for the signing key. An explicit `--signing-key` is visible in the CLI process arguments.
+
+## Pause, resume and rewind
+
+Use a matching engine build or an updated Cloud deployment with write access. All three commands accept `--env ENV` (default `prod`), `--url URL` and `--json`. Cloud accepts `VEIN_CLOUD_TENANT_ID` when `VEIN_TENANT_ID` is unset.
+
+```bash
+vein pause send-invoice --env preview
+vein rewind RUN_ID --step STEP_ID --env preview --json
+vein resume send-invoice --env preview
+vein pause send-invoice --url https://api.vein.run
+```
+
+Pause leaves in-flight work and timeouts running. New triggers queue. Batching and debouncing functions cannot be paused.
+
+Use an exact key from `vein inspect RUN_ID` under `steps`. The positional form `vein rewind RUN_ID STEP_ID` also works. Rewind retains earlier memoized results in completion order and discards the selected result and all later results. **External effects may repeat.** The run must be terminal in the selected environment. Legacy step IDs, multi-event batches, linked invocations and failure handlers are excluded.
 
 ## Cloud targets and SQLite snapshots
 
@@ -74,7 +92,7 @@ vein mcp --snapshot ./vein-prod.db
 
 Local commands keep their normal target. For a private Cloud deployment, set `VEIN_CLOUD_URL` to its trusted HTTPS origin and pass the same origin to `--url`. Only loopback development servers may use HTTP. Login and pull default to the configured Cloud origin. Requests use a bearer token and `X-Vein-Tenant-Id`.
 
-The live Cloud server exposes all 19 tools and three resources. Read tokens permit inspection and bulk previews. Write tokens additionally permit mutations. For every Cloud MCP mutation supply either `dryRun: true` or `confirm: true`. Single-operation previews echo validated arguments locally. Bulk previews query the engine for affected runs. Confirmation never overrides server permissions. The tool table below describes the local schemas.
+The live Cloud server exposes all 22 tools and three resources. Read tokens permit inspection and bulk previews. Write tokens additionally permit mutations. For every Cloud MCP mutation supply either `dryRun: true` or `confirm: true`. Single-operation previews echo validated arguments locally. Bulk previews query the engine for affected runs. Confirmation never overrides server permissions. The tool table below describes the local schemas.
 
 Only owners can download a snapshot. The host checks database identity and integrity after copying committed SQLite state, including WAL changes. The portable copy excludes Cloud recovery metadata, journal receipts, cell fences and live worker claims. Pull verifies SHA-256 before publishing a private file and refuses existing destinations or SQLite sidecars. Keep the copy out of source control. It contains production payloads and handler registrations.
 
@@ -112,7 +130,7 @@ Offline mode requires Node 22.13+ with `node:sqlite`. It exposes **list, search,
 
 ---
 
-## All 19 MCP Tools
+## All 22 MCP Tools
 
 | # | Tool Name | Parameters | Description |
 |---|---|---|---|
@@ -135,6 +153,11 @@ Offline mode requires Node 22.13+ with `node:sqlite`. It exposes **list, search,
 | 17 | `vein_trigger_and_wait` | `name: string`, `data?: object`, `id?: string`, `env?: string`, `timeoutMs?: number` | Send an event and wait for matching runs. |
 | 18 | `vein_cancel_function` | `functionId: string`, `env?: string` | Cancel active runs for one function in the selected environment (default `prod`). |
 | 19 | `vein_diagnose_run` | `runId: string` | Report root cause, failing step when identifiable, queue or wait blockers, and next steps. Unknown blockers remain explicit. |
+| 20 | `vein_pause_function` | `functionId: string`, `env?: string`, guard | Pause dispatch. |
+| 21 | `vein_resume_function` | `functionId: string`, `env?: string`, guard | Release held runs. |
+| 22 | `vein_rewind_run` | `runId: string`, `stepId: string`, `env?: string`, guard | Re-execute the selected step and subsequent work. |
+
+For these three tools, the guard requires either `dryRun: true` to show the validated request locally or `confirm: true` to execute. This applies on local engines and Cloud. A preview does not check run eligibility.
 
 Set `VEIN_ADMIN_TOKEN` for protected endpoints and `VEIN_EVENT_KEY` for event delivery. Bulk execution uses `/v1/bulk/*` and previews use `/v1/preview/*`. These routes and filtered pagination require a matching engine build. When testing from source, set `VEIN_BIN` to the freshly built engine. Older releases such as v0.4.2 lack these routes and will return an error.
 

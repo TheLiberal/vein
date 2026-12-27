@@ -3608,7 +3608,68 @@ pub fn Store.replay_run_with_event(mut s: Store, run_id: str, override_event_jso
     s.replay_outcome(run_id, override_event_json, ts_now)? is .Queued
 }
 
+// Use the console's hold tables so either interface can resume a paused function.
+// Install triggers on first use, leaving ordinary databases untouched.
+pub fn Store.set_paused(mut s: Store, env: str, fn_id: str, on: bool) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [txt(env), txt(fn_id)]
+    s.with_tx<i64>({ mut tx =>
+        let rows = tx.db.query_params(
+            "SELECT debounce_json, batch_events_json, EXISTS(SELECT 1 FROM runs WHERE env=?1 AND fn_id=?2 AND status IN ('BATCHING','DEBOUNCING')) FROM functions WHERE env=?1 AND id=?2",
+            p.view_of(),
+        )?
+        if rows.rows.len() == 0 {
+            0
+        } else if on && (!cell_str(rows, 0, 0).is_empty() || !cell_str(rows, 0, 1).is_empty() || cell_i64(rows, 0, 2) != 0) {
+            2
+        } else {
+            let _ = tx.db.exec(r#"
+CREATE TABLE IF NOT EXISTS cloud_paused(env TEXT,fn_id TEXT,PRIMARY KEY(env,fn_id));
+CREATE TABLE IF NOT EXISTS cloud_due(id TEXT PRIMARY KEY,due INTEGER);
+CREATE TRIGGER IF NOT EXISTS cloud_forget AFTER DELETE ON runs BEGIN DELETE FROM cloud_due WHERE id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS cloud_unpause AFTER DELETE ON functions BEGIN DELETE FROM cloud_paused WHERE fn_id=old.id AND env=old.env; END;
+CREATE TRIGGER IF NOT EXISTS cloud_group_guard BEFORE INSERT ON functions
+ WHEN (new.debounce_json<>'' OR new.batch_events_json<>'') AND EXISTS
+ (SELECT 1 FROM cloud_paused WHERE env=new.env AND fn_id=new.id)
+ BEGIN SELECT raise(abort,'Resume dispatch before enabling grouping'); END;
+CREATE TRIGGER IF NOT EXISTS cloud_hold_insert AFTER INSERT ON runs
+ WHEN new.status IN ('QUEUED','SLEEPING','BATCHING','DEBOUNCING') AND new.run_after_ms<>8640000000000000
+ AND EXISTS(SELECT 1 FROM cloud_paused WHERE env=new.env AND fn_id=new.fn_id)
+ BEGIN
+ DELETE FROM cloud_due WHERE id=new.id;
+ INSERT INTO cloud_due VALUES(new.id,new.run_after_ms);
+ UPDATE runs SET run_after_ms=8640000000000000 WHERE id=new.id;
+ END;
+CREATE TRIGGER IF NOT EXISTS cloud_hold_update AFTER UPDATE OF status,run_after_ms ON runs
+ WHEN new.status IN ('QUEUED','SLEEPING','BATCHING','DEBOUNCING') AND new.run_after_ms<>8640000000000000
+ AND EXISTS(SELECT 1 FROM cloud_paused WHERE env=new.env AND fn_id=new.fn_id)
+ BEGIN
+ DELETE FROM cloud_due WHERE id=new.id;
+ INSERT INTO cloud_due VALUES(new.id,new.run_after_ms);
+ UPDATE runs SET run_after_ms=8640000000000000 WHERE id=new.id;
+ END;
+ "#)?
+            if on {
+                let _ = tx.db.exec_params("INSERT OR IGNORE INTO cloud_paused VALUES(?,?)", p.view_of())?
+                let _ = tx.db.exec_params("UPDATE runs SET run_after_ms=run_after_ms WHERE env=? AND fn_id=? AND status IN ('QUEUED','SLEEPING','BATCHING','DEBOUNCING')", p.view_of())?
+            } else {
+                let _ = tx.db.exec_params("DELETE FROM cloud_paused WHERE env=? AND fn_id=?", p.view_of())?
+                let _ = tx.db.exec_params("UPDATE runs SET run_after_ms=(SELECT due FROM cloud_due WHERE id=runs.id) WHERE env=? AND fn_id=? AND run_after_ms=8640000000000000 AND id IN (SELECT id FROM cloud_due)", p.view_of())?
+                let _ = tx.db.exec_params("DELETE FROM cloud_due WHERE id IN (SELECT id FROM runs WHERE env=? AND fn_id=?)", p.view_of())?
+            }
+            1
+        }
+    })?
+}
+
 pub fn Store.replay_outcome(mut s: Store, run_id: str, override_event_json: str, ts_now: i64) -> ReplayResult
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    s.replay_from(run_id, override_event_json, ts_now, "", "")?
+}
+
+pub fn Store.replay_from(mut s: Store, run_id: str, override_event_json: str, ts_now: i64, env: str, step: str) -> ReplayResult
     needs { std.sys.Fs } fails { bsqlite.Error }
 {
     let _ = s.db.exec("BEGIN IMMEDIATE")?
@@ -3627,6 +3688,23 @@ pub fn Store.replay_outcome(mut s: Store, run_id: str, override_event_json: str,
         let _ = s.db.exec("COMMIT")?
         committed = true
         return .Missing
+    }
+    let memo = "{}"
+    if !step.is_empty() {
+        // Preserve the serialized completion order and integer precision. The
+        // selected step itself must be absent when the handler runs again.
+        let scope: Vec<bsqlite.OwnedVal> = [txt(run_id.clone()), txt(env), txt(step)]
+        let prefix = s.db.query_params(r#"
+SELECT '{' || coalesce((SELECT group_concat(json_quote(key)||':'||value, ',')
+ FROM (SELECT key,value FROM json_each(r.steps_json) WHERE id < target.id ORDER BY id)), '') || '}'
+FROM runs r JOIN functions f ON f.env=r.env AND f.id=r.fn_id, json_each(r.steps_json) target
+WHERE r.id=?1 AND r.env=?2 AND target.key=?3 AND r.status IN ('COMPLETED','FAILED','CANCELLED')
+ AND r.legacy_step_ids=0 AND r.origin_parent_id='' AND r.parent_run_id='' AND r.is_failure_run=0
+ AND r.batch_count=1 AND NOT EXISTS(SELECT 1 FROM runs WHERE parent_run_id=r.id)
+ AND NOT EXISTS(SELECT 1 FROM event_waiters WHERE run_id=r.id)
+"#, scope.view_of())?
+        if prefix.rows.len() != 1 { return .Missing }
+        memo = cell_str(prefix, 0, 0)
     }
     let conc_json = cell_str(frs, 0, 0)
     let edited = !override_event_json.is_empty()
@@ -3660,10 +3738,11 @@ pub fn Store.replay_outcome(mut s: Store, run_id: str, override_event_json: str,
         txt(next_conc_key),
         txt(next_singleton),
         num(ts_now),
+        txt(memo),
         txt(run_id.clone()),
     ]
     let updated = s.db.exec_params(
-        "UPDATE runs SET event_json = CASE WHEN ? THEN ? ELSE event_json END, events_json = CASE WHEN ? THEN ? ELSE events_json END, throttle_deferred=0, throttle_key=?, concurrency_key = ?, singleton_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', step_telemetry = '', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, waiting_child_id = '', claimed_at_ms = 0, claim_gen = claim_gen + 1, reclaimed = 1, ended_at_ms = 0, legacy_step_ids = 0, replay_count = replay_count + 1 WHERE id = ?",
+        "UPDATE runs SET event_json = CASE WHEN ? THEN ? ELSE event_json END, events_json = CASE WHEN ? THEN ? ELSE events_json END, throttle_deferred=0, throttle_key=?, concurrency_key = ?, singleton_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = ?, step_telemetry = '', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, waiting_child_id = '', claimed_at_ms = 0, claim_gen = claim_gen + 1, reclaimed = 1, ended_at_ms = 0, legacy_step_ids = 0, replay_count = replay_count + 1 WHERE id = ?",
         p.view_of(),
     )?
     let _ = s.db.exec("COMMIT")?

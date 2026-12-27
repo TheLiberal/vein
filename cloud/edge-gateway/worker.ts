@@ -4,7 +4,7 @@ import type {
   DurableObjectNamespace,
   DurableObjectState,
 } from "@cloudflare/workers-types";
-import { cellToken, digest, verify, validEventKey, type Route } from "../route";
+import { cellToken, digest, dispatchControl, verify, validEventKey, type Route } from "../route";
 interface Env {
   WATERMARK_TOKEN?: string;
   JOURNAL: DurableObjectNamespace;
@@ -43,9 +43,10 @@ function managementScope(method: string, pathname: string) {
     return "read" as const;
   if (
     method === "POST" &&
-    /^\/(api\/v1\/apps\/sync|e\/cloud|v1\/(runs\/[\w-]+\/(cancel|replay)|bulk\/(cancel-fn|delete-env|replay-failed)|realtime\/publish))$/.test(
-      pathname,
-    )
+    (dispatchControl(pathname) ||
+      /^\/(api\/v1\/apps\/sync|e\/cloud|v1\/(runs\/[\w-]+\/(cancel|replay)|bulk\/(cancel-fn|delete-env|replay-failed)|realtime\/publish))$/.test(
+        pathname,
+      ))
   )
     return "write" as const;
   return null;

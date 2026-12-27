@@ -161,3 +161,8 @@ export async function verifyManagementGrant(
     return null;
   return parsed.scope;
 }
+
+// The edge and host must agree on which dispatch controls require write grants.
+export function dispatchControl(path: string) {
+  return /^\/v1\/(functions\/(pause|unpause)|runs\/[\w-]{1,128}\/rewind)$/.test(path);
+}

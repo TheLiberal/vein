@@ -3,6 +3,9 @@ namespace vein
 // Vein Durable Execution Engine — HTTP API + Background Scheduler & Worker Pool.
 // Zero-GC native Blood binary with embedded WAL SQLite (`bsqlite`).
 
+priv const R_PAUSE: u32 = 36
+priv const R_UNPAUSE: u32 = 37
+priv const R_REWIND: u32 = 38
 priv const R_PREVIEW_CANCEL: u32 = 28
 priv const R_PREVIEW_REPLAY: u32 = 29
 priv const R_PREVIEW_DELETE: u32 = 30
@@ -407,6 +410,9 @@ priv layer VeinApp(
         b.add(.Get, "/v1/events", R_LIST_EVENTS)?
         b.add(.Get, "/v1/runs", R_LIST_RUNS)?
         b.add(.Get, "/v1/runs/{id}", R_GET_RUN)?
+        b.add(.Post, "/v1/functions/pause", R_PAUSE)?
+        b.add(.Post, "/v1/functions/unpause", R_UNPAUSE)?
+        b.add(.Post, "/v1/runs/{id}/rewind", R_REWIND)?
         b.add(.Post, "/v1/runs/{id}/cancel", R_CANCEL_RUN)?
         b.add(.Post, "/v1/runs/{id}/replay", R_REPLAY_RUN)?
         b.add(.Post, "/v1/runs/replay-failed", R_REPLAY_FAILED)?
@@ -461,7 +467,7 @@ priv layer VeinApp(
         }
         let is_epoch_exempt = is_probe_or_cors || route_id == R_METRICS
         let is_admin_route = match route_id {
-            R_PREVIEW_CANCEL | R_PREVIEW_REPLAY | R_PREVIEW_DELETE | R_SCOPED_DELETE | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+            R_PREVIEW_CANCEL | R_PREVIEW_REPLAY | R_PREVIEW_DELETE | R_SCOPED_DELETE | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_PAUSE | R_UNPAUSE | R_REWIND | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
 
@@ -995,6 +1001,49 @@ priv layer VeinApp(
                     }
                     .Ok(0) => json_response(404u16, "{\"error\":\"Run not found\",\"status\":404}")
                     .Ok(_) => json_response(409u16, "{\"error\":\"Run is already in a terminal state\",\"status\":409}")
+                    .Err(e) => storage_unavailable_response(e)
+                }
+            }
+            R_PAUSE | R_UNPAUSE | R_REWIND => {
+                let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+                let parsed = std.json.decode<std.json.Value>(raw) ?? std.json.Value.Null
+                let field = if route_id == R_REWIND { "stepId" } else { "functionId" }
+                let env = match parsed.get_view("env") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let target = match parsed.get_view(field) { .Some(v) => v.as_str() ?? "", .None => "" }
+                let count = match parsed { .Object { keys, .. } => keys.len(), _ => 0 }
+                if count != 2 || is_blank_unicode(env.clone()) || is_blank_unicode(target.clone()) || env.trim() != env || target.trim() != target {
+                    return with_epoch_header(move json_response(400u16, r#"{"error":"Expected env and a nonblank target"}"#), cell_epoch)
+                }
+                let id = req.param(0) ?? ""
+                let on = route_id == R_PAUSE
+                let (fenced, res): (bool, Result<i64, bsqlite.Error>) = std.sync.Shared.with_mutex(store_lock, { mut st =>
+                    if !cell_is_active(cell_state, lease_deadline_ms, has_lease, boot_instant) {
+                        (true, .Ok(0))
+                    } else if route_id == R_REWIND {
+                        (false, try {
+                            match st.replay_from(id.clone(), "", ts_now, env.clone(), target.clone())? {
+                                .Queued => 1
+                                _ => 2
+                            }
+                        })
+                    } else {
+                        (false, try { st.set_paused(env.clone(), target.clone(), on)? })
+                    }
+                })
+                if fenced { return fenced_response(cell_epoch, observed_epoch) }
+                match res {
+                    .Ok(1) => {
+                        waker.wake()
+                        if route_id == R_REWIND { json_response(200u16, r#"{"status":"rewound"}"#) }
+                        else if on { json_response(200u16, r#"{"paused":true}"#) }
+                        else { json_response(200u16, r#"{"paused":false}"#) }
+                    }
+                    .Ok(0) => json_response(404u16, r#"{"error":"Function not found"}"#)
+                    .Ok(_) => if route_id == R_REWIND {
+                        json_response(409u16, r#"{"error":"Check environment, terminal run, step ID and replay eligibility"}"#)
+                    } else {
+                        json_response(409u16, r#"{"error":"Cannot pause batching or debouncing functions"}"#)
+                    }
                     .Err(e) => storage_unavailable_response(e)
                 }
             }

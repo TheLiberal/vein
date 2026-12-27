@@ -222,3 +222,20 @@ test("signed management grants bind tenant, epoch, scope and expiry", async () =
   );
   expect(await verifyManagementGrant(expired, tenant, 3, admin)).toBeNull();
 });
+
+test("dispatch controls require a live write grant for this tenant", async () => {
+  for (const path of ["/v1/functions/pause", "/v1/functions/unpause", "/v1/runs/r-1/rewind"]) {
+    const target = path.endsWith("rewind") ? { stepId: "s" } : { functionId: "f" };
+    const post = (body: unknown = { env: "dev", ...target }) =>
+      new Request(request(path, "POST"), { body: JSON.stringify(body) });
+    for (const invalid of [target, { env: "dev" }, { env: " ", ...target }, { env: "dev", ...target, extra: true }])
+      expect((await send(post(invalid))).status).toBe(400);
+    expect((await send(request(path))).status).toBe(403);
+    expect((await send(post(), { scope: "read" })).status).toBe(403);
+    expect((await send(post(), { tenant: crypto.randomUUID() })).status).toBe(403);
+    expect((await send(post(), { active: () => false })).status).toBe(503);
+    expect(await (await send(post(), { scope: "write" })).json()).toEqual({ path });
+  }
+  for (const path of ["/v1/functions/resume", "/v1/runs/a/b/rewind", "/v1/runs/%2F/rewind"])
+    expect((await send(request(path, "POST"))).status).toBe(403);
+});

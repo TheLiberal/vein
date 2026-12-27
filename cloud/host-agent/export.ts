@@ -4,7 +4,7 @@ import { mkdtemp, open, rm, stat, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { digest } from "../route";
+import { digest, dispatchControl } from "../route";
 import { isId } from "../control-plane/service";
 import { inspect } from "./backup";
 
@@ -175,11 +175,30 @@ export async function managementRequest(
     /^\/v1\/preview\/(cancel-fn|delete-env|replay-failed)$/.test(pathname);
   const write =
     req.method === "POST" &&
-    /^\/(api\/v1\/apps\/sync|e\/cloud|v1\/(runs\/[\w-]+\/(cancel|replay)|bulk\/(cancel-fn|delete-env|replay-failed)|realtime\/publish))$/.test(
-      pathname,
-    );
+    (dispatchControl(pathname) ||
+      /^\/(api\/v1\/apps\/sync|e\/cloud|v1\/(runs\/[\w-]+\/(cancel|replay)|bulk\/(cancel-fn|delete-env|replay-failed)|realtime\/publish))$/.test(
+        pathname,
+      ));
   if (!read && !preview && !(write && grant.scope !== "read")) return deny(403);
-  const body = read ? undefined : await req.arrayBuffer();
+  let body = read ? undefined : await req.arrayBuffer();
+  if (dispatchControl(pathname)) {
+    if (search || req.headers.has("x-inngest-env") || !body || body.byteLength > 8192)
+      return deny(400);
+    const field = pathname.endsWith("/rewind") ? "stepId" : "functionId";
+    try {
+      const input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+      const valid = (value: unknown) =>
+        typeof value === "string" && value.length > 0 && [...value].length <= 256 &&
+        value === value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+      if (Object.keys(input).length !== 2 || !valid(input.env) ||
+          input.env === "." || input.env === ".." || !valid(input[field]))
+        return deny(400);
+      // Forward exactly the validated scope, even for duplicate JSON keys.
+      body = new TextEncoder().encode(JSON.stringify({ env: input.env, [field]: input[field] })).buffer;
+    } catch {
+      return deny(400);
+    }
+  }
   const env = req.headers.get("x-inngest-env");
   if (
     env !== null &&
