@@ -65,12 +65,12 @@ while true; do sleep 0.05; done
   });
 }
 
-test("stdio cancellation interrupts a wait even in the same input chunk, without a late response", async () => {
+test("stdio cancellation interrupts a run read even in the same input chunk, without a late response", async () => {
   const server = Bun.serve({ port: 0, fetch: () => Response.json({ status: "WAITING" }) });
   const proc = Bun.spawn([...cli, "mcp", "--url", server.url.href], { stdin: "pipe", stdout: "pipe" });
   try {
     proc.stdin.write([
-      { id: 1, method: "tools/call", params: { name: "vein_wait_for_run", arguments: { runId: "x", timeoutMs: 1200 } } },
+      { id: 1, method: "tools/call", params: { name: "vein_run", arguments: { runId: "x" } } },
       { method: "notifications/cancelled", params: { requestId: 1 } },
       { id: 2, method: "ping" },
     ].map(req => JSON.stringify({ jsonrpc: "2.0", ...req }) + "\n").join(""));

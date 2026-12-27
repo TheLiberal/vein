@@ -31,7 +31,7 @@ export async function registry(api: string, signal?: AbortSignal): Promise<Regis
 
 // The engine returns the full registry in ID order. Offsets apply after filtering.
 export async function functionPage(api: string, options: {
-  search?: string; limit?: number; cursor?: string; compact?: boolean;
+  env?: string; search?: string; limit?: number; cursor?: string; compact?: boolean;
 }, signal?: AbortSignal) {
   const { limit = 25, cursor, compact, search = "" } = options;
   const offset = Number(cursor ?? 0);
@@ -41,7 +41,8 @@ export async function functionPage(api: string, options: {
   }
   const q = search.toLowerCase();
   const functions = (await registry(api, signal)).filter(f =>
-    !q || f.id.toLowerCase().includes(q) || (typeof f.name === "string" && f.name.toLowerCase().includes(q)));
+    (!options.env || (f.env ?? "prod") === options.env) &&
+    (!q || f.id.toLowerCase().includes(q) || (typeof f.name === "string" && f.name.toLowerCase().includes(q))));
   // The engine orders by ID only. Break ties across environments after a re-sync.
   const compare = (a = "", b = "") => a < b ? -1 : a > b ? 1 : 0;
   functions.sort((a, b) => compare(a.id, b.id) || compare(a.env, b.env) || compare(a.appId, b.appId));
@@ -58,12 +59,4 @@ export async function functionPage(api: string, options: {
     total: functions.length,
     nextCursor: offset + limit < functions.length ? String(offset + limit) : null,
   };
-}
-
-export async function noMatchingTrigger(api: string, name: string, env: string, signal: AbortSignal) {
-  // Older engines omit env. Treat unknown registrations as potential matches.
-  const functions = await registry(api, signal);
-  return functions.every(f => (typeof f.env === "string" && f.env !== "" && f.env !== env) ||
-    (Array.isArray(f.triggers) && f.triggers.every(t =>
-      typeof t?.event === "string" ? t.event !== name : typeof t?.cron === "string")));
 }

@@ -61,10 +61,16 @@ export function inspectSnapshot(file: string, args: Record<string, any>) {
       (!/^[1-9][0-9]*$/.test(args.cursor) || BigInt(args.cursor) > 9223372036854775807n)
     )
       throw Error("Invalid cursor");
+    // Current snapshots retain links for secondary batch events. Older copies
+    // can only match the primary event ID on the run itself.
+    const eventFilter = !args.eventId ? "" :
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='event_runs'").get()
+        ? "AND id IN (SELECT run_id FROM event_runs WHERE event_id=?)"
+        : "AND event_id=?";
     const rows = db
       .prepare(
         `SELECT ${fields}, cast(rowid as text) as cursor FROM runs
-      WHERE rowid < CAST(? AS INTEGER) AND (?='' OR status=?) AND instr(fn_id,?)>0
+      WHERE rowid < CAST(? AS INTEGER) AND (?='' OR status=?) AND instr(fn_id,?)>0 ${eventFilter}
       AND (?='' OR env=?) AND (?='' OR instr(lower(fn_id),lower(?))>0 OR instr(lower(event_json),lower(?))>0
         OR instr(lower(output_json),lower(?))>0 OR instr(lower(error_json),lower(?))>0)
       ORDER BY rowid DESC LIMIT ?`,
@@ -74,6 +80,7 @@ export function inspectSnapshot(file: string, args: Record<string, any>) {
         args.status ?? "",
         args.status ?? "",
         args.functionId ?? "",
+        ...(args.eventId ? [args.eventId] : []),
         args.env ?? "",
         args.env ?? "",
         ...Array(5).fill(args.query ?? ""),
