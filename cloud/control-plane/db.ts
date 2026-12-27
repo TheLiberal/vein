@@ -1,15 +1,17 @@
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
-import postgres from "postgres";
 import * as schema from "./schema";
+
 export type Query = (
   sql: string,
   params?: any[],
 ) => Promise<Record<string, any>[]>;
+
 export type DB = {
   query: Query;
   transaction<T>(fn: (q: Query) => Promise<T>): Promise<T>;
+  close?: () => Promise<void>;
 };
 
 const MIGRATIONS = [
@@ -23,13 +25,34 @@ const MIGRATIONS = [
   "/008_customer_better_auth.sql",
 ];
 
+function wrapPool(pool: Pool): DB {
+  return {
+    query: async (s, p) => (await pool.query(s, p)).rows,
+    transaction: async (fn) => {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await fn(async (s, p) => (await client.query(s, p)).rows);
+        await client.query("COMMIT");
+        return result;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    close: () => pool.end(),
+  };
+}
+
 export function createDrizzle(url: string, dev = false) {
   const pool = new Pool({
     connectionString: url,
     ssl: dev ? false : { rejectUnauthorized: true },
   });
   const orm = drizzle(pool, { schema });
-  return { pool, orm };
+  return { pool, orm, db: wrapPool(pool) };
 }
 
 export async function local(): Promise<DB> {
@@ -43,41 +66,32 @@ export async function local(): Promise<DB> {
       db.transaction((tx) =>
         fn(async (s, p) => (await tx.query<Record<string, any>>(s, p)).rows),
       ),
+    close: () => db.close(),
   };
 }
 
-export async function localPostgres(url: string): Promise<DB> {
-  const db = postgres(url, {
-    prepare: false,
-    connect_timeout: 5,
-    connection: { statement_timeout: 20000 },
-  });
-  const [{ exists }] = await db`
+export async function localPostgres(pool: Pool): Promise<DB> {
+  const {
+    rows: [{ exists }],
+  } = await pool.query<{ exists: boolean }>(`
     select exists (
       select 1 from information_schema.tables
       where table_schema = 'public' and table_name = 'accounts'
     ) as exists
-  `;
+  `);
   if (!exists) {
     for (const file of MIGRATIONS) {
-      await db.unsafe(await Bun.file(import.meta.dir + file).text());
+      await pool.query(await Bun.file(import.meta.dir + file).text());
     }
   } else {
-    await db.unsafe(
+    await pool.query(
       await Bun.file(import.meta.dir + "/007_ops_better_auth.sql").text(),
     );
-    await db.unsafe(
+    await pool.query(
       await Bun.file(import.meta.dir + "/008_customer_better_auth.sql").text(),
     );
   }
-  const run =
-    (sql: Pick<typeof db, "unsafe">): Query =>
-    async (s, p) =>
-      Array.from(await sql.unsafe(s, p));
-  return {
-    query: run(db),
-    transaction: async (fn) => (await db.begin((tx) => fn(run(tx)))) as any,
-  };
+  return wrapPool(pool);
 }
 
 export async function seedDemo(db: DB): Promise<void> {
@@ -94,7 +108,6 @@ export async function seedDemo(db: DB): Promise<void> {
   await db.transaction(async (q) => {
     await q("insert into accounts(id, balance) values('studio', 8700)");
 
-    // Ledger history for realistic credit & cashflow charts
     await q(
       `insert into billing_ledger(reference, owner, cents, created_at) values
        ('demo:seed-topup-1', 'studio', 14500, now() - interval '9 days'),
@@ -103,7 +116,6 @@ export async function seedDemo(db: DB): Promise<void> {
       [prodId, stagingId],
     );
 
-    // Seed two isolated apps: Production and Staging
     await q(
       `insert into tenants(id, owner, name, operation, credential_version, reservation, reserved_at) values
        ($1, 'studio', 'Production', $3, 2, 'captured', now() - interval '7 days'),
@@ -132,7 +144,6 @@ export async function seedDemo(db: DB): Promise<void> {
       [prodId, stagingId],
     );
 
-    // Seed active + revoked API keys
     await q(
       `insert into api_keys(id, tenant, digest, credential_version, revoked_at) values
        ('44444444-4444-4444-8444-444444444401', $1, 'demo_digest_prod_primary_01', 2, null),
@@ -144,18 +155,11 @@ export async function seedDemo(db: DB): Promise<void> {
 }
 
 export function catalog(url: string, voter = false): DB {
-  const db = postgres(url, {
-    ssl: "verify-full",
-    prepare: false,
-    connect_timeout: voter ? 1 : 5,
-    connection: { statement_timeout: voter ? 1200 : 20000 },
+  const pool = new Pool({
+    connectionString: url,
+    ssl: { rejectUnauthorized: true },
+    connectionTimeoutMillis: voter ? 1000 : 5000,
+    statement_timeout: voter ? 1200 : 20000,
   });
-  const run =
-    (sql: Pick<typeof db, "unsafe">): Query =>
-    async (s, p) =>
-      Array.from(await sql.unsafe(s, p));
-  return {
-    query: run(db),
-    transaction: async (fn) => (await db.begin((tx) => fn(run(tx)))) as any,
-  };
+  return wrapPool(pool);
 }

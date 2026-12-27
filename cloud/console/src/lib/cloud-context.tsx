@@ -17,6 +17,7 @@ import {
   type OverviewResponse,
   type Tenant,
 } from "./api";
+import { customerAuthClient } from "./customer-auth-client";
 import { importSecret } from "./payload";
 
 interface CloudContextValue {
@@ -66,6 +67,7 @@ const CloudContext = createContext<CloudContextValue | null>(null);
 export function CloudProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [token, setToken] = useState("");
+  const [hasCookieSession, setHasCookieSession] = useState(false);
   const [org, setOrg] = useState<string | undefined>(undefined);
   const [selectedTenantId, setSelectedTenantIdState] = useState<
     string | undefined
@@ -105,11 +107,20 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("pagehide", forgetPayloadKey);
   }, [forgetPayloadKey]);
 
-  // Handle OAuth / magic / invite callbacks on initial load
+  // Check Better Auth HttpOnly cookie session + legacy OAuth callbacks on initial load
   useEffect(() => {
     if (isLocalMode) return;
-    handleAuthCallback({ token: "", org: undefined })
-      .then((res) => {
+    (async () => {
+      const baSession = await customerAuthClient
+        .getSession()
+        .catch(() => null);
+      if (baSession?.data?.user) {
+        setHasCookieSession(true);
+        setCallbackChecked(true);
+        return;
+      }
+      try {
+        const res = await handleAuthCallback({ token: "", org: undefined });
         if (!res) return;
         if (res.verifyEmail) {
           toast.info(
@@ -123,15 +134,16 @@ export function CloudProvider({ children }: { children: ReactNode }) {
           setToken(res.token);
           setOrg(res.org);
         }
-      })
-      .catch((err: Error) => {
-        toast.error(err.message);
-      })
-      .finally(() => setCallbackChecked(true));
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Sign-in failed");
+      } finally {
+        setCallbackChecked(true);
+      }
+    })();
   }, []);
 
-  const isAuthenticated = isLocalMode || Boolean(token);
-  const isSessionToken = token.startsWith("vs.");
+  const isAuthenticated = isLocalMode || hasCookieSession || Boolean(token);
+  const isSessionToken = hasCookieSession || token.startsWith("vs.");
 
   const api = useCallback(
     <T = unknown,>(path: string, body: Record<string, unknown> = {}) =>
@@ -211,7 +223,10 @@ export function CloudProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(async () => {
     forgetPayloadKey();
-    if (isSessionToken) {
+    if (hasCookieSession) {
+      await customerAuthClient.signOut().catch(() => {});
+      setHasCookieSession(false);
+    } else if (token.startsWith("vs.")) {
       try {
         await api("auth/logout");
       } catch (err) {
@@ -222,7 +237,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     setOrg(undefined);
     setSelectedTenantIdState(undefined);
     queryClient.clear();
-  }, [api, forgetPayloadKey, isSessionToken, queryClient]);
+  }, [api, forgetPayloadKey, hasCookieSession, token, queryClient]);
 
   const refreshOverview = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: ["overview"] });

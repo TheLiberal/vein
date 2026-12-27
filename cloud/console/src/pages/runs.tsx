@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -68,13 +69,66 @@ const QUICK_STATUSES = [
   { value: "COMPLETED", label: "Completed" },
 ];
 
+export function RunsRoutePage() {
+  const search = useSearch({ strict: false }) as {
+    status?: string;
+    fn?: string;
+    env?: string;
+    q?: string;
+    tab?: "all" | "dlq";
+  };
+  return (
+    <RunsPage
+      initialTab={search.tab ?? "all"}
+      initialSearch={search}
+    />
+  );
+}
+
+export function DlqRoutePage() {
+  return <RunsPage initialTab="dlq" />;
+}
+
+export function RunDetailRoutePage() {
+  const { runId } = useParams({ strict: false }) as { runId?: string };
+  const navigate = useNavigate();
+  const { selectedTenant } = useCloud();
+  if (!selectedTenant) {
+    return (
+      <Card className="border-dashed">
+        <CardContent className="py-12 text-center text-sm text-muted-foreground">
+          Create an app in Overview first.
+        </CardContent>
+      </Card>
+    );
+  }
+  return (
+    <RunDetailView
+      tenantId={selectedTenant.id}
+      runId={runId ?? ""}
+      onBack={() => void navigate({ to: "/runs" })}
+      onSelectRun={(id) =>
+        void navigate({ to: "/runs/$runId", params: { runId: id } })
+      }
+    />
+  );
+}
+
 export function RunsPage({
   initialRunId,
   initialTab = "all",
+  initialSearch,
 }: {
   initialRunId?: string;
   initialTab?: "all" | "dlq";
+  initialSearch?: {
+    status?: string;
+    fn?: string;
+    env?: string;
+    q?: string;
+  };
 }) {
+  const navigate = useNavigate();
   const { selectedTenant, tenantApi, advancedMode } = useCloud();
   const [activeTab, setActiveTab] = useState<"all" | "dlq">(initialTab);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
@@ -82,19 +136,19 @@ export function RunsPage({
   );
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(advancedMode);
 
-  // Filter draft & applied state
-  const [status, setStatus] = useState("");
-  const [fnId, setFnId] = useState("");
-  const [env, setEnv] = useState("");
-  const [query, setQuery] = useState("");
+  // Filter draft & applied state (synced with URL search params)
+  const [status, setStatus] = useState(initialSearch?.status ?? "");
+  const [fnId, setFnId] = useState(initialSearch?.fn ?? "");
+  const [env, setEnv] = useState(initialSearch?.env ?? "");
+  const [query, setQuery] = useState(initialSearch?.q ?? "");
   const [minMs, setMinMs] = useState("");
   const [errorFilter, setErrorFilter] = useState("");
 
   const [applied, setApplied] = useState({
-    status: "",
-    functionId: "",
-    env: "",
-    query: "",
+    status: initialSearch?.status ?? "",
+    functionId: initialSearch?.fn ?? "",
+    env: initialSearch?.env ?? "",
+    query: initialSearch?.q ?? "",
   });
   const [extraRuns, setExtraRuns] = useState<RunItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
@@ -242,11 +296,23 @@ export function RunsPage({
 
   function applyFilters(e: FormEvent) {
     e.preventDefault();
-    setApplied({
+    const next = {
       status,
       functionId: fnId.trim(),
       env: env.trim(),
       query: query.trim(),
+    };
+    setApplied(next);
+    void navigate({
+      to: "/runs",
+      search: {
+        status: next.status || undefined,
+        fn: next.functionId || undefined,
+        env: next.env || undefined,
+        q: next.query || undefined,
+        tab: activeTab === "dlq" ? "dlq" : undefined,
+      },
+      replace: true,
     });
   }
 
@@ -280,7 +346,18 @@ export function RunsPage({
 
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as "all" | "dlq")}
+        onValueChange={(v) => {
+          const nextTab = v as "all" | "dlq";
+          setActiveTab(nextTab);
+          void navigate({
+            to: "/runs",
+            search: (prev: Record<string, unknown>) => ({
+              ...prev,
+              tab: nextTab === "dlq" ? "dlq" : undefined,
+            }),
+            replace: true,
+          });
+        }}
       >
         <TabsList>
           <TabsTrigger value="all">All runs</TabsTrigger>
@@ -307,6 +384,14 @@ export function RunsPage({
                       onClick={() => {
                         setStatus(s.value);
                         setApplied((prev) => ({ ...prev, status: s.value }));
+                        void navigate({
+                          to: "/runs",
+                          search: (prev: Record<string, unknown>) => ({
+                            ...prev,
+                            status: s.value || undefined,
+                          }),
+                          replace: true,
+                        });
                       }}
                       className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                         status === s.value
@@ -390,7 +475,9 @@ export function RunsPage({
           <DataTable
             data={allRuns}
             columns={columns}
-            onRowClick={(r) => setSelectedRunId(r.id)}
+            onRowClick={(r) =>
+              void navigate({ to: "/runs/$runId", params: { runId: r.id } })
+            }
             emptyState={
               <Card className="border-dashed">
                 <CardContent className="py-12 text-center text-sm text-muted-foreground">

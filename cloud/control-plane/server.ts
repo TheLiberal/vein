@@ -39,11 +39,13 @@ const env = (k: string) => {
   return v;
 };
 
+const pgUrl = dev ? process.env.LOCAL_DATABASE_URL : env("DATABASE_URL");
+const drizzleDb = pgUrl ? createDrizzle(pgUrl, dev) : undefined;
 const db = dev
-  ? process.env.LOCAL_DATABASE_URL
-    ? await localPostgres(process.env.LOCAL_DATABASE_URL)
+  ? drizzleDb
+    ? await localPostgres(drizzleDb.pool)
     : await local()
-  : catalog(env("DATABASE_URL"));
+  : drizzleDb!.db;
 
 const urls: string[] = dev ? [] : JSON.parse(env("LEASE_DATABASE_URLS"));
 if (
@@ -71,13 +73,17 @@ requireThat(
   500,
 );
 
+const timers: ReturnType<typeof setInterval>[] = [];
+
 if (!dev)
-  setInterval(
-    () =>
-      service
-        .releaseExpired()
-        .catch(() => console.error("Reservation reconciliation failed")),
-    60000,
+  timers.push(
+    setInterval(
+      () =>
+        service
+          .releaseExpired()
+          .catch(() => console.error("Reservation reconciliation failed")),
+      60000,
+    ),
   );
 
 const orgs = new Map<string, string>(
@@ -98,9 +104,11 @@ const ingress = dev
     : process.env.TRUSTED_PROXY_CIDRS;
 
 if (!dev)
-  setInterval(
-    () => cleanup(db.query).catch(() => console.error("Auth cleanup failed")),
-    60000,
+  timers.push(
+    setInterval(
+      () => cleanup(db.query).catch(() => console.error("Auth cleanup failed")),
+      60000,
+    ),
   );
 
 const machines = new Map<string, string>(
@@ -148,9 +156,11 @@ if (dev) await seedDemo(db);
 const plans = new Plans(db);
 const alerts = new Alerts(service);
 if (!dev)
-  setInterval(
-    () => alerts.flush().catch(() => console.error("Alert sweep failed")),
-    15000,
+  timers.push(
+    setInterval(
+      () => alerts.flush().catch(() => console.error("Alert sweep failed")),
+      15000,
+    ),
   );
 
 async function invalidate(tenant: string, version: number) {
@@ -168,12 +178,14 @@ async function invalidate(tenant: string, version: number) {
 const environments = new Environments(service, fetch, invalidate);
 const sources = new Sources(environments);
 if (!dev)
-  setInterval(
-    () =>
-      environments
-        .tick()
-        .catch(() => console.error("Environment reconciliation failed")),
-    60000,
+  timers.push(
+    setInterval(
+      () =>
+        environments
+          .tick()
+          .catch(() => console.error("Environment reconciliation failed")),
+      60000,
+    ),
   );
 
 const admin = process.env.OPS_ADMIN_TOKEN;
@@ -189,8 +201,6 @@ const dedicated =
     service.signer,
   ].includes(admin);
 
-const pgUrl = dev ? process.env.LOCAL_DATABASE_URL : env("DATABASE_URL");
-const drizzleDb = pgUrl ? createDrizzle(pgUrl, dev) : undefined;
 const mailer = createMailer({
   resendApiKey: process.env.RESEND_API_KEY,
   from: process.env.RESEND_FROM,
@@ -257,6 +267,7 @@ const deps: ControlPlaneDeps = {
   quorum,
   service,
   auth,
+  customerAuth,
   teams,
   plans,
   alerts,
@@ -372,15 +383,32 @@ if (dev) {
 
 export type AppType = typeof app;
 
-Bun.serve({
+const server = Bun.serve({
   hostname: dev ? "127.0.0.1" : "0.0.0.0",
   port: dev ? localPort : 8080,
   maxRequestBodySize: 262144,
-  fetch(req, server) {
-    const ip = clientIP(req, server.requestIP(req)?.address, ingress);
+  fetch(req, srv) {
+    const ip = clientIP(req, srv.requestIP(req)?.address, ingress);
     return app.fetch(req, { ip });
   },
 });
+
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}, shutting down gracefully…`);
+  for (const t of timers) clearInterval(t);
+  await server.stop(true);
+  await Promise.allSettled([
+    db.close?.(),
+    ...voters.map((v) => v.close?.()),
+  ]);
+  process.exit(0);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
 
 console.log(
   dev ? "Local console " + localOrigin : "Control plane listening on 8080",

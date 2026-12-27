@@ -14,6 +14,10 @@ import { useCloud } from "@/lib/cloud-context";
 import { BillingPage } from "@/pages/billing";
 import { KeysPage } from "@/pages/keys";
 
+export function BillingSettingsPage() {
+  return <SettingsPage initialTab="billing" />;
+}
+
 export function SettingsPage({
   initialTab = "keys",
 }: {

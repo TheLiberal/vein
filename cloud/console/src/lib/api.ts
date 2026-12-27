@@ -131,12 +131,16 @@ export async function cloudApi<T = unknown>(
   body: Record<string, unknown> = {},
   auth: { token: string; org?: string },
 ): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (auth.token) {
+    headers.Authorization = `Bearer ${auth.token}`;
+  }
   const res = await fetch(`${CONTROL_BASE}/${path}`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${auth.token}`,
-    },
+    credentials: "include",
+    headers,
     body: JSON.stringify({ org: auth.org, ...body }),
   });
 

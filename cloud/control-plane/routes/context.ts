@@ -5,6 +5,7 @@ import { digest } from "../../route";
 import type { Alerts } from "../alerts";
 import type { Auth } from "../auth";
 import type { Billing } from "../billing";
+import type { CustomerAuth } from "../customer-auth";
 import type { DB } from "../db";
 import type { Environments } from "../envs";
 import type { Ops } from "../ops";
@@ -31,6 +32,7 @@ export interface ControlPlaneDeps {
   quorum?: Quorum;
   service: Service;
   auth: Auth;
+  customerAuth?: CustomerAuth;
   teams: Teams;
   plans: Plans;
   alerts: Alerts;
@@ -80,8 +82,21 @@ export function orgAuthGuard(
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = c.get("token");
-    assertThat(deps.dev || token.length >= 32, 401);
     const body = c.get("body");
+
+    // 1. Prefer Better Auth HttpOnly cookie session when no bearer token is sent
+    if (!token && deps.customerAuth) {
+      const ba = await deps.customerAuth.sessionFromRequest(c.req.raw);
+      if (ba) {
+        c.set("owner", body?.org ?? ba.org);
+        c.set("actor", `ba:${ba.email}`);
+        await next();
+        return;
+      }
+    }
+
+    // 2. Fallback to bearer / scoped API key / local dev studio token
+    assertThat(deps.dev || token.length >= 32, 401);
     const { org: owner, actor } = await deps.teams.authorize(
       deps.db.query,
       c.req.path,

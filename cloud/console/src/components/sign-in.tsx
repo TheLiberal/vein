@@ -1,14 +1,15 @@
-import { KeyRound, Mail, ShieldCheck } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Fingerprint,
+  KeyRound,
+  Mail,
+  ShieldCheck,
+} from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -18,8 +19,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
-import { beginOAuth } from "@/lib/api";
 import { useCloud } from "@/lib/cloud-context";
+import { customerAuthClient } from "@/lib/customer-auth-client";
 
 export function SignInView() {
   const {
@@ -30,8 +31,9 @@ export function SignInView() {
     pendingInviteCode,
     clearPendingInviteCode,
   } = useCloud();
-  const [orgToken, setOrgToken] = useState("");
   const [email, setEmail] = useState("");
+  const [orgToken, setOrgToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [magicEmail, setMagicEmail] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -39,11 +41,55 @@ export function SignInView() {
     e.preventDefault();
     setBusy(true);
     try {
-      await api("auth/magic", { email });
-      toast.success("Check your email for a sign-in link valid for 10 minutes.");
+      const res = await customerAuthClient.signIn.magicLink({
+        email: email.trim(),
+        callbackURL: window.location.origin + "/",
+      });
+      if (res.error) {
+        toast.error(res.error.message ?? "Failed to send sign-in link.");
+        return;
+      }
+      toast.success(
+        "Check your email for a sign-in link valid for 10 minutes.",
+      );
       setEmail("");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to send link");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onPasskeySignIn() {
+    setBusy(true);
+    try {
+      const res = await customerAuthClient.signIn.passkey();
+      if (res?.error) {
+        toast.error(res.error.message ?? "Passkey sign-in failed.");
+        return;
+      }
+      window.location.reload();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Passkey assertion cancelled.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onOAuth(provider: "github" | "google") {
+    setBusy(true);
+    try {
+      const res = await customerAuthClient.signIn.social({
+        provider,
+        callbackURL: window.location.origin + "/",
+      });
+      if (res?.error) {
+        toast.error(res.error.message ?? "OAuth failed.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "OAuth failed");
     } finally {
       setBusy(false);
     }
@@ -67,79 +113,43 @@ export function SignInView() {
     }
   }
 
-  async function onOAuth(provider: "github" | "google") {
-    try {
-      await beginOAuth(provider, { token: "" });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "OAuth failed");
-    }
-  }
-
   return (
     <div className="min-h-screen flex items-center justify-center p-6">
       <div className="w-full max-w-md space-y-6">
         <div className="flex flex-col items-center text-center gap-3">
-          <div className="flex size-12 items-center justify-center rounded-2xl border border-primary/25 bg-primary/10 shadow-lg shadow-primary/10">
+          <div className="flex size-12 items-center justify-center rounded-2xl bg-gradient-to-b from-primary/25 to-primary/10 border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_6px_20px_-4px_rgba(225,29,72,0.45)]">
             <img src="/favicon.svg" alt="Vein" className="size-7" />
           </div>
           <div>
             <h1 className="text-2xl font-semibold tracking-tight">
-              Vein <span className="text-muted-foreground font-normal">Cloud</span>
+              Vein{" "}
+              <span className="text-muted-foreground font-normal">Cloud</span>
             </h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              Sign in with an organization token, email link, or OAuth provider.
+              Sign in with a passkey, magic link, or connected provider.
             </p>
           </div>
         </div>
 
         <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <KeyRound className="size-4 text-primary" />
-              Organization Token
-            </CardTitle>
-            <CardDescription>
-              Connect directly using a workspace or scoped API token.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (orgToken.trim()) setCredentials(orgToken.trim());
-              }}
-              className="space-y-3"
+          <CardContent className="pt-6 space-y-5">
+            <Button
+              type="button"
+              className="w-full"
+              onClick={onPasskeySignIn}
+              disabled={busy}
             >
-              <div className="space-y-1.5">
-                <Label htmlFor="org-token">Token</Label>
-                <Input
-                  id="org-token"
-                  type="password"
-                  placeholder="Paste organization token"
-                  value={orgToken}
-                  onChange={(e) => setOrgToken(e.target.value)}
-                  required
-                />
-              </div>
-              <Button type="submit" className="w-full">
-                Connect
-              </Button>
-            </form>
-
-            <div className="relative flex items-center py-1">
-              <div className="flex-1 border-t border-border" />
-              <span className="px-3 text-[11px] uppercase tracking-wider text-muted-foreground">
-                or
-              </span>
-              <div className="flex-1 border-t border-border" />
-            </div>
+              <Fingerprint className="size-4" />
+              Sign in with Passkey
+            </Button>
 
             <form onSubmit={onMagicSubmit} className="space-y-3">
               <div className="space-y-1.5">
-                <Label htmlFor="magic-email">Email link</Label>
+                <Label htmlFor="magic-email">Email</Label>
                 <Input
                   id="magic-email"
                   type="email"
+                  autoComplete="email webauthn"
                   placeholder="you@company.com"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -161,28 +171,67 @@ export function SignInView() {
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => onOAuth("github")}
+                disabled={busy}
+                onClick={() => void onOAuth("github")}
               >
                 GitHub
               </Button>
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => onOAuth("google")}
+                disabled={busy}
+                onClick={() => void onOAuth("google")}
               >
                 Google
               </Button>
+            </div>
+
+            <div className="border-t border-border pt-3">
+              <button
+                type="button"
+                onClick={() => setShowToken((v) => !v)}
+                className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                {showToken ? (
+                  <ChevronDown className="size-3.5" />
+                ) : (
+                  <ChevronRight className="size-3.5" />
+                )}
+                <KeyRound className="size-3" />
+                Use an organization or scoped API token
+              </button>
+
+              {showToken && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (orgToken.trim()) setCredentials(orgToken.trim());
+                  }}
+                  className="mt-3 space-y-2.5"
+                >
+                  <Input
+                    type="password"
+                    placeholder="Paste organization token"
+                    value={orgToken}
+                    onChange={(e) => setOrgToken(e.target.value)}
+                    required
+                  />
+                  <Button type="submit" variant="outline" className="w-full">
+                    Connect with token
+                  </Button>
+                </form>
+              )}
             </div>
           </CardContent>
         </Card>
 
         <p className="text-center text-xs text-muted-foreground flex items-center justify-center gap-1.5">
           <ShieldCheck className="size-3.5 text-primary" />
-          Session credentials remain strictly in memory.
+          Protected by HttpOnly session cookies &amp; WebAuthn.
         </p>
       </div>
 
-      {/* Magic link completion dialog */}
+      {/* Legacy magic link completion dialog */}
       <Dialog
         open={Boolean(pendingMagicToken)}
         onOpenChange={(o) => !o && clearPendingMagicToken()}
@@ -227,11 +276,11 @@ export function SignInView() {
           <DialogHeader>
             <DialogTitle>Team invitation</DialogTitle>
             <DialogDescription>
-              Copy your invitation code. After signing in, open Join team from the
-              sidebar to accept it.
+              Copy your invitation code. After signing in, open Join team from
+              the sidebar to accept it.
             </DialogDescription>
           </DialogHeader>
-          <div className="rounded-lg border border-border bg-background p-3 font-mono text-xs break-all select-all">
+          <div className="surface-well rounded-lg p-3 font-mono text-xs break-all select-all">
             {pendingInviteCode}
           </div>
           <DialogFooter>

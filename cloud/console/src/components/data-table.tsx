@@ -1,10 +1,14 @@
-import { flexRender, type RowData, type SortingState } from "@tanstack/react-table";
 import {
-  getCoreRowModel,
-  getSortedRowModel,
-  useLegacyTable,
-  type LegacyColumnDef,
-} from "@tanstack/react-table/legacy";
+  createSortedRowModel,
+  flexRender,
+  rowSortingFeature,
+  sortFns,
+  tableFeatures,
+  useTable,
+  type ColumnDef,
+  type RowData,
+  type SortingState,
+} from "@tanstack/react-table";
 import { ArrowUpDown } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import {
@@ -17,7 +21,14 @@ import {
 } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 
-export type DataColumnDef<TData extends RowData> = LegacyColumnDef<
+const features = tableFeatures({
+  rowSortingFeature,
+  sortedRowModel: createSortedRowModel(),
+  sortFns,
+});
+
+export type DataColumnDef<TData extends RowData> = ColumnDef<
+  typeof features,
   TData,
   unknown
 >;
@@ -35,13 +46,12 @@ export function DataTable<TData extends RowData>({
 }) {
   const [sorting, setSorting] = useState<SortingState>([]);
 
-  const table = useLegacyTable<TData>({
+  const table = useTable<typeof features, TData>({
+    features,
     data,
     columns,
     state: { sorting },
     onSortingChange: setSorting,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
   });
 
   if (data.length === 0 && emptyState) {
@@ -89,7 +99,7 @@ export function DataTable<TData extends RowData>({
               onClick={onRowClick ? () => onRowClick(row.original) : undefined}
               className={cn(onRowClick && "cursor-pointer")}
             >
-              {row.getVisibleCells().map((cell) => (
+              {row.getAllCells().map((cell) => (
                 <TableCell key={cell.id}>
                   {flexRender(cell.column.columnDef.cell, cell.getContext())}
                 </TableCell>

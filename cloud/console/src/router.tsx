@@ -1,31 +1,38 @@
 import {
-  lazyRouteComponent,
-  useRouterState,
   createRootRoute,
   createRoute,
   createRouter,
+  lazyRouteComponent,
   Outlet,
+  useRouterState,
 } from "@tanstack/react-router";
 import { RotateCcw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { SignInView } from "@/components/sign-in";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useCloud } from "@/lib/cloud-context";
-import { EventsPage } from "@/pages/events";
-import { FunctionsPage } from "@/pages/functions";
-import { OverviewPage } from "@/pages/overview";
-import { QuickstartPage } from "@/pages/quickstart";
-import { RunsPage } from "@/pages/runs";
-import { SettingsPage } from "@/pages/settings";
+
+export interface RunsSearch {
+  status?: string;
+  fn?: string;
+  env?: string;
+  q?: string;
+  tab?: "all" | "dlq";
+}
 
 function RootLayout() {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { isAuthenticated, overviewLoading, overview } = useCloud();
-
-  const path = useRouterState({ select: (state) => state.location.pathname });
-  if (path === "/ops" || path === "/ops.html") return <Outlet />;
+  if (pathname === "/ops" || pathname === "/ops.html") {
+    return (
+      <Suspense fallback={null}>
+        <Outlet />
+      </Suspense>
+    );
+  }
 
   if (!isAuthenticated) {
     return <SignInView />;
@@ -41,7 +48,15 @@ function RootLayout() {
 
   return (
     <AppShell>
-      <Outlet />
+      <Suspense
+        fallback={
+          <div className="py-12 text-center text-xs text-muted-foreground">
+            Loading view…
+          </div>
+        }
+      >
+        <Outlet />
+      </Suspense>
     </AppShell>
   );
 }
@@ -78,7 +93,9 @@ function AlertRunDeepLink() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Run inspector</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Run inspector
+          </h1>
           <code className="text-xs text-muted-foreground">
             {tenantId} / {runId}
           </code>
@@ -96,7 +113,7 @@ function AlertRunDeepLink() {
           {loading ? (
             <p className="text-xs text-muted-foreground">Loading run…</p>
           ) : (
-            <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-4 text-xs">
+            <pre className="surface-well overflow-x-auto rounded-lg p-4 text-xs">
               {JSON.stringify(data, null, 2)}
             </pre>
           )}
@@ -110,58 +127,84 @@ const rootRoute = createRootRoute({
   component: RootLayout,
 });
 
+// All console routes code-split via lazyRouteComponent
 const overviewRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
-  component: OverviewPage,
+  component: lazyRouteComponent(() => import("@/pages/overview"), "OverviewPage"),
 });
 
 const runsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs",
-  component: () => <RunsPage />,
+  validateSearch: (search: Record<string, unknown>): RunsSearch => ({
+    status: typeof search.status === "string" ? search.status : undefined,
+    fn: typeof search.fn === "string" ? search.fn : undefined,
+    env: typeof search.env === "string" ? search.env : undefined,
+    q: typeof search.q === "string" ? search.q : undefined,
+    tab: search.tab === "dlq" ? "dlq" : undefined,
+  }),
+  component: lazyRouteComponent(() => import("@/pages/runs"), "RunsRoutePage"),
+});
+
+const runDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/runs/$runId",
+  component: lazyRouteComponent(
+    () => import("@/pages/runs"),
+    "RunDetailRoutePage",
+  ),
 });
 
 const eventsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/events",
-  component: EventsPage,
+  component: lazyRouteComponent(() => import("@/pages/events"), "EventsPage"),
 });
 
 const functionsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/functions",
-  component: FunctionsPage,
+  component: lazyRouteComponent(
+    () => import("@/pages/functions"),
+    "FunctionsPage",
+  ),
 });
 
 const dlqRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/dlq",
-  component: () => <RunsPage initialTab="dlq" />,
+  component: lazyRouteComponent(() => import("@/pages/runs"), "DlqRoutePage"),
 });
 
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
-  component: () => <SettingsPage initialTab="keys" />,
+  component: lazyRouteComponent(() => import("@/pages/settings"), "SettingsPage"),
 });
 
 const keysRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/keys",
-  component: () => <SettingsPage initialTab="keys" />,
+  component: lazyRouteComponent(() => import("@/pages/settings"), "SettingsPage"),
 });
 
 const billingRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/billing",
-  component: () => <SettingsPage initialTab="billing" />,
+  component: lazyRouteComponent(
+    () => import("@/pages/settings"),
+    "BillingSettingsPage",
+  ),
 });
 
 const quickstartRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/quickstart",
-  component: QuickstartPage,
+  component: lazyRouteComponent(
+    () => import("@/pages/quickstart"),
+    "QuickstartPage",
+  ),
 });
 
 const alertRunRoute = createRoute({
@@ -171,6 +214,7 @@ const alertRunRoute = createRoute({
 });
 
 const operations = lazyRouteComponent(() => import("@/pages/ops"));
+
 const routeTree = rootRoute.addChildren([
   createRoute({
     getParentRoute: () => rootRoute,
@@ -184,6 +228,7 @@ const routeTree = rootRoute.addChildren([
   }),
   overviewRoute,
   runsRoute,
+  runDetailRoute,
   eventsRoute,
   functionsRoute,
   dlqRoute,
