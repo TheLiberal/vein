@@ -32,7 +32,7 @@ export function isCloud(url: string) {
 
 function identity() {
   let token = process.env.VEIN_CLOUD_TOKEN;
-  let tenant = process.env.VEIN_TENANT_ID;
+  let tenant = process.env.VEIN_TENANT_ID ?? process.env.VEIN_CLOUD_TENANT_ID;
   if (token === undefined && tenant === undefined) {
     const fd = openSync(credentials(), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {

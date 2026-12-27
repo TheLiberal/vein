@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseAsset, installBinary } from "./binary.js";
 import { apiJson, listPage, queryString } from "./http.js";
+import { controlRequest, executeControl } from "./controls.js";
 import { functionPage, registry } from "./functions.js";
 import { runMcpStdioServer } from "./mcp.js";
 
@@ -115,6 +116,10 @@ function printHelp() {
     vein functions [--limit N] [--cursor OFFSET]        List functions, optionally paged
     vein runs [--status STATUS] [--fn ID]           List recent runs
     vein inspect <runId>                            Show full step trace for a run
+    vein pause <functionId> [--env ENV] [--url URL] [--json]   Hold dispatch
+    vein resume <functionId> [--env ENV] [--url URL] [--json]  Release held runs
+    vein rewind <runId> --step <stepId> [--env ENV] [--url URL] [--json]
+                                                    Re-execute from this step (effects may repeat)
     vein replay <runId | --failed [--fn ID]>        Replay a run or bulk-replay DLQ
     vein cancel <runId | --fn ID>                   Cancel a run or all runs of a fn
     vein events [--limit 25]                        List recent events
@@ -279,6 +284,23 @@ async function main() {
   }
   if (cmd === "inspect") {
     print(await apiJson(`${baseUrl}/v1/runs/${encodeURIComponent(positional())}`));
+    return;
+  }
+  if (cmd === "pause" || cmd === "resume" || cmd === "rewind") {
+    const id = positional();
+    const step = cmd === "rewind" && args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+    for (let i = step !== undefined ? 3 : 2; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--json" && i === args.lastIndexOf(arg)) continue;
+      if (arg === "--url" || arg === "--env" || (cmd === "rewind" && step === undefined && arg === "--step")) {
+        getFlag(args, arg);
+        i++;
+      } else throw Error(`Invalid argument for vein ${cmd}: ${arg}`);
+    }
+    const request = controlRequest(cmd, id, getFlag(args, "--env"), step ?? getFlag(args, "--step"));
+    const result = await executeControl(baseUrl, request);
+    if (args.includes("--json")) print(result);
+    else console.log(`${cmd === "rewind" ? "Requeued" : cmd === "pause" ? "Paused" : "Resumed"} ${id} in ${request.body.env}`);
     return;
   }
   if (cmd === "replay" || cmd === "cancel") {

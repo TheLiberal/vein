@@ -8,6 +8,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ajv } from "ajv";
 import { setTimeout as delay } from "node:timers/promises";
+import { controlRequest, executeControl } from "./controls.js";
 import { functionPage, noMatchingTrigger, registry } from "./functions.js";
 import { isCloud } from "./cloud.js";
 import { HttpError, adminHeaders, apiJson as requestJson, listPage, queryString } from "./http.js";
@@ -40,6 +41,12 @@ const guard = {
 };
 const timeout = { type: "integer", minimum: 1, maximum: 300000, default: 15000 };
 
+const controlFields = {
+  env: { type: "string", maxLength: 256, default: "prod" },
+  dryRun: { type: "boolean", description: "Preview the target locally without writing" },
+  confirm: guard.confirm,
+};
+const controlId = { type: "string", minLength: 1, maxLength: 256 };
 const TOOLS = [
   {
     name: "vein_status",
@@ -130,6 +137,24 @@ const TOOLS = [
       properties: {
         runId: { type: "string", description: "Run ID to inspect" },
       },
+    },
+  },
+  ...["pause", "resume"].map(action => ({
+    name: `vein_${action}_function`,
+    description: (action === "pause"
+      ? "Hold new and queued dispatch. In-flight work and timeouts continue."
+      : "Resume dispatch, including queued work.") + " Set dryRun:true to preview or confirm:true to execute.",
+    inputSchema: {
+      type: "object", required: ["functionId"],
+      properties: { functionId: controlId, ...controlFields },
+    },
+  })),
+  {
+    name: "vein_rewind_run",
+    description: "Requeue a terminal run from the selected memoized step (inclusive). External effects may repeat. Set dryRun:true to preview or confirm:true to execute.",
+    inputSchema: {
+      type: "object", required: ["runId", "stepId"],
+      properties: { runId: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,128}$" }, stepId: controlId, ...controlFields },
     },
   },
   {
@@ -297,7 +322,8 @@ function validateCall(name: string, args: Record<string, any>): string | undefin
     if (args.runId && ("env" in args || "confirm" in args || "dryRun" in args)) return "Single cancellation accepts only runId";
   }
   if (name === "vein_delete_env" && args.env === "prod") return "Cannot delete prod";
-  if (name === "vein_delete_env" || name === "vein_replay_failed" || name === "vein_cancel_function" ||
+  if (name === "vein_pause_function" || name === "vein_resume_function" || name === "vein_rewind_run" ||
+      name === "vein_delete_env" || name === "vein_replay_failed" || name === "vein_cancel_function" ||
       (name === "vein_cancel_run" && args.functionId)) {
     if ((args.dryRun === true) === (args.confirm === true)) return "Set dryRun: true to preview or confirm: true to execute";
   }
@@ -649,6 +675,19 @@ export async function handleMcpRequest(
         case "vein_inspect_run":
           result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
           break;
+        case "vein_pause_function":
+        case "vein_resume_function":
+        case "vein_rewind_run": {
+          const action = toolName === "vein_rewind_run" ? "rewind" : toolName === "vein_pause_function" ? "pause" : "resume";
+          let request;
+          try {
+            request = controlRequest(action, args.runId ?? args.functionId, args.env, args.stepId);
+          } catch (error) {
+            return { jsonrpc: "2.0", id, error: { code: -32602, message: String(error) } };
+          }
+          result = args.dryRun ? { dryRun: true, ...request } : await executeControl(api, request, signal);
+          break;
+        }
         case "vein_replay_run":
           result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}/replay`, {
             method: "POST",

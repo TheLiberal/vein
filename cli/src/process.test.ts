@@ -12,7 +12,7 @@ test("all HTTP commands send admin auth and exit nonzero on errors", async () =>
     return Response.json({ error: "denied" }, { status: 403 });
   } });
   try {
-    for (const command of ["status", "doctor", "sync http://localhost", "send test", "functions", "runs", "events", "inspect x", "cancel x", "cancel --fn x", "replay x", "replay --failed"]) {
+    for (const command of ["status", "doctor", "sync http://localhost", "send test", "functions", "runs", "events", "inspect x", "pause fn", "resume fn", "rewind run --step s", "cancel x", "cancel --fn x", "replay x", "replay --failed"]) {
       const proc = Bun.spawn([...cli, ...command.split(" ")], {
         env: { ...process.env, VEIN_ADMIN_TOKEN: "test", VEIN_BASE_URL: server.url.href },
         stdout: "pipe", stderr: "pipe",

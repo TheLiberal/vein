@@ -59,7 +59,8 @@ test("packaged start bypasses legacy cache and unversioned global engines", asyn
     });
     const log = await new Response(child.stderr).text();
     expect(await child.exited).toBe(1);
-    expect(log).toContain("/releases/download/v0.5.0/");
+    const { version } = JSON.parse(readFileSync(join(import.meta.dir, "../package.json"), "utf8"));
+    expect(log).toContain(`/releases/download/v${version}/`);
     expect(log).not.toContain("/v0.4.1/");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
