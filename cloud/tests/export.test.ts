@@ -239,3 +239,11 @@ test("dispatch controls require a live write grant for this tenant", async () =>
   for (const path of ["/v1/functions/resume", "/v1/runs/a/b/rewind", "/v1/runs/%2F/rewind"])
     expect((await send(request(path, "POST"))).status).toBe(403);
 });
+
+test("tenant read grants preserve filtered logs and encoded step paths", async () => {
+  for (const path of ["/v1/runs/r/logs?cursor=4&level=info", "/v1/runs/r/steps/a%2Fb", "/v1/runs/r?compact=true"]) {
+    expect(await (await send(request(path), { scope: "read" })).json()).toEqual({ path });
+    expect((await send(request(path, "GET", "wrong"))).ok).toBeFalse();
+    expect((await send(request(path, "POST"), { scope: "read" })).ok).toBeFalse();
+  }
+});

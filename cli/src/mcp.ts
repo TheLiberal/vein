@@ -3,6 +3,7 @@ import { diffRuns } from "./diff.js";
 // Gives AI coding agents (Claude Code, Cursor, Codex, Antigravity) native control over
 // durable runs, Dead-Letter Queue replays, event emission, app syncing, and live step traces.
 
+import { boundedText, inspect, logs, logPage, runPath } from "./inspection.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -136,12 +137,16 @@ const TOOLS = [
   },
   {
     name: "vein_inspect_run",
-    description: "Inspect a run's memoized trace, input, output, error and available step telemetry, lineage and failure-handler markers (extended fields absent in v0.4.2).",
+    description: "Inspect a run. Large traces automatically return summaries. Use summary with stepOffset, step with stepId, or logs with filters and nextCursor as cursor. Full results are capped at 24 KiB.",
     inputSchema: {
       type: "object",
       required: ["runId"],
       properties: {
         runId: { type: "string", description: "Run ID to inspect" },
+        view: { type: "string", enum: ["summary", "step", "logs", "full"] },
+        search: { type: "string" }, level: { type: "string", enum: ["debug", "info", "warn", "error"] },
+        cursor: page.cursor, limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+        compact: { type: "boolean" }, stepId: { type: "string" }, stepOffset: { type: "integer", minimum: 0 },
       },
     },
   },
@@ -615,10 +620,17 @@ export async function handleMcpRequest(
     }
     const invalid = validateCall(toolName, args);
     if (invalid) return { jsonrpc: "2.0", id, error: { code: -32602, message: invalid } };
+    if (toolName === "vein_inspect_run") {
+      if (args.view === "step" && !args.stepId)
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Step view requires stepId" } };
+      if (args.view === "logs" && snapshot)
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: "Log pages require a live engine" } };
+      if (args.view === "summary") args = { ...args, compact: true, stepId: undefined };
+    }
     try {
       let result: unknown;
       const offline = snapshot ? (await import("./snapshot.js")).inspectSnapshot(snapshot, args) : undefined;
-      if (offline && toolName !== "vein_diagnose_run") result = offline;
+      if (offline && toolName !== "vein_diagnose_run") result = toolName === "vein_inspect_run" && args.view !== "full" ? inspect(offline, args) : offline;
       else if (preview) result = { dryRun: true, tool: toolName, arguments: args };
       else switch (toolName) {
         case "vein_status":
@@ -682,7 +694,10 @@ export async function handleMcpRequest(
           result = await diffRuns(api, args.runA, args.runB, signal);
           break;
         case "vein_inspect_run":
-          result = await apiJson(`${api}/v1/runs/${encodeURIComponent(args.runId)}`);
+          if (args.view === "logs") result = logPage(await logs(api, args, signal));
+          else if (args.view === "full") result = await apiJson(api + runPath(args.runId));
+          else result = args.stepId ? await apiJson(api + runPath(args.runId, args.stepId))
+            : inspect(await apiJson(api + runPath(args.runId) + (args.compact || args.stepOffset ? "?compact=true" : "?compact=auto")), args);
           break;
         case "vein_pause_function":
         case "vein_resume_function":
@@ -781,7 +796,8 @@ export async function handleMcpRequest(
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text", text: ["vein_inspect_run", "vein_wait_for_run", "vein_trigger_and_wait", "vein_diagnose_run"].includes(toolName)
+            ? boundedText(result) : JSON.stringify(result, null, 2) }],
         },
       };
     } catch (err: any) {

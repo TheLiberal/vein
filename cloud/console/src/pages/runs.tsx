@@ -419,6 +419,114 @@ export function RunsPage({
   );
 }
 
+function RunLogs({
+  tenantId,
+  runId,
+  steps,
+}: {
+  tenantId: string;
+  runId: string;
+  steps: string[];
+}) {
+  const { tenantApi } = useCloud();
+  const [stepId, setStep] = useState("");
+  const [history, setHistory] = useState<string[]>([]);
+  const cursor = history.at(-1);
+  const query = useQuery({
+    queryKey: ["tenant-logs", tenantId, runId, stepId, cursor],
+    queryFn: () =>
+      tenantApi<{
+        logs: {
+          id: string;
+          ts: number;
+          level: string;
+          message: string;
+          stepId: string | null;
+          meta: unknown;
+        }[];
+        total: number;
+        truncated: boolean;
+        nextCursor: string | null;
+      }>(tenantId, `runs/${runId}/logs`, { stepId, cursor }),
+    retry: false,
+  });
+  const page = query.data;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Function logs</CardTitle>
+        <div className="flex items-center gap-2">
+          <Select
+            ariaLabel="Filter by step"
+            value={stepId}
+            onValueChange={(id) => {
+              setStep(id);
+              setHistory([]);
+            }}
+            options={[
+              { value: "", label: "All steps" },
+              ...steps.map((value) => ({ value, label: value })),
+            ]}
+          />
+          <Button variant="outline" size="sm" onClick={() => query.refetch()}>
+            Refresh
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {query.isLoading && <p>Loading logs…</p>}
+        {query.isError && <p role="alert">Couldn’t load logs.</p>}
+        {page?.truncated && (
+          <p>
+            Some logs were dropped because storage or capture limits were
+            reached.
+          </p>
+        )}
+        {page?.logs.length === 0 && <p>No logs for this selection.</p>}
+        {page?.logs.map((entry) => (
+          <div className="border-b pb-2 text-xs" key={entry.id}>
+            <div className="text-muted-foreground">
+              {formatDateTime(entry.ts)} · {entry.level} ·{" "}
+              {entry.stepId ?? "Function"}
+            </div>
+            <pre className="whitespace-pre-wrap break-all">{entry.message}</pre>
+            {entry.meta != null && (
+              <pre className="whitespace-pre-wrap break-all">
+                {JSON.stringify(entry.meta)}
+              </pre>
+            )}
+          </div>
+        ))}
+        {page && (
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!cursor}
+              onClick={() => setHistory(history.slice(0, -1))}
+            >
+              Previous
+            </Button>
+            <span className="text-xs">
+              Page {history.length + 1} · {page.total} entries
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!page.nextCursor}
+              onClick={() =>
+                page.nextCursor && setHistory([...history, page.nextCursor])
+              }
+            >
+              Next
+            </Button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function RunDetailView({
   tenantId,
   runId,
@@ -873,6 +981,7 @@ function RunDetailView({
           <TabsTrigger value="steps">
             Step outputs ({Object.keys(run.steps ?? {}).length})
           </TabsTrigger>
+          <TabsTrigger value="logs">Logs</TabsTrigger>
           <TabsTrigger value="output">Output</TabsTrigger>
           <TabsTrigger value="trigger">Trigger event</TabsTrigger>
         </TabsList>
@@ -950,6 +1059,10 @@ function RunDetailView({
               </CardContent>
             </Card>
           )}
+        </TabsContent>
+
+        <TabsContent value="logs">
+          <RunLogs key={runId} tenantId={tenantId} runId={runId} steps={Object.keys(run.steps ?? {})} />
         </TabsContent>
 
         <TabsContent value="output">

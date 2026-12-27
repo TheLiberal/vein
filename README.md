@@ -76,6 +76,8 @@ Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 23 tools 
 | Replay or cancel | `vein_replay_run`, `vein_replay_failed`, `vein_cancel_run`, `vein_cancel_function` |
 | Publish and manage environments | `vein_realtime_publish`, `vein_delete_env` |
 
+For long traces, start with `vein inspect RUN_ID --compact`. Use `vein inspect RUN_ID --step STEP_ID` for one payload or `vein logs RUN_ID --step STEP_ID --level warn` for one page of function logs. Follow a run with `vein tail --run RUN_ID`. Use `vein_inspect_run` with `view: "logs"` for filtered pages. MCP automatically summarizes large runs and returns continuation cursors for log pages. Logs are stored separately from encrypted payloads. Keep sensitive data out of logger calls.
+
 Read `vein://status`, `vein://functions` and `vein://runs/failed` for health, registered functions and recent failures.
 
 `vein://functions` shows 25 compact registrations. Continue with `vein_list_functions` using `compact: true` and the returned `nextCursor` as `cursor` (default limit 25, maximum 100). Omit `compact` for full registrations. Extended scheduling, step telemetry, lineage and failure-handler markers require engine support and are absent from v0.4.2 at `e1f831c`. Both event tools accept `env`. After delivery, `vein_trigger_and_wait` reports unmatched event names early. See the [CLI and MCP reference](docs-site/content/docs/cli-and-mcp.mdx).

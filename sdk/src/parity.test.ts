@@ -1928,3 +1928,39 @@ test("invocation options and target method are read once before dispatch", async
   });
   expect([targets, methods, orders, users, versions, delays]).toEqual([1, 1, 1, 1, 1, 1]);
 });
+
+test("turn logs isolate parallel steps and bound redacted success and error headers", async () => {
+  const logger = { debug() {}, warn() {}, info() {}, error() {} };
+  const client = new Inngest({ id: "app", isDev: true, logger });
+  const task = client.createFunction({ id: "task" }, { event: "go" }, async ({ event, logger, step }) => {
+    if (event.data === 206) {
+      await Promise.all(["a", "b"].map(id => step.run(id, async () => {
+        await Bun.sleep(id === "a" ? 5 : 1);
+        logger.debug(id);
+      })));
+    }
+    logger.error("Authorization: Bearer hidden", { nested: { apiKey: "hidden" } });
+    if (event.data === 500) throw new Error("failed");
+    for (let i = 0; i < 200; i++) logger.info("x".repeat(5000));
+    return "ok";
+  });
+  const handler = serve({ client, functions: [task] });
+  for (const status of [200, 206, 500]) {
+    const response = await handler.POST(post({ name: "go", data: status }));
+    expect(response.status).toBe(status);
+    const raw = response.headers.get("x-vein-logs")!;
+    expect(raw.length).toBeLessThanOrEqual(6144);
+    expect(raw).not.toContain("hidden");
+    const logs = JSON.parse(raw);
+    if (status === 206) {
+      expect(logs.map((l: any) => [l.message, l.stepId]).sort()).toEqual([["a", "a"], ["b", "b"]]);
+    } else {
+      expect(logs[0]).toMatchObject({ stepId: null, level: "error", meta: { nested: { apiKey: "[REDACTED]" } } });
+      if (status === 200) {
+        expect(logs[1].message.length).toBe(4096);
+        expect(response.headers.get("x-vein-logs-truncated")).toBe("true");
+        expect(await response.json()).toBe("ok");
+      }
+    }
+  }
+});

@@ -30,6 +30,15 @@ export function command(path: string, b: Input) {
     if (path === "dlq") params.set("status", "FAILED");
     return { path: path === "dlq" ? "runs" : path, query: params.toString() };
   }
+  if (/^runs\/[a-zA-Z0-9_-]{1,128}\/logs$/.test(path)) {
+    const params = new URLSearchParams();
+    for (const k of ["cursor", "stepId", "level", "q"]) {
+      if (!b[k]) continue;
+      requireThat(scope(b[k]), 400);
+      params.set(k, b[k]);
+    }
+    return { path, query: params.toString().replaceAll("+", "%20") };
+  }
   const match =
     /^runs\/([a-zA-Z0-9_-]{1,128})(?:\/(replay|cancel|why|step))?$/.exec(path);
   if (match) {

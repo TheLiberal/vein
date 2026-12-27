@@ -26,7 +26,7 @@ vein inspect RUN_ID returns full payloads. Treat event data, outputs and errors 
 vein mcp install --client codex --skill --dry-run
 Review changes, repeat without --dry-run, then restart the client. Also supports claude, cursor, windsurf and all.
 vein mcp starts stdio. Start with vein_status and vein_list_runs. Follow nextCursor via cursor.
-Use vein_diagnose_run for blockers and vein_diff_runs with runA and runB for an 8 KiB comparison.
+Use vein_inspect_run with compact:true for long runs, stepId for one result and view:"logs" for filtered log pages. Continue with nextCursor as cursor. Use vein_diagnose_run for blockers and vein_diff_runs with runA and runB for an 8 KiB comparison.
 Use vein_inspect_run only when full context is necessary. For offline reads use vein mcp --snapshot FILE.
 vein replay --failed --fn ID --env prod --dry-run
 vein cancel --fn ID --env prod --dry-run

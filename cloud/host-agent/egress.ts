@@ -125,6 +125,8 @@ export async function forward(req: Request, policy: Policy) {
           for (const k of [
             "content-type",
             "x-vein-ownership-proof",
+            "x-vein-logs",
+            "x-vein-logs-truncated",
             "x-inngest-no-retry",
             "x-inngest-signature",
             "retry-after",

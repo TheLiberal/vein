@@ -11,6 +11,7 @@ import {
 } from "./errors.js";
 import type { InngestFunction } from "./function.js";
 import { createStepTurn, validStepMap } from "./step.js";
+import { turnLogs } from "./logs.js";
 import { executeTurn, validEventBatch } from "./execution.js";
 import type { EventPayload, FunctionRunHookArgs } from "./types.js";
 
@@ -421,13 +422,15 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       maxAttempts,
     };
 
+    const logs = turnLogs();
     const { interrupt, result: resultBox } = await executeTurn(
-      fn, runCtx, memoizedSteps, stepTurn, [req], client.id, Boolean(alias)
+      fn, runCtx, memoizedSteps, stepTurn, [req], client.id, Boolean(alias), logs.capture
     );
     if (interrupt) {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         "X-Inngest-SDK": SDK_HEADER,
+        ...logs.headers(),
       };
       const delay = interrupt.retryAfter;
       if (delay) headers["Retry-After"] = delay;
@@ -449,6 +452,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         "X-Inngest-SDK": SDK_HEADER,
+        ...logs.headers(),
       };
       let status = 500;
       if (isTerminalError(err)) {
@@ -471,6 +475,7 @@ export function createServeHandler(opts: ServeHandlerOptions) {
       headers: {
         "Content-Type": "application/json",
         "X-Inngest-SDK": SDK_HEADER,
+        ...logs.headers(),
       },
     });
   }
