@@ -64,6 +64,17 @@ export function deserializeError(data: ErrorData & Record<string, unknown>, dept
   return err;
 }
 
+const BUILTIN_ERROR_NAMES = new Set([
+  "Error",
+  "EvalError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "TypeError",
+  "URIError",
+  "AggregateError",
+]);
+
 export class StepError extends Error {
   public readonly stepId?: string;
 
@@ -72,7 +83,7 @@ export class StepError extends Error {
   constructor(first: string, second?: string | ErrorData, cause?: unknown) {
     const data = typeof second === "object" && second ? deserializeError(second) : undefined;
     super(data?.message ?? first);
-    this.name = data ? (data.name || "Error") : "StepError";
+    this.name = data ? (BUILTIN_ERROR_NAMES.has(data.name) ? data.name : "Error") : "StepError";
     this.stepId = typeof second === "string" ? second : data ? first : undefined;
     if (data) this.stack = data.stack;
     this.cause = data ? data.cause : cause;

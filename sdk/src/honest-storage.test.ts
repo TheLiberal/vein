@@ -150,12 +150,16 @@ describe("SDK honest event acknowledgements (unit)", () => {
     expect(res.ids).toEqual(["held-1234"]);
   });
 
-  test("StepError preserves serialized error name and defaults to Error when omitted", () => {
+  test("StepError preserves built-in error names and normalizes custom names to Error", () => {
     const typed = new StepError("step-1", { name: "TypeError", message: "bad type" });
     expect(typed.name).toBe("TypeError");
     expect(typed.message).toBe("bad type");
 
-    const unnamed = new StepError("step-2", { message: "generic boom" });
+    const custom = new StepError("step-2", { name: "NonRetriableError", message: "stop" });
+    expect(custom.name).toBe("Error");
+    expect(custom.message).toBe("stop");
+
+    const unnamed = new StepError("step-3", { message: "generic boom" });
     expect(unnamed.name).toBe("Error");
     expect(unnamed.message).toBe("generic boom");
   });
