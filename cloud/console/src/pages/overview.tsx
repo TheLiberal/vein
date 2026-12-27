@@ -370,6 +370,7 @@ export function OverviewPage() {
                     stroke="#f43f5e"
                     strokeWidth={2}
                     fill="url(#veinHeroFill)"
+                    isAnimationActive={false}
                     dot={(props) => {
                       const isLast = props.index === balanceSeries.length - 1;
                       if (!isLast) return <g key={props.index} />;
