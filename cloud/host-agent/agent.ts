@@ -548,44 +548,65 @@ async function run(
     const available = () => runtime.active() && !cell.suspended;
     const backup = pending + ".pre-import";
     cell.importRuntime = {
-      path: pending+".upload",
-      async activate(){
-        if(transition || !available() || !cell.serving)throw Error("busy");
+      path: pending + ".upload",
+      async activate() {
+        if (transition || !available() || !cell.serving) throw Error("busy");
         cell.busy++;
-        try {await worker(file,"","activate",uid,available);}
-        finally {cell.busy--;}
+        try {
+          await worker(file, "", "activate", uid, available);
+        } finally {
+          cell.busy--;
+        }
       },
-      async install(source,replace){
-        if(transition || !available() || !cell.serving)throw Error("busy");
-        let ok=false;
-        const task=slotCopy(source,uid,async input=>{
-          await worker(file,input,"validate",uid,available);
-          const deadline=Date.now()+120000;
-          cell.parked=new Set();
-          let stopping=false;
+      async install(source, replace) {
+        if (transition || !available() || !cell.serving) throw Error("busy");
+        let ok = false;
+        const task = slotCopy(source, uid, async (input) => {
+          await worker(file, input, "validate", uid, available);
+          const deadline = Date.now() + 120000;
+          cell.parked = new Set();
+          let stopping = false;
           try {
             // Park new dispatch while existing Connect workers can still finish.
-            while(!(await drained(file,uid,cell.parked))){
-              if(!available() || Date.now()>deadline)throw Error("drain failed");
+            while (!(await drained(file, uid, cell.parked))) {
+              if (!available() || Date.now() > deadline)
+                throw Error("drain failed");
               await Bun.sleep(200);
             }
-            cell.serving=false;
-            while(cell.busy || measuring){
-              if(!available() || Date.now()>deadline)throw Error("busy");
+            cell.serving = false;
+            while (cell.busy || measuring) {
+              if (!available() || Date.now() > deadline) throw Error("busy");
               await Bun.sleep(100);
             }
-            stopping=true;
-            ok=await promote({...runtime,active:available,snapshot:()=>snapshot(file,backup,uid,3600000)},engine,replace,
-              mode=>mode==="rollback"?slotCopy(backup,uid,copy=>worker(file,copy,mode,uid,available)):worker(file,input,mode,uid,available));
-          } catch(error) {
-            if(stopping)failed=true;
+            stopping = true;
+            ok = await promote(
+              {
+                ...runtime,
+                active: available,
+                snapshot: () => snapshot(file, backup, uid, 3600000),
+              },
+              engine,
+              replace,
+              (mode) =>
+                mode === "rollback"
+                  ? slotCopy(backup, uid, (copy) =>
+                      worker(file, copy, mode, uid, available),
+                    )
+                  : worker(file, input, mode, uid, available),
+            );
+          } catch (error) {
+            if (stopping) failed = true;
             throw error;
           } finally {
-            cell.parked=undefined;
-            cell.serving=!failed && available();
+            cell.parked = undefined;
+            cell.serving = !failed && available();
           }
         });
-        transition=task.catch(()=>{}).finally(()=>{transition=undefined;});
+        transition = task
+          .catch(() => {})
+          .finally(() => {
+            transition = undefined;
+          });
         await task;
         return ok;
       },
@@ -1176,7 +1197,7 @@ if (import.meta.main && process.argv[2] === "stage") {
           req.headers.get("authorization") ?? "",
         )?.[1];
         if (!rawBearer) return new Response(null, { status: 401 });
-        const claims:{importPolicy?:ImportPolicy}={};
+        const claims: { importPolicy?: ImportPolicy } = {};
         const scope = await verifyManagementGrant(
           rawBearer,
           cell.id,
@@ -1185,9 +1206,13 @@ if (import.meta.main && process.argv[2] === "stage") {
           claims,
         );
         if (!scope) return new Response(null, { status: 403 });
-        if (subPath==="/v1/snapshot/status" && scope==="owner" && claims.importPolicy?.action==="status")
-          return importStatus(cell.id,claims.importPolicy.operation);
-        server.timeout(req, subPath==="/v1/snapshot/import"?60:0);
+        if (
+          subPath === "/v1/snapshot/status" &&
+          scope === "owner" &&
+          claims.importPolicy?.action === "status"
+        )
+          return importStatus(cell.id, claims.importPolicy.operation);
+        server.timeout(req, subPath === "/v1/snapshot/import" ? 60 : 0);
         const slot = cell.slot;
         const ip = "10.77." + slot + ".2";
         const generation = cell.generation;
@@ -1220,8 +1245,13 @@ if (import.meta.main && process.argv[2] === "stage") {
                   headers.set("X-Vein-Cell-Epoch", String(cell.epoch));
                   cell.busy++;
                   try {
-                    return await fetch("http://" + ip + ":8288" + targetPath, {...init,headers});
-                  } finally { cell.busy--; }
+                    return await fetch("http://" + ip + ":8288" + targetPath, {
+                      ...init,
+                      headers,
+                    });
+                  } finally {
+                    cell.busy--;
+                  }
                 },
               }
             : undefined,

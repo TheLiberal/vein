@@ -292,11 +292,18 @@ test("Ohio fallback journals before dispatch, stops on journal failure", async (
   }
 });
 
-test("clone reservations reuse a funded cell and enforce remaining capacity",async()=>{
+test("clone reservations reuse a funded cell and enforce remaining capacity", async () => {
   await s.db.query("insert into accounts values('imports',2900)");
-  const op=uuid();
-  const cell=await s.reserveImport("imports",op,"owner","iad");
-  expect(await s.reserveImport("imports",op,"owner","iad")).toBe(cell);
-  expect(await s.db.query("select kind from environments where cell=$1 and workspace=cell",[cell])).toEqual([{kind:"production"}]);
-  await expect(s.reserveImport("imports",uuid(),"owner","iad")).rejects.toMatchObject({status:402});
+  const op = uuid();
+  const cell = await s.reserveImport("imports", op, "owner", "iad");
+  expect(await s.reserveImport("imports", op, "owner", "iad")).toBe(cell);
+  expect(
+    await s.db.query(
+      "select kind from environments where cell=$1 and workspace=cell",
+      [cell],
+    ),
+  ).toEqual([{ kind: "production" }]);
+  await expect(
+    s.reserveImport("imports", uuid(), "owner", "iad"),
+  ).rejects.toMatchObject({ status: 402 });
 });

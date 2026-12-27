@@ -27,6 +27,15 @@ const mf = new Miniflare({
     if (new URL(req.url).pathname === "/management/authorize") {
       const body = await req.json();
       assert.equal(body.id, tenant);
+      if (body.importing) {
+        assert.equal(body.scope,"owner");
+        assert.equal(body.bytes,3);
+        assert.equal(body.operation,tenant);
+        assert.equal(body.replace,true);
+        if(body.action==="prepare")return Response.json({tenant,limit:500000000});
+        assert.equal(body.action,"import");
+        return Response.json({origin:"https://host.test",epoch,grant:"cell-owner"});
+      }
       if (body.token === readerKey) {
         assert.equal(body.scope, "read");
         if (body.inventory === "webhooks")
@@ -39,6 +48,12 @@ const mf = new Miniflare({
       return Response.json({ origin: "https://host.test", epoch, grant: "cell-write" });
     }
     if (new URL(req.url).pathname.startsWith("/manage/")) {
+      if(new URL(req.url).pathname.endsWith("/snapshot/import")){
+        assert.equal(req.headers.get("authorization"),"Bearer cell-owner");
+        assert.equal(req.headers.get("x-vein-sha256"),await digest("abc"));
+        assert.equal(await req.text(),"abc");
+        return Response.json({offset:3},{status:202});
+      }
       assert.equal(req.headers.get("authorization"), "Bearer cell-write");
       assert.equal(req.headers.get("x-vein-tenant-id"), tenant);
       assert.equal(req.headers.get("x-vein-cell-epoch"), String(epoch));
@@ -93,6 +108,13 @@ async function wait(count) {
   assert.equal(received.length, count);
 }
 try {
+  for(const action of ["prepare","import"]){
+    const req = await mf.dispatchFetch("https://api.vein.run/v1/snapshot/"+action+"?operation="+tenant+"&bytes=3&replace=true&offset=0",{
+      method:"POST",headers:{authorization:"Bearer owner","x-vein-tenant-id":tenant,"x-vein-sha256":await digest("abc")},
+      body:action==="import"?"abc":undefined,
+    });
+    assert.deepEqual(await req.json(),action==="import"?{offset:3}:{tenant,limit:500000000});
+  }
   const inventory = await mf.dispatchFetch("https://api.vein.run/v1/envs", {
     headers:{authorization:"Bearer " + readerKey},
   });

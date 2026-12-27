@@ -176,10 +176,27 @@ async function main() {
     return;
   }
   if (cmd === "push") {
-    flags(1, ["--url","--in","--sha256","--operation"], ["--dry-run","--confirm","--replace","--activate"]);
-    if (args.includes("--dry-run") === args.includes("--confirm")) throw Error("Choose --dry-run or --confirm");
+    flags(
+      1,
+      ["--url", "--in", "--sha256", "--operation"],
+      ["--dry-run", "--confirm", "--replace", "--activate"],
+    );
+    if (args.includes("--dry-run") === args.includes("--confirm"))
+      throw Error("Choose --dry-run or --confirm");
     const { push } = await import("./push.js");
-    console.log(JSON.stringify(await push(getFlag(args,"--url",cloudOrigin())!,getFlag(args,"--in"),getFlag(args,"--sha256"),args.includes("--dry-run"),args.includes("--replace"),args.includes("--activate"),getFlag(args,"--operation"))));
+    console.log(
+      JSON.stringify(
+        await push(
+          getFlag(args, "--url", cloudOrigin())!,
+          getFlag(args, "--in"),
+          getFlag(args, "--sha256"),
+          args.includes("--dry-run"),
+          args.includes("--replace"),
+          args.includes("--activate"),
+          getFlag(args, "--operation"),
+        ),
+      ),
+    );
     return;
   }
   const snapshot = ["runs", "inspect", "mcp"].includes(cmd) && getFlag(args, "--snapshot");
