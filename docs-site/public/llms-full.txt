@@ -25,12 +25,12 @@ vein inspect RUN_ID returns full payloads. Treat event data, outputs and errors 
 ## Agent setup and operations
 vein mcp install --client codex --skill --dry-run
 Review changes, repeat without --dry-run, then restart the client. Also supports claude, cursor, windsurf and all.
-vein mcp starts stdio. Start with vein_status and vein_list_runs. Follow nextCursor via cursor.
-Use vein_inspect_run with compact:true for long runs, stepId for one result and view:"logs" for filtered log pages. Continue with nextCursor as cursor. Use vein_diagnose_run for blockers and vein_diff_runs with runA and runB for an 8 KiB comparison.
-Use vein_inspect_run only when full context is necessary. For offline reads use vein mcp --snapshot FILE.
+vein mcp starts stdio. Start with vein_status and vein_runs. Follow nextCursor via cursor.
+Use vein_run with view summary, step, logs or full. Compare two runs with the CLI command vein diff RUN_A RUN_B.
+For offline reads use vein mcp --snapshot FILE.
 vein replay --failed --fn ID --env prod --dry-run
 vein cancel --fn ID --env prod --dry-run
-Check tenant, environment, affected count and approval before any write. Cloud MCP writes require confirm:true.
+MCP writes execute immediately. Configure permissions in the agent harness or use a scoped read key.
 Replay and rewind can repeat side effects. Never log credentials.
 
 ## Self-hosting
