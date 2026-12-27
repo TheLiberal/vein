@@ -43,7 +43,7 @@ export function createOpsAuth(cfg: OpsAuthConfig) {
     ssl: cfg.dev ? false : { rejectUnauthorized: true },
   });
 
-  const rpID = new URL(cfg.origin).hostname;
+  const rpID = cfg.dev ? "localhost" : new URL(cfg.origin).hostname;
   const allowlist = new Set(
     (cfg.allowlistEmails ?? (cfg.dev ? "admin@vein.run" : ""))
       .split(",")
@@ -58,7 +58,12 @@ export function createOpsAuth(cfg: OpsAuthConfig) {
     secret: cfg.secret,
     database: pool,
     trustedOrigins: cfg.dev
-      ? [cfg.origin, "http://127.0.0.1:4317", "http://localhost:5173"]
+      ? [
+          cfg.origin,
+          "http://localhost:4317",
+          "http://127.0.0.1:4317",
+          "http://localhost:5173",
+        ]
       : [cfg.origin],
     user: { modelName: "ops_user" },
     session: {
@@ -91,7 +96,7 @@ export function createOpsAuth(cfg: OpsAuthConfig) {
       passkey({
         rpID,
         rpName: "Vein Cloud Ops",
-        origin: cfg.origin,
+        origin: cfg.dev ? "http://localhost:4317" : cfg.origin,
         schema: {
           passkey: { modelName: "ops_passkey" },
         },

@@ -53,8 +53,15 @@ CREATE TABLE IF NOT EXISTS ops_two_factor (
   id text PRIMARY KEY,
   secret text NOT NULL,
   "backupCodes" text NOT NULL,
-  "userId" text NOT NULL REFERENCES ops_user(id) ON DELETE CASCADE
+  "userId" text NOT NULL REFERENCES ops_user(id) ON DELETE CASCADE,
+  verified boolean NOT NULL DEFAULT false,
+  "failedVerificationCount" integer NOT NULL DEFAULT 0,
+  "lockedUntil" timestamptz
 );
+
+ALTER TABLE ops_two_factor ADD COLUMN IF NOT EXISTS verified boolean NOT NULL DEFAULT false;
+ALTER TABLE ops_two_factor ADD COLUMN IF NOT EXISTS "failedVerificationCount" integer NOT NULL DEFAULT 0;
+ALTER TABLE ops_two_factor ADD COLUMN IF NOT EXISTS "lockedUntil" timestamptz;
 
 CREATE INDEX IF NOT EXISTS ops_two_factor_user_idx ON ops_two_factor("userId");
 

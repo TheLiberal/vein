@@ -770,10 +770,21 @@ Bun.serve({
   port: dev ? localPort : 8080,
   maxRequestBodySize: 262144,
   async fetch(req, server) {
-    const origin = dev ? localOrigin : "https://app.vein.run";
+    const reqOrigin = req.headers.get("origin");
+    const devHosts = new Set([localHost, `localhost:${localPort}`]);
+    const devOrigins = new Set([
+      localOrigin,
+      `http://localhost:${localPort}`,
+      "http://localhost:5173",
+    ]);
+    const origin = dev
+      ? reqOrigin && devOrigins.has(reqOrigin)
+        ? reqOrigin
+        : localOrigin
+      : "https://app.vein.run";
     if (
-      (dev && req.headers.get("host") !== localHost) ||
-      (req.headers.has("origin") && req.headers.get("origin") !== origin)
+      (dev && !devHosts.has(req.headers.get("host") ?? "")) ||
+      (reqOrigin && reqOrigin !== origin)
     )
       return new Response(null, { status: 403 });
     const res = await api(
