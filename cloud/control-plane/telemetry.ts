@@ -41,13 +41,7 @@ const messages = [
   "Stream closed",
 ] as const;
 export type Message = (typeof messages)[number];
-export type Entry = {
-  timestamp: number;
-  level: "info" | "warn" | "error";
-  component: "host-agent" | "engine" | "control-plane" | "quorum";
-  tenantId?: string;
-  message: Message;
-};
+export type Entry = Omit<LogLine, "host" | "message"> & { message: Message };
 export function clean(e: Entry): Entry {
   if (
     !Number.isSafeInteger(e.timestamp) ||
@@ -96,38 +90,9 @@ export class Ring {
   }
 }
 
-export type Runtime = {
-  tenantId: string;
-  epoch: number;
-  pid: number | null;
-  state: "serving" | "starting" | "sleeping" | "suspended" | "fenced";
-  dbBytes: number | null;
-  walBytes: number | null;
-  heartbeat: number;
-  replicating: boolean;
-  lastSnapshot: number | null;
-  lastReplica: number | null;
-  lagSeconds: number | null;
-};
-export type Telemetry = {
-  requests: number;
-  errors: number;
-  hostname: string;
-  region: string;
-  uptime: number;
-  load: number[];
-  cores: number;
-  rss: number;
-  heap: number;
-  free: number;
-  total: number;
-  diskFree: number | null;
-  diskTotal: number | null;
-  fds: number | null;
-  active: number;
-  cells: Runtime[];
-  logs: Entry[];
-};
+export type { Runtime } from "./ops-types";
+import type { Telemetry as WireTelemetry, LogLine } from "./ops-types";
+export type Telemetry = Omit<WireTelemetry, "logs"> & { logs: Entry[] };
 export class Counters {
   requests = 0;
   errors = 0;

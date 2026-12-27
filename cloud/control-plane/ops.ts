@@ -127,8 +127,13 @@ export class Ops {
     );
     this.logs.add("control-plane", "info", "Control started");
   }
+  async hasSession(bearer: string) {
+    if (!this.emails.size) return false;
+    const user = await this.config.auth.session(bearer).catch(() => null);
+    return !!user && this.emails.has(user.email.toLowerCase());
+  }
   async handle(req: Request) {
-    const { token, auth } = this.config;
+    const { token } = this.config;
     const deny = (status: number) =>
       new Response(null, { status, headers: { "cache-control": "no-store" } });
     const configured = token && /^\S{32,}$/.test(token);
@@ -138,9 +143,7 @@ export class Ops {
     )?.[1];
     if (!bearer) return deny(403);
     if (!configured || !equal(bearer, token)) {
-      if (!this.emails.size) return deny(403);
-      const user = await auth.session(bearer).catch(() => null);
-      if (!user || !this.emails.has(user.email.toLowerCase())) return deny(403);
+      if (!(await this.hasSession(bearer))) return deny(403);
     }
     if (req.method !== "GET") return deny(405);
     const url = new URL(req.url);

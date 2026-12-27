@@ -104,7 +104,15 @@ export async function cellToken(tenant: string, epoch: number, secret: string) {
   ).join("");
 }
 
+export type ImportPolicy = {
+  action: "import" | "activate" | "status";
+  operation: string;
+  limit: number;
+  bytes: number;
+  replace: boolean;
+};
 export type ManagementGrantPayload = {
+  importPolicy?: ImportPolicy;
   tenant: string;
   epoch: number;
   scope: "read" | "write" | "owner";
@@ -135,6 +143,7 @@ export async function verifyManagementGrant(
   tenant: string,
   epoch: number,
   adminSecret: string,
+  claims?: { importPolicy?: ImportPolicy },
 ): Promise<"read" | "write" | "owner" | null> {
   const [data, mac, extra] = token.split(".");
   if (!data || !mac || extra !== undefined || !/^[a-f0-9]{64}$/.test(mac))
@@ -159,5 +168,11 @@ export async function verifyManagementGrant(
     !(parsed.expires > Date.now() && parsed.expires <= Date.now() + 90000)
   )
     return null;
+  if (claims) claims.importPolicy = parsed.importPolicy;
   return parsed.scope;
+}
+
+// The edge and host must agree on which dispatch controls require write grants.
+export function dispatchControl(path: string) {
+  return /^\/v1\/(functions\/(pause|unpause)|runs\/[\w-]{1,128}\/rewind)$/.test(path);
 }

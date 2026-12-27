@@ -229,7 +229,7 @@ test("browser opens actual SDK events and steps, rejects a swapped identity and 
   const load = (path: string) => import(path);
   const { encryptionMiddleware } = await load("../../sdk/src/encryption.ts");
   const { importSecret, openPayload, sealPayload } = await load(
-    "../console/public/payload.js",
+    "../console/src/lib/payload.ts",
   );
   const key = "42".repeat(32),
     browser = await importSecret(key);

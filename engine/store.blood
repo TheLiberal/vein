@@ -1308,6 +1308,11 @@ pub fn Store.rollback_tx(mut s: Store) needs { std.sys.Fs } {
     s.rollback_if_in_tx()
 }
 
+pub fn Store.import_paused(mut s: Store) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_import_pause'", [])?
+    rows.rows.len() > 0u64
+}
+
 /// Read persisted split-brain fence state: `(fenced_epoch, observed_epoch)`.
 /// `fenced_epoch` is the highest local epoch that was itself fenced;
 /// `observed_epoch` is the highest epoch ever observed (active or from a peer/router).
@@ -3608,7 +3613,68 @@ pub fn Store.replay_run_with_event(mut s: Store, run_id: str, override_event_jso
     s.replay_outcome(run_id, override_event_json, ts_now)? is .Queued
 }
 
+// Use the console's hold tables so either interface can resume a paused function.
+// Install triggers on first use, leaving ordinary databases untouched.
+pub fn Store.set_paused(mut s: Store, env: str, fn_id: str, on: bool) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [txt(env), txt(fn_id)]
+    s.with_tx<i64>({ mut tx =>
+        let rows = tx.db.query_params(
+            "SELECT debounce_json, batch_events_json, EXISTS(SELECT 1 FROM runs WHERE env=?1 AND fn_id=?2 AND status IN ('BATCHING','DEBOUNCING')) FROM functions WHERE env=?1 AND id=?2",
+            p.view_of(),
+        )?
+        if rows.rows.len() == 0 {
+            0
+        } else if on && (!cell_str(rows, 0, 0).is_empty() || !cell_str(rows, 0, 1).is_empty() || cell_i64(rows, 0, 2) != 0) {
+            2
+        } else {
+            let _ = tx.db.exec(r#"
+CREATE TABLE IF NOT EXISTS cloud_paused(env TEXT,fn_id TEXT,PRIMARY KEY(env,fn_id));
+CREATE TABLE IF NOT EXISTS cloud_due(id TEXT PRIMARY KEY,due INTEGER);
+CREATE TRIGGER IF NOT EXISTS cloud_forget AFTER DELETE ON runs BEGIN DELETE FROM cloud_due WHERE id=old.id; END;
+CREATE TRIGGER IF NOT EXISTS cloud_unpause AFTER DELETE ON functions BEGIN DELETE FROM cloud_paused WHERE fn_id=old.id AND env=old.env; END;
+CREATE TRIGGER IF NOT EXISTS cloud_group_guard BEFORE INSERT ON functions
+ WHEN (new.debounce_json<>'' OR new.batch_events_json<>'') AND EXISTS
+ (SELECT 1 FROM cloud_paused WHERE env=new.env AND fn_id=new.id)
+ BEGIN SELECT raise(abort,'Resume dispatch before enabling grouping'); END;
+CREATE TRIGGER IF NOT EXISTS cloud_hold_insert AFTER INSERT ON runs
+ WHEN new.status IN ('QUEUED','SLEEPING','BATCHING','DEBOUNCING') AND new.run_after_ms<>8640000000000000
+ AND EXISTS(SELECT 1 FROM cloud_paused WHERE env=new.env AND fn_id=new.fn_id)
+ BEGIN
+ DELETE FROM cloud_due WHERE id=new.id;
+ INSERT INTO cloud_due VALUES(new.id,new.run_after_ms);
+ UPDATE runs SET run_after_ms=8640000000000000 WHERE id=new.id;
+ END;
+CREATE TRIGGER IF NOT EXISTS cloud_hold_update AFTER UPDATE OF status,run_after_ms ON runs
+ WHEN new.status IN ('QUEUED','SLEEPING','BATCHING','DEBOUNCING') AND new.run_after_ms<>8640000000000000
+ AND EXISTS(SELECT 1 FROM cloud_paused WHERE env=new.env AND fn_id=new.fn_id)
+ BEGIN
+ DELETE FROM cloud_due WHERE id=new.id;
+ INSERT INTO cloud_due VALUES(new.id,new.run_after_ms);
+ UPDATE runs SET run_after_ms=8640000000000000 WHERE id=new.id;
+ END;
+ "#)?
+            if on {
+                let _ = tx.db.exec_params("INSERT OR IGNORE INTO cloud_paused VALUES(?,?)", p.view_of())?
+                let _ = tx.db.exec_params("UPDATE runs SET run_after_ms=run_after_ms WHERE env=? AND fn_id=? AND status IN ('QUEUED','SLEEPING','BATCHING','DEBOUNCING')", p.view_of())?
+            } else {
+                let _ = tx.db.exec_params("DELETE FROM cloud_paused WHERE env=? AND fn_id=?", p.view_of())?
+                let _ = tx.db.exec_params("UPDATE runs SET run_after_ms=(SELECT due FROM cloud_due WHERE id=runs.id) WHERE env=? AND fn_id=? AND run_after_ms=8640000000000000 AND id IN (SELECT id FROM cloud_due)", p.view_of())?
+                let _ = tx.db.exec_params("DELETE FROM cloud_due WHERE id IN (SELECT id FROM runs WHERE env=? AND fn_id=?)", p.view_of())?
+            }
+            1
+        }
+    })?
+}
+
 pub fn Store.replay_outcome(mut s: Store, run_id: str, override_event_json: str, ts_now: i64) -> ReplayResult
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    s.replay_from(run_id, override_event_json, ts_now, "", "")?
+}
+
+pub fn Store.replay_from(mut s: Store, run_id: str, override_event_json: str, ts_now: i64, env: str, step: str) -> ReplayResult
     needs { std.sys.Fs } fails { bsqlite.Error }
 {
     let _ = s.db.exec("BEGIN IMMEDIATE")?
@@ -3627,6 +3693,23 @@ pub fn Store.replay_outcome(mut s: Store, run_id: str, override_event_json: str,
         let _ = s.db.exec("COMMIT")?
         committed = true
         return .Missing
+    }
+    let memo = "{}"
+    if !step.is_empty() {
+        // Preserve the serialized completion order and integer precision. The
+        // selected step itself must be absent when the handler runs again.
+        let scope: Vec<bsqlite.OwnedVal> = [txt(run_id.clone()), txt(env), txt(step)]
+        let prefix = s.db.query_params(r#"
+SELECT '{' || coalesce((SELECT group_concat(json_quote(key)||':'||value, ',')
+ FROM (SELECT key,value FROM json_each(r.steps_json) WHERE id < target.id ORDER BY id)), '') || '}'
+FROM runs r JOIN functions f ON f.env=r.env AND f.id=r.fn_id, json_each(r.steps_json) target
+WHERE r.id=?1 AND r.env=?2 AND target.key=?3 AND r.status IN ('COMPLETED','FAILED','CANCELLED')
+ AND r.legacy_step_ids=0 AND r.origin_parent_id='' AND r.parent_run_id='' AND r.is_failure_run=0
+ AND r.batch_count=1 AND NOT EXISTS(SELECT 1 FROM runs WHERE parent_run_id=r.id)
+ AND NOT EXISTS(SELECT 1 FROM event_waiters WHERE run_id=r.id)
+"#, scope.view_of())?
+        if prefix.rows.len() != 1 { return .Missing }
+        memo = cell_str(prefix, 0, 0)
     }
     let conc_json = cell_str(frs, 0, 0)
     let edited = !override_event_json.is_empty()
@@ -3660,10 +3743,11 @@ pub fn Store.replay_outcome(mut s: Store, run_id: str, override_event_json: str,
         txt(next_conc_key),
         txt(next_singleton),
         num(ts_now),
+        txt(memo),
         txt(run_id.clone()),
     ]
     let updated = s.db.exec_params(
-        "UPDATE runs SET event_json = CASE WHEN ? THEN ? ELSE event_json END, events_json = CASE WHEN ? THEN ? ELSE events_json END, throttle_deferred=0, throttle_key=?, concurrency_key = ?, singleton_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = '{}', step_telemetry = '', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, waiting_child_id = '', claimed_at_ms = 0, claim_gen = claim_gen + 1, reclaimed = 1, ended_at_ms = 0, legacy_step_ids = 0, replay_count = replay_count + 1 WHERE id = ?",
+        "UPDATE runs SET event_json = CASE WHEN ? THEN ? ELSE event_json END, events_json = CASE WHEN ? THEN ? ELSE events_json END, throttle_deferred=0, throttle_key=?, concurrency_key = ?, singleton_key = ?, status = 'QUEUED', attempt = 0, run_after_ms = ?, steps_json = ?, step_telemetry = '', output_json = 'null', error_json = '', start_timeout_at_ms = 0, started_at_ms = 0, waiting_child_id = '', claimed_at_ms = 0, claim_gen = claim_gen + 1, reclaimed = 1, ended_at_ms = 0, legacy_step_ids = 0, replay_count = replay_count + 1 WHERE id = ?",
         p.view_of(),
     )?
     let _ = s.db.exec("COMMIT")?
@@ -4172,7 +4256,14 @@ pub fn Store.list_functions_json(mut s: Store) -> str
     fails { bsqlite.Error }
 {
     let ep: Vec<bsqlite.OwnedVal> = []
-    let rs = s.db.query_params("SELECT id, app_id, name, app_url, triggers_json, retries, concurrency_json, debounce_json, updated_at_ms, env, config_json, has_on_failure FROM functions ORDER BY id ASC, env ASC", ep.view_of())?
+    // Pause tables are installed lazily. Count active work via idx_runs_fn_status,
+    // independent of the inspector's search filters and page boundary.
+    let holds = s.db.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_paused'", ep.view_of())?
+    let paused = if s.import_paused()? { "1" } else if holds.rows.len() == 0 { "0" } else { "EXISTS(SELECT 1 FROM cloud_paused WHERE env=f.env AND fn_id=f.id)" }
+    let rs = s.db.query_params(
+        "SELECT id, app_id, name, app_url, triggers_json, retries, concurrency_json, debounce_json, updated_at_ms, env, config_json, has_on_failure, $paused, (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status='QUEUED'), (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status='RUNNING'), (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status IN ('SLEEPING','WAITING','BATCHING','DEBOUNCING')) FROM functions f ORDER BY id ASC, env ASC",
+        ep.view_of(),
+    )?
     let out = std.bytes.Bytes.new()
     out.push_str("{\"data\":[")
     for i in 0..rs.rows.len() {
@@ -4182,6 +4273,7 @@ pub fn Store.list_functions_json(mut s: Store) -> str
         let dj = cell_str(rs, i, 7)
         let dj_out = if dj.is_empty() { "null" } else { dj }
         out.push_str("{\"id\":${json_quote(cell_str(rs, i, 0))},\"appId\":${json_quote(cell_str(rs, i, 1))},\"name\":${json_quote(cell_str(rs, i, 2))},\"url\":${json_quote(cell_str(rs, i, 3))},\"triggers\":$tj,\"retries\":${cell_i64(rs, i, 5)},\"concurrency\":$cj,\"debounce\":$dj_out,\"updatedAtMs\":${cell_i64(rs, i, 8)},\"env\":${json_quote(cell_str(rs, i, 9))},\"hasOnFailure\":${cell_i64(rs, i, 11) != 0}")
+        out.push_str(",\"paused\":${cell_i64(rs, i, 12) != 0},\"queued\":${cell_i64(rs, i, 13)},\"running\":${cell_i64(rs, i, 14)},\"waiting\":${cell_i64(rs, i, 15)}")
         let cfg = std.json.decode<std.json.Value>(cell_str(rs, i, 10)) ?? std.json.Value.Null
         for field in ["throttle", "rateLimit", "batchEvents", "singleton", "idempotency", "priority", "timeouts", "cancelOn"] {
             let key = if field == "cancelOn" { "cancel" } else { field }
@@ -4265,7 +4357,7 @@ pub fn Store.list_runs_json(mut s: Store, limit: i64, cursor: i64, status: str, 
     let payload = if compact { "NULL, NULL" } else { "output_json, error_json" }
     let trace = if compact { "NULL" } else { "steps_json" }
     let columns = "r.id, env, fn_id, r.event_id, status, attempt, max_attempts, run_after_ms, r.rowid AS seq, $payload, created_at_ms, started_at_ms, ended_at_ms, $trace, $RUN_TRACE"
-    let filters = "r.rowid < ?1 AND (?2 = '' OR status = ?2) AND instr(fn_id, ?3) > 0 AND (?5 = '' OR env = ?5) AND (?6 = '' OR instr(lower(fn_id),lower(?6)) OR instr(lower(event_json),lower(?6)) OR instr(lower(output_json),lower(?6)) OR instr(lower(error_json),lower(?6)))"
+    let filters = "r.rowid < ?1 AND (?2 = '' OR status = ?2) AND instr(fn_id, ?3) > 0 AND (?5 = '' OR env = ?5) AND (?6 = '' OR r.id = ?6 OR instr(lower(fn_id),lower(?6)) OR instr(lower(event_json),lower(?6)) OR instr(lower(output_json),lower(?6)) OR instr(lower(error_json),lower(?6)))"
     // Drive the lookup from the matching event, avoiding a history scan
     // under the store lock on every trigger-and-wait poll.
     let sql = if event_id.is_empty() {

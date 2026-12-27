@@ -28,7 +28,7 @@ Set `"inngest": "file:./vein-dev-sdk-0.4.2.tgz"` in the app's dependencies, rein
 
 ## Step 2: Run the Vein Blood Engine
 
-Build the [repository CLI](../README.md#quick-start-zero-blood-install-required) for automatic engine downloads and all 19 MCP tools. For production, [build the native engine](HOSTING.md#building-the-container) first. Run the following from the Vein checkout.
+Build the [repository CLI](../README.md#quick-start-zero-blood-install-required) for automatic engine downloads and all 23 MCP tools. For production, [build the native engine](HOSTING.md#building-the-container) first. Run the following from the Vein checkout.
 
 ```bash
 # Local development (replaces `inngest-cli dev` & Docker)

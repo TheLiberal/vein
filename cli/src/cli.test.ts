@@ -40,7 +40,7 @@ describe("Vein MCP Server", () => {
     expect(init?.result.serverInfo.name).toBe("vein-mcp");
 
     const tools = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" }, URL);
-    expect(tools?.result.tools.length).toBe(19);
+    expect(tools?.result.tools.length).toBe(23);
 
     const metrics = await handleMcpRequest(
       { jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "vein_metrics", arguments: {} } },
@@ -89,6 +89,14 @@ async function result(name: string, args: unknown, url = URL) {
 
 test("schema and confirmation failures are invalid params before any HTTP request", async () => {
   for (const [name, args] of [
+    ["pause_function", { functionId: "x" }],
+    ["pause_function", { functionId: " x", confirm: true }],
+    ["resume_function", { functionId: "x", confirm: true, dryRun: true }],
+    ["resume_function", { functionId: "x", env: "dev", extra: true, confirm: true }],
+    ["rewind_run", { runId: "x", confirm: true }],
+    ["rewind_run", { runId: "../run", stepId: "x", confirm: true }],
+    ["rewind_run", { runId: "run", stepId: " ", dryRun: true }],
+    ["rewind_run", { runId: "run", stepId: "s", confirm: "true" }],
     ["replay_failed", { functionId: 123, confirm: true }],
     ["replay_failed", { functionID: "typo", confirm: true }],
     ["replay_failed", { functionId: " ", confirm: true }],
@@ -839,4 +847,61 @@ test("registry reads follow opaque engine cursors and reject incomplete or cycli
       }
     }
   } finally { server.stop(true); }
+});
+
+test("CLI and MCP share durable pause, inclusive rewind and resume on a live engine", async () => {
+  const db = new Database(join(tempDir, "mcp.db"));
+  const invoke = async (...args: string[]) => {
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), ...args, "--url", URL, "--json"],
+      { stdout: "pipe", stderr: "pipe" });
+    const output = await new Response(child.stdout).text();
+    expect(await new Response(child.stderr).text()).toBe("");
+    expect(await child.exited).toBe(0);
+    return JSON.parse(output);
+  };
+  const scope = { env: "dev", functionId: "hold" };
+  const rewind = { env: "dev", runId: "terminal", stepId: "chosen", confirm: true };
+  const row = (id: string) => db.query("SELECT run_after_ms,steps_json,status FROM runs WHERE id=?").get(id) as any;
+  const seed = (id: string, status = "QUEUED", env = "dev") =>
+    db.run("INSERT INTO runs(id,env,fn_id,app_url,event_id,event_json,events_json,status,run_after_ms,created_at_ms,steps_json) VALUES(?,?,'hold','connect://',?,'{}','[]',?,123,1,?)",
+      [id, env, id, status, '{"z":{"data":9007199254740993},"chosen":{"data":2},"a":{"data":3}}']);
+  try {
+    db.exec("PRAGMA busy_timeout=2000");
+    db.run("INSERT INTO functions(env,id,app_id,slug,name,app_url,updated_at_ms) VALUES('dev','hold','app','hold','hold','connect://',1)");
+    for (const [path, body] of [
+      ["functions/pause", { functionId: "hold" }],
+      ["functions/unpause", { ...scope, extra: true }],
+      ["runs/terminal/rewind", { env: "dev", stepId: "" }],
+    ] as const) {
+      expect((await fetch(URL + "/v1/" + path, { method: "POST", body: JSON.stringify(body) })).status).toBe(400);
+    }
+    db.run("UPDATE functions SET debounce_json='{}' WHERE id='hold'");
+    expect((await call("vein_pause_function", { ...scope, confirm: true }))?.result.isError).toBeTrue();
+    db.run("UPDATE functions SET debounce_json='' WHERE id='hold'");
+    seed("before");
+    seed("terminal", "COMPLETED");
+    seed("other", "QUEUED", "prod");
+    expect(await result("vein_pause_function", { ...scope, dryRun: true })).toMatchObject({ dryRun: true });
+    expect(row("before").run_after_ms).toBe(123);
+    expect(await invoke("pause", "hold", "--env", "dev")).toEqual({ paused: true });
+    seed("after");
+    expect(await result("vein_pause_function", { ...scope, confirm: true })).toEqual({ paused: true });
+    expect(row("before").run_after_ms).toBeGreaterThan(Date.now());
+    expect(row("after").run_after_ms).toBe(row("before").run_after_ms);
+    expect(row("other").run_after_ms).toBe(123);
+    for (const invalid of [{ env: "prod" }, { stepId: "absent" }, { runId: "before" }])
+      expect((await call("vein_rewind_run", { ...rewind, ...invalid }))?.result.isError).toBeTrue();
+    expect(row("terminal").status).toBe("COMPLETED");
+    expect(await result("vein_rewind_run", rewind)).toEqual({ status: "rewound" });
+    expect(row("terminal")).toEqual({ status: "QUEUED", steps_json: '{"z":{"data":9007199254740993}}', run_after_ms: row("before").run_after_ms });
+    expect(await result("vein_resume_function", { ...scope, confirm: true })).toEqual({ paused: false });
+    expect(row("before").run_after_ms).toBe(123);
+    expect(row("after").run_after_ms).toBe(123);
+    expect(row("terminal").run_after_ms).toBeLessThanOrEqual(Date.now());
+    seed("failed", "FAILED");
+    expect(await invoke("rewind", "failed", "--step", "z", "--env", "dev")).toEqual({ status: "rewound" });
+    expect(row("failed").steps_json).toBe("{}");
+    expect(await result("vein_pause_function", { ...scope, confirm: true })).toEqual({ paused: true });
+    expect(await invoke("resume", "hold", "--env", "dev")).toEqual({ paused: false });
+  } finally { db.close(); }
 });

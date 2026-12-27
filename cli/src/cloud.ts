@@ -31,8 +31,14 @@ export function isCloud(url: string) {
 }
 
 function identity() {
+  const key = process.env.VEIN_API_KEY;
+  if (key !== undefined) {
+    const match = /^vein_(?:ro|rw)_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})_[\w-]{43}$/.exec(key);
+    if (!match) throw Error("Invalid VEIN_API_KEY");
+    return { token: key, tenant: match[1], origin: cloudOrigin() };
+  }
   let token = process.env.VEIN_CLOUD_TOKEN;
-  let tenant = process.env.VEIN_TENANT_ID;
+  let tenant = process.env.VEIN_TENANT_ID ?? process.env.VEIN_CLOUD_TENANT_ID;
   if (token === undefined && tenant === undefined) {
     const fd = openSync(credentials(), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -73,7 +79,7 @@ export function cloudHeaders() {
 }
 
 export async function login(url: string) {
-  if (!isCloud(url) || !process.env.VEIN_CLOUD_TOKEN)
+  if (!isCloud(url) || (!process.env.VEIN_CLOUD_TOKEN && !process.env.VEIN_API_KEY))
     throw Error("Set VEIN_CLOUD_TOKEN and VEIN_TENANT_ID for Cloud login");
   const data = identity();
   const file = credentials();

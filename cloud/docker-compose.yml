@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: vein-cloud-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vein
+      POSTGRES_PASSWORD: vein
+      POSTGRES_DB: vein_cloud
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - vein-cloud-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vein -d vein_cloud"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  vein-cloud-pg:
