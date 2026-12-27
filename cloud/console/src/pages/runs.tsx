@@ -203,7 +203,7 @@ export function RunsPage({ initialRunId }: { initialRunId?: string }) {
     return (
       <Card className="border-dashed">
         <CardContent className="py-12 text-center text-sm text-muted-foreground">
-          Create a tenant in Overview first.
+          Create an app in Overview first.
         </CardContent>
       </Card>
     );
@@ -349,7 +349,7 @@ function RunDetailView({
   onBack: () => void;
   onSelectRun: (id: string) => void;
 }) {
-  const { tenantApi, payloadKey } = useCloud();
+  const { tenantApi, payloadKey, setDecryptDialogOpen } = useCloud();
   const queryClient = useQueryClient();
   const [replayOpen, setReplayOpen] = useState(false);
   const [diagnosis, setDiagnosis] = useState<WaitDiagnosis | null>(null);
@@ -395,7 +395,7 @@ function RunDetailView({
           if (nestedEnc && dataObj) {
             if (!payloadKey) {
               next[key] = {
-                error: "Encrypted · unlock with the SDK key in the sidebar",
+                error: "Encrypted payload",
                 encrypted: true,
               };
             } else {
@@ -409,7 +409,7 @@ function RunDetailView({
           } else if (directEnc) {
             if (!payloadKey) {
               next[key] = {
-                error: "Encrypted · unlock with the SDK key in the sidebar",
+                error: "Encrypted payload",
                 encrypted: true,
               };
             } else {
@@ -823,7 +823,18 @@ function RunDetailView({
                   </CardHeader>
                   <CardContent>
                     {dec?.error ? (
-                      <p className="text-xs text-amber-300">{dec.error}</p>
+                      <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
+                        <span>{dec.error}</span>
+                        {dec.encrypted && !payloadKey && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => setDecryptDialogOpen(true)}
+                          >
+                            Unlock payload
+                          </Button>
+                        )}
+                      </div>
                     ) : (
                       <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
                         {JSON.stringify(dec?.value ?? s.error ?? s.data, null, 2)}

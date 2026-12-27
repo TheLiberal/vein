@@ -2,7 +2,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun control-plane/server.ts --local",
+    "db:up": "docker compose up -d",
+    "dev": "LOCAL_DATABASE_URL=postgres://vein:vein@127.0.0.1:5434/vein_cloud bun control-plane/server.ts --local",
+    "dev:memory": "bun control-plane/server.ts --local",
     "dev:console": "bun run --cwd console dev",
     "build:console": "bun run --cwd console build",
     "check": "tsc --noEmit",

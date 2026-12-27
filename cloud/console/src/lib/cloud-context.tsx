@@ -49,6 +49,8 @@ interface CloudContextValue {
   payloadKey: CryptoKey | null;
   unlockPayloadKey: (rawKey: string) => Promise<void>;
   forgetPayloadKey: () => void;
+  decryptDialogOpen: boolean;
+  setDecryptDialogOpen: (open: boolean) => void;
   // Pending auth callback flows (magic link / invite)
   pendingMagicToken: string | null;
   clearPendingMagicToken: () => void;
@@ -66,6 +68,7 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     string | undefined
   >(undefined);
   const [payloadKey, setPayloadKey] = useState<CryptoKey | null>(null);
+  const [decryptDialogOpen, setDecryptDialogOpen] = useState(false);
   const [pendingMagicToken, setPendingMagicToken] = useState<string | null>(
     null,
   );
@@ -235,6 +238,8 @@ export function CloudProvider({ children }: { children: ReactNode }) {
     payloadKey,
     unlockPayloadKey,
     forgetPayloadKey,
+    decryptDialogOpen,
+    setDecryptDialogOpen,
     pendingMagicToken,
     clearPendingMagicToken: () => setPendingMagicToken(null),
     pendingInviteCode,
