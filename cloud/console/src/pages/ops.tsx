@@ -1,9 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
 import {
   Activity,
   AlertTriangle,
-  ArrowLeft,
   ChevronRight,
   Database,
   Fingerprint,
@@ -146,39 +144,26 @@ export default function Operations() {
       {/* Sticky tactile header */}
       <header className="sticky top-0 z-30 border-b border-border/80 bg-background/85 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-[1520px] items-center justify-between gap-4 px-4 sm:px-8">
-          <div className="flex items-center gap-3">
-            <Link to="/" className="flex items-center gap-2.5 group">
-              <div className="flex size-8 items-center justify-center rounded-lg bg-gradient-to-b from-primary/25 to-primary/10 border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_2px_8px_-2px_rgba(225,29,72,0.4)]">
-                <img src="/favicon.svg" alt="" className="size-4.5" />
-              </div>
-              <span className="text-sm font-semibold tracking-tight text-foreground">
-                Vein{" "}
-                <span className="font-normal text-muted-foreground">Cloud</span>
-              </span>
-            </Link>
-            <Badge variant="default" className="font-mono text-[10px]">
-              Internal operations
-            </Badge>
+          <div className="flex items-center gap-2.5">
+            <div className="flex size-8 items-center justify-center rounded-lg bg-gradient-to-b from-primary/25 to-primary/10 border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_2px_8px_-2px_rgba(225,29,72,0.4)]">
+              <img src="/favicon.svg" alt="" className="size-4.5" />
+            </div>
+            <span className="text-sm font-semibold tracking-tight text-foreground">
+              Vein{" "}
+              <span className="font-normal text-muted-foreground">Cloud</span>
+            </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            {me?.authenticated && !me.mfaRequired && (
-              <Button
-                variant="outline"
-                size="xs"
-                onClick={() => setMfaDialogOpen(true)}
-              >
-                <Fingerprint className="size-3.5 text-primary" />
-                MFA &amp; Passkeys
-              </Button>
-            )}
-            <Link to="/">
-              <Button variant="ghost" size="xs">
-                <ArrowLeft className="size-3.5" />
-                Customer console
-              </Button>
-            </Link>
-          </div>
+          {me?.authenticated && !me.mfaRequired && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => setMfaDialogOpen(true)}
+            >
+              <Fingerprint className="size-3.5 text-primary" />
+              MFA &amp; Passkeys
+            </Button>
+          )}
         </div>
       </header>
 
@@ -408,10 +393,6 @@ function OperatorSignIn({
           </>
         )}
 
-        <div className="surface-well rounded-lg px-3 py-2 text-[11px] text-muted-foreground">
-          Public signups are disabled. Accounts are provisioned exclusively via
-          the operator allowlist.
-        </div>
       </Card>
     </div>
   );
