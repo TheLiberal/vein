@@ -324,12 +324,9 @@ jobs:
           if-no-files-found: error
 
   publish-npm:
-    needs: [build-binaries, build-packages, publish-github-release]
-    # Dry runs intentionally skip the release. Live CLIs need published binaries.
-    if: >-
-      !cancelled() && needs.build-binaries.result == 'success' &&
-      needs.build-packages.result == 'success' &&
-      (inputs.dry_run || needs.publish-github-release.result == 'success')
+    # Allow npm to finish while platform runners are still queued.
+    needs: [validate, build-packages]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry_run && 'release' || '' }}
     permissions:

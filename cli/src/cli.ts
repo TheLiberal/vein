@@ -80,7 +80,11 @@ async function ensureEngineBinary(): Promise<string> {
     fetch(`${base}/checksums.txt`),
   ]);
   if (!tarRes.ok || !sumRes.ok) {
-    throw new Error(`Failed to download ${base}/${asset} (HTTP ${tarRes.status}). Build locally or set VEIN_BIN.`);
+    const failed = tarRes.ok ? sumRes : tarRes;
+    const hint = failed.status === 404
+      ? "Release binaries may still be building. Retry shortly or set VEIN_BIN."
+      : "Build locally or set VEIN_BIN.";
+    throw new Error(`Failed to download ${failed.url} (HTTP ${failed.status}). ${hint}`);
   }
   const tarBuf = Buffer.from(await tarRes.arrayBuffer());
   const sums = await sumRes.text();
