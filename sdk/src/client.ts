@@ -146,6 +146,10 @@ export class Inngest<
     return this.eventKey;
   }
 
+  public warnMetadata(..._args: unknown[]): Promise<void> {
+    return Promise.resolve();
+  }
+
   public createFunction<
     const TTrigger extends TriggerOptions | readonly TriggerOptions[],
     THandler extends (

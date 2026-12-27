@@ -1,4 +1,4 @@
-FROM ghcr.io/theliberal/vein:0.5.2 AS vein-bin
+FROM ghcr.io/theliberal/vein:0.5.3 AS vein-bin
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive

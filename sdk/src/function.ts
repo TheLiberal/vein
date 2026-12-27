@@ -140,7 +140,19 @@ export class InngestFunction<
 
   public createExecution(options: {
     version?: number;
-    data: {
+    partialOptions?: {
+      data?: {
+        event: EventPayload;
+        events?: EventPayload[];
+        runId: string;
+        attempt?: number;
+        maxAttempts?: number;
+      };
+      stepState?: Record<string, { id?: string; data?: unknown; error?: unknown }>;
+      requestedRunStep?: string;
+      reqArgs?: readonly any[];
+    };
+    data?: {
       event: EventPayload;
       events?: EventPayload[];
       runId: string;
@@ -152,16 +164,17 @@ export class InngestFunction<
     reqArgs?: readonly any[];
   }) {
     const fn = this;
+    const resolved = options.partialOptions ?? options;
     return {
       async start(): Promise<{
         type: string;
         data?: unknown;
         error?: unknown;
         retriable?: boolean | string;
-        step?: { id: string; op?: string; displayName?: string; data?: unknown; error?: unknown; opts?: Record<string, unknown> };
-        steps?: { id: string; op?: string; displayName?: string; data?: unknown; error?: unknown; opts?: Record<string, unknown> }[];
+        step?: { id: string; op?: string; name?: string; displayName?: string; data?: unknown; error?: unknown; opts?: Record<string, unknown> };
+        steps?: { id: string; op?: string; name?: string; displayName?: string; data?: unknown; error?: unknown; opts?: Record<string, unknown> }[];
       }> {
-        const rawState = options.stepState ?? {};
+        const rawState = resolved.stepState ?? {};
         const stepMap: Record<string, any> = {};
         for (const [k, v] of Object.entries(rawState)) {
           if (v && typeof v === "object" && "error" in v && v.error !== undefined) {
@@ -202,8 +215,9 @@ export class InngestFunction<
             return Reflect.getOwnPropertyDescriptor(target, prop);
           },
         });
-        const attempt = options.data.attempt ?? 0;
-        const maxAttempts = options.data.maxAttempts ?? ((fn.opts.retries ?? 3) + 1);
+        const data = resolved.data ?? { event: { name: "", data: {} }, runId: "" };
+        const attempt = data.attempt ?? 0;
+        const maxAttempts = data.maxAttempts ?? ((fn.opts.retries ?? 3) + 1);
         const [{ executeTurn }, { createStepTurn }] = await Promise.all([
           import("./execution.js"),
           import("./step.js"),
@@ -213,15 +227,15 @@ export class InngestFunction<
           finalAttempt: attempt + 1 >= maxAttempts,
           sendEvents: (payloads) => fn.client.sendWithTransport(payloads, undefined, fn),
           appId: fn.client.id,
-          runId: options.data.runId,
+          runId: data.runId,
         });
-        const event = options.data.event;
-        const events = options.data.events?.length ? options.data.events : [event];
+        const event = data.event;
+        const events = data.events?.length ? data.events : [event];
         const ctx: any = {
           event,
           events,
           step: stepTurn.step,
-          runId: options.data.runId,
+          runId: data.runId,
           attempt,
           maxAttempts,
           logger: fn.client.logger,
@@ -231,19 +245,29 @@ export class InngestFunction<
           ctx,
           memoLookup,
           stepTurn,
-          options.reqArgs ?? []
+          resolved.reqArgs ?? []
         );
         if (interrupt) {
           const ops = interrupt.opcodes.map((op) => ({
             id: InngestExecutionV1._internals.hashId(op.id),
             op: op.op,
+            name: op.op === "Sleep" && typeof op.opts?.duration === "string"
+              ? op.opts.duration
+              : op.name,
             displayName: op.name,
             ...(op.data !== undefined ? { data: op.data } : {}),
             ...(op.error !== undefined ? { error: op.error } : {}),
             ...(op.opts !== undefined ? { opts: op.opts } : {}),
           }));
           if (ops.length === 1 && (ops[0]!.op === "StepRun" || ops[0]!.op === "StepError")) {
-            return { type: "step-ran", step: ops[0]! };
+            const retriable = ops[0]!.op === "StepError"
+              ? (interrupt.noRetry ? false : (interrupt.retryAfter ?? true))
+              : undefined;
+            return {
+              type: "step-ran",
+              step: ops[0]!,
+              ...(retriable !== undefined ? { retriable } : {}),
+            };
           }
           return { type: "steps-found", steps: ops };
         }

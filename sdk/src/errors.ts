@@ -46,14 +46,20 @@ export interface SerializedError {
 
 type ErrorData = { message: string; name?: string; stack?: string; cause?: unknown };
 
-export function deserializeError(data: ErrorData, depth = 0): Error {
+export function deserializeError(data: ErrorData & Record<string, unknown>, depth = 0): Error {
   const err = new Error(data.message);
   err.name = data.name || "Error";
   err.stack = data.stack;
   if (depth < 16 && data.cause !== undefined) {
     const cause = data.cause;
-    err.cause = cause && typeof cause === "object" && "message" in cause && typeof cause.message === "string"
-      ? deserializeError(cause as ErrorData, depth + 1) : cause;
+    err.cause = cause && typeof cause === "object" && "message" in cause && typeof (cause as any).message === "string"
+      ? deserializeError(cause as ErrorData & Record<string, unknown>, depth + 1) : cause;
+  }
+  const skip = new Set(["name", "message", "stack", "cause", "failedStepIds", "__proto__", "constructor", "prototype"]);
+  for (const key of Object.keys(data)) {
+    if (!skip.has(key)) {
+      try { (err as any)[key] = data[key]; } catch { /* ignore read-only */ }
+    }
   }
   return err;
 }
@@ -138,7 +144,22 @@ function encodeError(value: unknown, seen: Set<unknown>): SerializedError {
       const inner = (value as Error | null)?.cause;
       if (inner !== undefined && inner !== legacyDiagnostics.get(value as object) && !seen.has(inner) && seen.size < 16) cause = encodeError(inner, seen);
     } catch { /* A throwing cause getter must not hide the original error. */ }
-    return { name, ...(cause ? { cause } : {}), message: message || name, stack: typeof stack === "string" ? stack : undefined,
+    const extra: Record<string, unknown> = {};
+    if (value && typeof value === "object") {
+      const skip = new Set(["name", "message", "stack", "cause", "failedStepIds", "__proto__", "constructor", "prototype"]);
+      try {
+        for (const key of Object.keys(value as Record<string, unknown>)) {
+          if (skip.has(key)) continue;
+          try {
+            const prop = (value as Record<string, unknown>)[key];
+            if (prop === null || ["string", "number", "boolean"].includes(typeof prop)) {
+              extra[key] = prop;
+            }
+          } catch { /* ignore throwing getter */ }
+        }
+      } catch { /* ignore hostile proxy keys */ }
+    }
+    return { ...extra, name, ...(cause ? { cause } : {}), message: message || name, stack: typeof stack === "string" ? stack : undefined,
       ...(failedStepIds ? { failedStepIds } : {}) };
   } catch {
     return { name: "Error", message: "Unknown error" };
