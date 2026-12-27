@@ -42,6 +42,10 @@ node cli/dist/cli.js dev
 open http://127.0.0.1:8288/
 ```
 
+In the inspector, search by run ID, function or payload and select a run to see its step waterfall. Cancel active runs or replay finished ones. **Rewind** reruns the selected step and subsequent steps, so external effects may repeat. The queue shows each function’s concurrency rules and lets you pause or resume dispatch in its environment.
+
+For encrypted events and step results, choose **Decrypt payloads** on localhost or HTTPS. The SDK key stays in tab memory until you lock the payloads or reload. The inspector ships inside the engine and loads no external assets.
+
 For production registration, use the [source SDK and ownership proof setup](docs/MIGRATION.md#production-sdk).
 
 ## Self-hosting

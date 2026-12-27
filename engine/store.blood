@@ -4256,7 +4256,14 @@ pub fn Store.list_functions_json(mut s: Store) -> str
     fails { bsqlite.Error }
 {
     let ep: Vec<bsqlite.OwnedVal> = []
-    let rs = s.db.query_params("SELECT id, app_id, name, app_url, triggers_json, retries, concurrency_json, debounce_json, updated_at_ms, env, config_json, has_on_failure FROM functions ORDER BY id ASC, env ASC", ep.view_of())?
+    // Pause tables are installed lazily. Count active work via idx_runs_fn_status,
+    // independent of the inspector's search filters and page boundary.
+    let holds = s.db.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_paused'", ep.view_of())?
+    let paused = if holds.rows.len() == 0 { "0" } else { "EXISTS(SELECT 1 FROM cloud_paused WHERE env=f.env AND fn_id=f.id)" }
+    let rs = s.db.query_params(
+        "SELECT id, app_id, name, app_url, triggers_json, retries, concurrency_json, debounce_json, updated_at_ms, env, config_json, has_on_failure, $paused, (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status='QUEUED'), (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status='RUNNING'), (SELECT count(*) FROM runs WHERE env=f.env AND fn_id=f.id AND status IN ('SLEEPING','WAITING','BATCHING','DEBOUNCING')) FROM functions f ORDER BY id ASC, env ASC",
+        ep.view_of(),
+    )?
     let out = std.bytes.Bytes.new()
     out.push_str("{\"data\":[")
     for i in 0..rs.rows.len() {
@@ -4266,6 +4273,7 @@ pub fn Store.list_functions_json(mut s: Store) -> str
         let dj = cell_str(rs, i, 7)
         let dj_out = if dj.is_empty() { "null" } else { dj }
         out.push_str("{\"id\":${json_quote(cell_str(rs, i, 0))},\"appId\":${json_quote(cell_str(rs, i, 1))},\"name\":${json_quote(cell_str(rs, i, 2))},\"url\":${json_quote(cell_str(rs, i, 3))},\"triggers\":$tj,\"retries\":${cell_i64(rs, i, 5)},\"concurrency\":$cj,\"debounce\":$dj_out,\"updatedAtMs\":${cell_i64(rs, i, 8)},\"env\":${json_quote(cell_str(rs, i, 9))},\"hasOnFailure\":${cell_i64(rs, i, 11) != 0}")
+        out.push_str(",\"paused\":${cell_i64(rs, i, 12) != 0},\"queued\":${cell_i64(rs, i, 13)},\"running\":${cell_i64(rs, i, 14)},\"waiting\":${cell_i64(rs, i, 15)}")
         let cfg = std.json.decode<std.json.Value>(cell_str(rs, i, 10)) ?? std.json.Value.Null
         for field in ["throttle", "rateLimit", "batchEvents", "singleton", "idempotency", "priority", "timeouts", "cancelOn"] {
             let key = if field == "cancelOn" { "cancel" } else { field }
@@ -4349,7 +4357,7 @@ pub fn Store.list_runs_json(mut s: Store, limit: i64, cursor: i64, status: str, 
     let payload = if compact { "NULL, NULL" } else { "output_json, error_json" }
     let trace = if compact { "NULL" } else { "steps_json" }
     let columns = "r.id, env, fn_id, r.event_id, status, attempt, max_attempts, run_after_ms, r.rowid AS seq, $payload, created_at_ms, started_at_ms, ended_at_ms, $trace, $RUN_TRACE"
-    let filters = "r.rowid < ?1 AND (?2 = '' OR status = ?2) AND instr(fn_id, ?3) > 0 AND (?5 = '' OR env = ?5) AND (?6 = '' OR instr(lower(fn_id),lower(?6)) OR instr(lower(event_json),lower(?6)) OR instr(lower(output_json),lower(?6)) OR instr(lower(error_json),lower(?6)))"
+    let filters = "r.rowid < ?1 AND (?2 = '' OR status = ?2) AND instr(fn_id, ?3) > 0 AND (?5 = '' OR env = ?5) AND (?6 = '' OR r.id = ?6 OR instr(lower(fn_id),lower(?6)) OR instr(lower(event_json),lower(?6)) OR instr(lower(output_json),lower(?6)) OR instr(lower(error_json),lower(?6)))"
     // Drive the lookup from the matching event, avoiding a history scan
     // under the store lock on every trigger-and-wait poll.
     let sql = if event_id.is_empty() {
