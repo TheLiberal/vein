@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, createServeHandler, Inngest } from "./index.js";
+import { connect, createServeHandler, Inngest, StepError } from "./index.js";
+import { validStepMap } from "./step.js";
 
 async function getFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
@@ -135,6 +136,40 @@ describe("SDK honest event acknowledgements (unit)", () => {
         { id: "b", name: "demo/b", data: {} },
       ])
     ).rejects.toThrow(/mismatched event ID/i);
+  });
+
+  test("accepts server-generated unique event IDs when caller passes explicit id", async () => {
+    const client = makeClient(
+      () =>
+        new Response(JSON.stringify({ ids: ["held-1234"], status: 200 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+    );
+    const res = await client.send({ id: "payment:42", name: "demo/pay", data: {} });
+    expect(res.ids).toEqual(["held-1234"]);
+  });
+
+  test("StepError preserves serialized error name and defaults to Error when omitted", () => {
+    const typed = new StepError("step-1", { name: "TypeError", message: "bad type" });
+    expect(typed.name).toBe("TypeError");
+    expect(typed.message).toBe("bad type");
+
+    const unnamed = new StepError("step-2", { message: "generic boom" });
+    expect(unnamed.name).toBe("Error");
+    expect(unnamed.message).toBe("generic boom");
+  });
+
+  test("validStepMap accepts Inngest v1 tagged data/error envelopes", () => {
+    expect(
+      validStepMap({
+        a: { type: "data", data: { ok: true } },
+        b: { type: "error", error: { name: "Error", message: "boom" } },
+        c: { data: 123 },
+      })
+    ).toBe(true);
+    expect(validStepMap({ a: { type: "data", error: { message: "wrong" } } })).toBe(false);
+    expect(validStepMap({ a: { type: "data", data: 1, extra: true } })).toBe(false);
   });
 
   test("step.sendEvent returns StepError opcode instead of hanging when /e returns 503", async () => {

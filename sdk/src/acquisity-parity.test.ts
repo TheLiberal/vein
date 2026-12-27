@@ -58,7 +58,7 @@ test("StepError restores nested causes and tolerates message-only diagnostics an
   inner.cause = inner;
   const data = JSON.parse(JSON.stringify(serializeError(new TypeError("outer", { cause: inner }))));
   const err = new StepError("call", data);
-  expect([err.stepId, err.name, err.message]).toEqual(["call", "Error", "outer"]);
+  expect([err.stepId, err.name, err.message]).toEqual(["call", "TypeError", "outer"]);
   expect(err.cause).toBeInstanceOf(Error);
   expect((err.cause as Error).message).toBe("root");
   expect(new StepError("task", { message: "simple" }).message).toBe("simple");

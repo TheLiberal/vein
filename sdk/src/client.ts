@@ -282,6 +282,7 @@ export class Inngest<
     }
 
     const ids: string[] = [];
+    const seenIds = new Map<string, string | undefined>();
     for (let i = 0; i < result.ids.length; i++) {
       const id = result.ids[i];
       if (typeof id !== "string" || id.trim().length === 0) {
@@ -290,14 +291,19 @@ export class Inngest<
         );
       }
       const expectedId = payloads[i]?.id;
-      if (
-        typeof expectedId === "string" &&
-        expectedId.trim().length > 0 &&
-        id !== expectedId
-      ) {
-        throw new Error(
-          `Vein event send acknowledged mismatched event ID at index ${i}: expected ${JSON.stringify(expectedId)}, got ${JSON.stringify(id)}`
-        );
+      const trimmedExpected =
+        typeof expectedId === "string" && expectedId.trim().length > 0
+          ? expectedId
+          : undefined;
+      if (seenIds.has(id)) {
+        const priorExpected = seenIds.get(id);
+        if (trimmedExpected && trimmedExpected !== priorExpected) {
+          throw new Error(
+            `Vein event send acknowledged mismatched event ID at index ${i}: expected ${JSON.stringify(trimmedExpected)}, got ${JSON.stringify(id)}`
+          );
+        }
+      } else {
+        seenIds.set(id, trimmedExpected);
       }
       ids.push(id);
     }

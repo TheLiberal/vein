@@ -145,9 +145,17 @@ function durationToString(d: TimeStr | number | Date): string {
 }
 
 function validEnvelope(entry: unknown): boolean {
-  return isRecord(entry) && Object.keys(entry).length === 1 &&
-    (Object.hasOwn(entry, "data") ||
-     (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string"));
+  if (!isRecord(entry)) return false;
+  const keys = Object.keys(entry);
+  if (keys.length === 1) {
+    return Object.hasOwn(entry, "data") ||
+      (Object.hasOwn(entry, "error") && typeof entry.error?.message === "string");
+  }
+  if (keys.length === 2 && typeof entry.type === "string") {
+    return (entry.type === "data" && Object.hasOwn(entry, "data")) ||
+      (entry.type === "error" && Object.hasOwn(entry, "error") && typeof entry.error?.message === "string");
+  }
+  return false;
 }
 
 export function validStepMap(steps: unknown): boolean {
