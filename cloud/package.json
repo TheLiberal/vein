@@ -3,6 +3,7 @@
   "type": "module",
   "scripts": {
     "db:up": "docker compose up -d",
+    "migrate": "bun control-plane/migrate.ts",
     "dev": "LOCAL_DATABASE_URL=postgres://vein:vein@127.0.0.1:5434/vein_cloud bun control-plane/server.ts --local",
     "dev:memory": "bun control-plane/server.ts --local",
     "dev:console": "bun run --cwd console dev",

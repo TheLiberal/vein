@@ -216,11 +216,11 @@ const authOrigin = dev ? localOrigin : "https://app.vein.run";
 const opsAuth = drizzleDb
   ? createOpsAuth({
       orm: drizzleDb.orm,
+      mailer,
       secret: service.derive("cloud:ops:better-auth:v1"),
       baseURL: authBaseURL,
       origin: authOrigin,
       dev,
-      allowlistEmails: process.env.OPS_ADMIN_EMAILS,
     })
   : undefined;
 if (dev && opsAuth) await opsAuth.seedLocalOperator();
@@ -258,7 +258,6 @@ const ops = new Ops({
   auth,
   opsAuth,
   token: dedicated ? admin : undefined,
-  emails: process.env.OPS_ADMIN_EMAILS,
 });
 
 const deps: ControlPlaneDeps = {

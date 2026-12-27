@@ -65,10 +65,25 @@ export const opsUser = pgTable("ops_user", {
   emailVerified: boolean("emailVerified").notNull().default(false),
   image: text("image"),
   twoFactorEnabled: boolean("twoFactorEnabled").notNull().default(false),
+  role: text("role").notNull().default("member"),
+  disabled: boolean("disabled").notNull().default(false),
   createdAt: timestamp("createdAt", { withTimezone: true })
     .notNull()
     .defaultNow(),
   updatedAt: timestamp("updatedAt", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+export const opsInvite = pgTable("ops_invite", {
+  token: text("token").primaryKey(),
+  email: text("email").notNull().unique(),
+  role: text("role").notNull(),
+  invitedBy: text("invitedBy")
+    .notNull()
+    .references(() => opsUser.id, { onDelete: "cascade" }),
+  expiresAt: timestamp("expiresAt", { withTimezone: true }).notNull(),
+  createdAt: timestamp("createdAt", { withTimezone: true })
     .notNull()
     .defaultNow(),
 });

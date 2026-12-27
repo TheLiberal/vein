@@ -4,6 +4,9 @@ primary_region = "iad"
 [build]
   dockerfile = "Dockerfile.control"
 
+[deploy]
+  release_command = "bun control-plane/migrate.ts"
+
 [http_service]
   internal_port = 8080
   force_https = true

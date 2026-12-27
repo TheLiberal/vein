@@ -14,7 +14,7 @@ export type DB = {
   close?: () => Promise<void>;
 };
 
-const MIGRATIONS = [
+export const MIGRATIONS = [
   "/001.sql",
   "/002.sql",
   "/003_auth_teams.sql",
@@ -23,6 +23,7 @@ const MIGRATIONS = [
   "/006_scoped_keys.sql",
   "/007_ops_better_auth.sql",
   "/008_customer_better_auth.sql",
+  "/009_ops_rbac.sql",
 ];
 
 function wrapPool(pool: Pool): DB {
@@ -89,6 +90,9 @@ export async function localPostgres(pool: Pool): Promise<DB> {
     );
     await pool.query(
       await Bun.file(import.meta.dir + "/008_customer_better_auth.sql").text(),
+    );
+    await pool.query(
+      await Bun.file(import.meta.dir + "/009_ops_rbac.sql").text(),
     );
   }
   return wrapPool(pool);

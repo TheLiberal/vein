@@ -43,8 +43,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ApiError, CONTROL_BASE, isLocalMode } from "@/lib/api";
 import { opsAuthClient } from "@/lib/ops-auth-client";
+import { OpsUsersPanel, type OpsRole } from "@/pages/ops-users";
 import type {
   LogLine,
   Overview,
@@ -59,6 +61,7 @@ interface OpsMe {
     id: string;
     email: string;
     name: string;
+    role: OpsRole;
     twoFactorEnabled: boolean;
     passkeyCount: number;
   };
@@ -108,6 +111,12 @@ async function readOps<T>(path: string, signal?: AbortSignal): Promise<T> {
 export default function Operations() {
   const queryClient = useQueryClient();
   const [mfaDialogOpen, setMfaDialogOpen] = useState(false);
+  const [inviteToken, setInviteToken] = useState<string | null>(() =>
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("invite")
+      : null,
+  );
+  const [opsTab, setOpsTab] = useState<"fleet" | "users">("fleet");
 
   const meQuery = useQuery<OpsMe>({
     queryKey: ["ops-me"],
@@ -168,7 +177,16 @@ export default function Operations() {
       </header>
 
       <main className="mx-auto w-full max-w-[1520px] flex-1 space-y-6 px-4 py-6 sm:px-8 sm:py-8">
-        {meQuery.isLoading ? (
+        {inviteToken ? (
+          <AcceptInviteView
+            token={inviteToken}
+            onAccepted={async () => {
+              window.history.replaceState(null, "", "/ops");
+              setInviteToken(null);
+              await refreshSession();
+            }}
+          />
+        ) : meQuery.isLoading ? (
           <div className="py-20 text-center text-sm text-muted-foreground">
             Verifying operator session…
           </div>
@@ -180,6 +198,29 @@ export default function Operations() {
             onCompleted={refreshSession}
             onSignOut={signOut}
           />
+        ) : me.user && (me.user.role === "admin" || me.user.role === "superadmin") ? (
+          <Tabs
+            value={opsTab}
+            onValueChange={(v) => setOpsTab(v as "fleet" | "users")}
+          >
+            <TabsList>
+              <TabsTrigger value="fleet">Fleet</TabsTrigger>
+              <TabsTrigger value="users">Users</TabsTrigger>
+            </TabsList>
+            <TabsContent value="fleet" className="space-y-6">
+              <Dashboard
+                userEmail={me.user.email}
+                signOut={signOut}
+                onUnauthorized={refreshSession}
+              />
+            </TabsContent>
+            <TabsContent value="users">
+              <OpsUsersPanel
+                currentUserId={me.user.id}
+                currentRole={me.user.role}
+              />
+            </TabsContent>
+          </Tabs>
         ) : (
           <Dashboard
             userEmail={me.user?.email}
@@ -210,6 +251,113 @@ export default function Operations() {
           </DialogContent>
         </Dialog>
       )}
+    </div>
+  );
+}
+
+function AcceptInviteView({
+  token,
+  onAccepted,
+}: {
+  token: string;
+  onAccepted: () => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const res = await fetch(`${CONTROL_BASE}/ops/users/invite/accept`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, name: name.trim(), password }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        email?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.email) {
+        setError(data.error ?? "Invalid or expired invitation.");
+        return;
+      }
+      const signIn = await opsAuthClient.signIn.email({
+        email: data.email,
+        password,
+      });
+      if (signIn.error) {
+        setError(signIn.error.message ?? "Account created — please sign in.");
+        return;
+      }
+      toast.success("Account activated. Complete MFA setup to continue.");
+      await onAccepted();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not accept invite.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mx-auto mt-[8vh] max-w-md space-y-6">
+      <div className="flex flex-col items-center text-center gap-3">
+        <div className="flex size-12 items-center justify-center rounded-2xl bg-gradient-to-b from-primary/25 to-primary/10 border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_6px_20px_-4px_rgba(225,29,72,0.45)]">
+          <ShieldCheck className="size-6 text-rose-300" />
+        </div>
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Accept operator invite
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Set your name and password, then enroll a Passkey or TOTP
+            authenticator.
+          </p>
+        </div>
+      </div>
+
+      <Card className="p-6 space-y-4">
+        {error && (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+          >
+            <AlertTriangle className="size-3.5 shrink-0" />
+            {error}
+          </div>
+        )}
+        <form onSubmit={onSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <Label htmlFor="inv-name">Full name</Label>
+            <Input
+              id="inv-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Alex Rivera"
+              required
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="inv-pass">Password (min 12 chars)</Label>
+            <Input
+              id="inv-pass"
+              type="password"
+              minLength={12}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </div>
+          <Button type="submit" className="w-full" disabled={busy}>
+            Create account &amp; continue
+            <ChevronRight className="size-4" />
+          </Button>
+        </form>
+      </Card>
     </div>
   );
 }

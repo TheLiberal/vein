@@ -147,6 +147,29 @@ export class Ops {
       return opsAuth.handler(req);
     }
 
+    if (url.pathname === "/ops/users/invite/accept") {
+      if (req.method !== "POST") return deny(405);
+      if (!opsAuth) return deny(503);
+      const body = (await req.json().catch(() => null)) as {
+        token?: string;
+        name?: string;
+        password?: string;
+      } | null;
+      if (!body?.token || !body?.name || !body?.password) {
+        return deny(400, { error: "Missing invite fields" });
+      }
+      try {
+        return Response.json(
+          await opsAuth.acceptInvite(body.token, body.name, body.password),
+          { headers: { "cache-control": "no-store" } },
+        );
+      } catch (err) {
+        return deny(400, {
+          error: err instanceof Error ? err.message : "Invalid invite",
+        });
+      }
+    }
+
     if (url.pathname === "/ops/me") {
       if (req.method !== "GET") return deny(405);
       if (!opsAuth) return deny(503);
@@ -167,6 +190,58 @@ export class Ops {
         { authenticated: false, mfaRequired: false, code: check.code },
         { status: check.status, headers: { "cache-control": "no-store" } },
       );
+    }
+
+    // Operator User Management (RBAC: admin / superadmin)
+    if (url.pathname.startsWith("/ops/users")) {
+      if (!opsAuth) return deny(503);
+      const check = await opsAuth.verify(req);
+      if (!check.ok) return deny(check.status, { code: check.code });
+      const actor = check.user;
+      if (actor.role === "member") return deny(403, { error: "Forbidden" });
+      try {
+        if (url.pathname === "/ops/users" && req.method === "GET") {
+          return Response.json(await opsAuth.listUsers(), {
+            headers: { "cache-control": "no-store" },
+          });
+        }
+        if (req.method !== "POST") return deny(405);
+        const body = (await req.json().catch(() => null)) as any;
+        if (!body || typeof body !== "object") return deny(400);
+        if (url.pathname === "/ops/users/invite") {
+          return Response.json(
+            await opsAuth.inviteUser(actor, String(body.email ?? ""), body.role),
+            { headers: { "cache-control": "no-store" } },
+          );
+        }
+        if (url.pathname === "/ops/users/invite/revoke") {
+          return Response.json(
+            await opsAuth.revokeInvite(actor, String(body.token ?? "")),
+            { headers: { "cache-control": "no-store" } },
+          );
+        }
+        if (url.pathname === "/ops/users/update") {
+          return Response.json(
+            await opsAuth.updateUser(actor, String(body.id ?? ""), {
+              role: body.role,
+              disabled:
+                typeof body.disabled === "boolean" ? body.disabled : undefined,
+            }),
+            { headers: { "cache-control": "no-store" } },
+          );
+        }
+        if (url.pathname === "/ops/users/remove") {
+          return Response.json(
+            await opsAuth.removeUser(actor, String(body.id ?? "")),
+            { headers: { "cache-control": "no-store" } },
+          );
+        }
+        return deny(404);
+      } catch (err) {
+        return deny(400, {
+          error: err instanceof Error ? err.message : "Operation failed",
+        });
+      }
     }
 
     const configured = token && /^\S{32,}$/.test(token);
