@@ -30,7 +30,6 @@ function bump() {
     "cli/package.json": ['"version": "@"'],
     "cli/src/cli.ts": ['return "@";'],
     "cli/src/mcp.ts": ['return "@";'],
-    "cloud/Dockerfile.pool": ["FROM ghcr.io/theliberal/vein:@ AS vein-bin"],
     "engine/main.blood": ['"blood-@"', '"vein @ (blood'],
     "engine/executor.blood": ['"vein:v@"'],
   };
