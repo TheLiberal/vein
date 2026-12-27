@@ -87,7 +87,7 @@ export function OverviewPage() {
         region: region || regions[0] || "iad",
         operation: crypto.randomUUID(),
       });
-      toast.success(`Tenant "${name.trim()}" provisioned.`);
+      toast.success(`App "${name.trim()}" provisioned.`);
       setName("");
       setCreateOpen(false);
       await refreshOverview();
@@ -116,7 +116,7 @@ export function OverviewPage() {
           }}
         >
           <Plus className="size-4" />
-          New tenant
+          New app
         </Button>
       </div>
 
@@ -125,7 +125,7 @@ export function OverviewPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center justify-between">
-              <span>Isolated cells</span>
+              <span>Apps</span>
               <Server className="size-4 text-muted-foreground" />
             </CardDescription>
             <div className="text-2xl font-semibold tabular-nums">
@@ -248,12 +248,12 @@ export function OverviewPage() {
         </Card>
       )}
 
-      {/* Tenants grid */}
+      {/* Apps grid */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold tracking-tight">Tenants</h2>
+          <h2 className="text-base font-semibold tracking-tight">Apps</h2>
           <span className="text-xs text-muted-foreground">
-            Click a tenant to inspect live runs
+            Click an app to inspect live runs
           </span>
         </div>
 
@@ -263,10 +263,10 @@ export function OverviewPage() {
               <div className="flex size-11 items-center justify-center rounded-xl border border-border bg-muted/50 mb-3">
                 <Server className="size-5 text-muted-foreground" />
               </div>
-              <h3 className="text-sm font-semibold">No tenants yet</h3>
+              <h3 className="text-sm font-semibold">No apps yet</h3>
               <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                Provision your first isolated workflow engine. Each tenant gets
-                a private SQLite cell, scoped credentials, and continuous backup
+                Provision your first isolated workflow engine. Each app gets a
+                private SQLite cell, scoped credentials, and continuous backup
                 replication.
               </p>
               <Button
@@ -278,7 +278,7 @@ export function OverviewPage() {
                 }}
               >
                 <Plus className="size-3.5" />
-                Create tenant
+                Create app
               </Button>
             </CardContent>
           </Card>
@@ -365,7 +365,7 @@ export function OverviewPage() {
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>New tenant</DialogTitle>
+            <DialogTitle>New app</DialogTitle>
             <DialogDescription>
               {tier === "prepaid"
                 ? `Reserves $29.00 from your ${formatMoney(balance)} prepaid balance.`
@@ -374,7 +374,7 @@ export function OverviewPage() {
           </DialogHeader>
           <form onSubmit={onProvision} className="space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="tenant-name">Tenant name</Label>
+              <Label htmlFor="tenant-name">App name</Label>
               <Input
                 id="tenant-name"
                 value={name}

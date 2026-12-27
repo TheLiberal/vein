@@ -37,7 +37,8 @@ import {
 import { formatDateTime } from "@/lib/utils";
 
 export function EventsPage() {
-  const { selectedTenant, tenantApi, payloadKey } = useCloud();
+  const { selectedTenant, tenantApi, payloadKey, setDecryptDialogOpen } =
+    useCloud();
   const [nameFilter, setNameFilter] = useState("");
   const [envFilter, setEnvFilter] = useState("");
   const [applied, setApplied] = useState({ name: "", env: "" });
@@ -79,7 +80,7 @@ export function EventsPage() {
         }
         if (!payloadKey) {
           next[e.id] = {
-            error: "Encrypted · unlock with the SDK key in the sidebar",
+            error: "Encrypted payload",
           };
           continue;
         }
@@ -164,7 +165,7 @@ export function EventsPage() {
     return (
       <Card className="border-dashed">
         <CardContent className="py-12 text-center text-sm text-muted-foreground">
-          Create a tenant in Overview first.
+          Create an app in Overview first.
         </CardContent>
       </Card>
     );
@@ -283,7 +284,18 @@ export function EventsPage() {
                 </CardHeader>
                 <CardContent>
                   {dec?.error ? (
-                    <p className="text-xs text-amber-300">{dec.error}</p>
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
+                      <span>{dec.error}</span>
+                      {!payloadKey && (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() => setDecryptDialogOpen(true)}
+                        >
+                          Unlock payload
+                        </Button>
+                      )}
+                    </div>
                   ) : (
                     <pre className="overflow-x-auto rounded-lg border border-border bg-background/80 p-3 text-xs">
                       {JSON.stringify(dec?.value ?? e.data ?? {}, null, 2)}

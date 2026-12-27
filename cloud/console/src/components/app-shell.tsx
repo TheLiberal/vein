@@ -7,9 +7,9 @@ import {
   Key,
   Layers,
   Link2,
-  Lock,
   LogOut,
   Menu,
+  Plus,
   Radio,
   RefreshCw,
   Server,
@@ -73,11 +73,12 @@ export function AppShell({ children }: { children: ReactNode }) {
     token,
     payloadKey,
     forgetPayloadKey,
+    decryptDialogOpen,
+    setDecryptDialogOpen,
   } = useCloud();
 
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [decryptOpen, setDecryptOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [inviteCode, setInviteCode] = useState("");
@@ -117,13 +118,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className="flex size-8 items-center justify-center rounded-lg border border-primary/25 bg-primary/10">
             <img src="/favicon.svg" alt="" className="size-4.5" />
           </div>
-          <div className="leading-tight">
-            <div className="text-sm font-semibold tracking-tight text-foreground">
-              Vein <span className="text-muted-foreground font-normal">Cloud</span>
-            </div>
-            <div className="text-[10px] font-mono text-muted-foreground">
-              {isLocal ? "local-demo" : "stripe-test"}
-            </div>
+          <div className="text-sm font-semibold tracking-tight text-foreground">
+            Vein <span className="text-muted-foreground font-normal">Cloud</span>
           </div>
         </Link>
         <button
@@ -157,11 +153,11 @@ export function AppShell({ children }: { children: ReactNode }) {
         )}
         <div className="space-y-1">
           <div className="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
-            Active tenant
+            App
           </div>
           {tenants.length > 0 ? (
             <Select
-              ariaLabel="Tenant"
+              ariaLabel="App"
               value={selectedTenant?.id ?? ""}
               onValueChange={setSelectedTenantId}
               options={tenants.map((t) => ({
@@ -171,9 +167,14 @@ export function AppShell({ children }: { children: ReactNode }) {
               className="h-8 text-xs"
             />
           ) : (
-            <div className="rounded-md border border-dashed border-border px-2.5 py-1.5 text-xs text-muted-foreground">
-              No tenants yet
-            </div>
+            <Link
+              to="/"
+              onClick={() => setMobileOpen(false)}
+              className="flex items-center gap-1.5 rounded-md border border-border bg-card/60 px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+            >
+              <Plus className="size-3.5" />
+              Create first app
+            </Link>
           )}
         </div>
       </div>
@@ -217,36 +218,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         ))}
       </nav>
 
-      {/* Footer controls */}
-      <div className="space-y-2 border-t border-sidebar-border p-3">
-        <Button
-          type="button"
-          variant={payloadKey ? "secondary" : "outline"}
-          size="sm"
-          className="w-full justify-start"
-          onClick={() => {
-            if (payloadKey) {
-              forgetPayloadKey();
-              toast.info("Decryption key cleared from memory.");
-            } else {
-              setDecryptOpen(true);
-            }
-          }}
-        >
-          {payloadKey ? (
-            <>
-              <Unlock className="size-3.5 text-emerald-400" />
-              <span className="truncate">Payloads unlocked</span>
-            </>
-          ) : (
-            <>
-              <Lock className="size-3.5 text-muted-foreground" />
-              <span className="truncate">Decrypt payloads</span>
-            </>
-          )}
-        </Button>
-
-        {isSessionToken && (
+      {/* Footer controls (only shown for session users) */}
+      {isSessionToken && (
+        <div className="border-t border-sidebar-border p-3">
           <div className="grid grid-cols-3 gap-1.5">
             <Button
               type="button"
@@ -276,8 +250,8 @@ export function AppShell({ children }: { children: ReactNode }) {
               <LogOut className="size-3.5" />
             </Button>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 
@@ -334,9 +308,25 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2">
-            <Badge variant="outline" className="hidden sm:inline-flex font-mono">
-              {isLocal ? "Local demo" : "Stripe test mode"}
-            </Badge>
+            {payloadKey && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  forgetPayloadKey();
+                  toast.info("Decryption key cleared from memory.");
+                }}
+              >
+                <Unlock className="size-3 text-emerald-400" />
+                Forget key
+              </Button>
+            )}
+            {isLocal && (
+              <Badge variant="outline" className="hidden sm:inline-flex font-mono">
+                Local
+              </Badge>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -357,7 +347,10 @@ export function AppShell({ children }: { children: ReactNode }) {
         </main>
       </div>
 
-      <DecryptKeyDialog open={decryptOpen} onOpenChange={setDecryptOpen} />
+      <DecryptKeyDialog
+        open={decryptDialogOpen}
+        onOpenChange={setDecryptDialogOpen}
+      />
 
       {/* Join team dialog */}
       <Dialog open={joinOpen} onOpenChange={setJoinOpen}>

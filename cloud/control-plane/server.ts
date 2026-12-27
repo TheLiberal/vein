@@ -8,7 +8,7 @@ import { Teams, clientIP } from "./teams";
 import { audit } from "./audit";
 import { sealEventKey, signManagementGrant } from "../route";
 import { Quorum } from "./quorum";
-import { local, catalog } from "./db";
+import { local, localPostgres, seedDemo, catalog } from "./db";
 import { Service, isId, requireThat, uuid } from "./service";
 import { Billing } from "./billing";
 import { digest } from "../route";
@@ -18,7 +18,11 @@ const env = (k: string) => {
   if (!v) throw Error("Missing " + k);
   return v;
 };
-const db = dev ? await local() : catalog(env("DATABASE_URL"));
+const db = dev
+  ? process.env.LOCAL_DATABASE_URL
+    ? await localPostgres(process.env.LOCAL_DATABASE_URL)
+    : await local()
+  : catalog(env("DATABASE_URL"));
 const urls: string[] = dev ? [] : JSON.parse(env("LEASE_DATABASE_URLS"));
 if (
   !dev &&
@@ -109,7 +113,7 @@ function billing() {
     throw new Response(null, { status: 503 });
   }));
 }
-if (dev) await db.query("insert into accounts values('studio',5800)");
+if (dev) await seedDemo(db);
 const plans = new Plans(db),
   alerts = new Alerts(service);
 if (!dev)

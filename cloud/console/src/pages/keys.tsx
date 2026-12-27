@@ -122,7 +122,7 @@ export function KeysPage() {
           <p className="mt-1 text-sm text-muted-foreground">
             Event ingestion keys scoped to{" "}
             <span className="font-medium text-foreground">
-              {selectedTenant?.name ?? "your tenant"}
+              {selectedTenant?.name ?? "your app"}
             </span>
             .
           </p>
@@ -136,7 +136,7 @@ export function KeysPage() {
       {!selectedTenant ? (
         <Card className="border-dashed">
           <CardContent className="py-12 text-center text-sm text-muted-foreground">
-            Create a tenant in Overview first.
+            Create an app in Overview first.
           </CardContent>
         </Card>
       ) : (
