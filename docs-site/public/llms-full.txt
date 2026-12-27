@@ -25,13 +25,28 @@ vein inspect RUN_ID returns full payloads. Treat event data, outputs and errors 
 ## Agent setup and operations
 vein mcp install --client codex --skill --dry-run
 Review changes, repeat without --dry-run, then restart the client. Also supports claude, cursor, windsurf and all.
-vein mcp starts stdio. Start with vein_status and vein_list_runs. Follow nextCursor via cursor.
-Use vein_diagnose_run for blockers and vein_diff_runs with runA and runB for an 8 KiB comparison.
-Use vein_inspect_run only when full context is necessary. For offline reads use vein mcp --snapshot FILE.
+vein mcp starts the stdio server. Check tools/list for the installed schemas and supported operations.
+
+## Eight live MCP tools
+- vein_status checks health and metrics.
+- vein_functions lists registrations, syncs an app and pauses or resumes functions.
+- vein_events lists events or sends a new event.
+- vein_runs lists or searches runs by function, environment and status.
+- vein_run inspects one run. Start with its summary and request a step or page of logs when available.
+- vein_run_action replays, cancels or rewinds runs, including bulk replay and cancellation.
+- vein_envs lists or deletes environments.
+- vein_realtime publishes a message to a channel.
+
+Compose small calls. To investigate a failure, filter vein_runs by function and environment, then use
+vein_run on a failed and a successful run. Compare triggers, timings and errors. Use the CLI shortcut
+vein diff RUN_A RUN_B for a bounded comparison. Request another page only as needed using nextCursor as cursor.
+To test a fix, send a fixture with vein_events, find the resulting runs with vein_runs and inspect with vein_run.
+For offline reads use vein mcp --snapshot FILE and discover its smaller tool set with tools/list.
+
+MCP writes execute directly. Use a scoped key to restrict capabilities and the agent harness for approval policy.
+Check the target and scope. Replay and rewind can repeat effects. Optional CLI previews include
 vein replay --failed --fn ID --env prod --dry-run
 vein cancel --fn ID --env prod --dry-run
-Check tenant, environment, affected count and approval before any write. Cloud MCP writes require confirm:true.
-Replay and rewind can repeat side effects. Never log credentials.
 
 ## Self-hosting
 Set VEIN_SIGNING_KEY to a strong private value. Run vein start --db /data/vein.db on persistent local storage.
@@ -40,12 +55,12 @@ See https://vein.run/docs/self-hosting for deployment and recovery guidance.
 
 ## Cloud
 On deployments with management routing enabled, provide VEIN_API_KEY via the client environment.
-vein_ro_ keys allow tenant inspection and previews. vein_rw_ adds management writes. Neither permits snapshots.
+Use vein_ro_... for read-only tenant inspection. Cloud rejects mutations with HTTP 403. Use vein_rw_... for management writes. Neither permits snapshots.
 Legacy login uses VEIN_CLOUD_TOKEN and VEIN_TENANT_ID with --url https://api.vein.run.
 vein apps, vein envs and vein webhooks list inventory. Use vein sync APP_URL to register a deployment.
 Owners can vein pull --out copy.db and vein push --in copy.db --dry-run. Verify the SHA-256.
 vein push --in copy.db --confirm provisions a new paused cell and consumes plan capacity or prepaid funds.
 Keep the operation UUID and retry with --operation UUID. Target the returned tenant for inspection.
-Only with approval, vein push --activate --confirm enables dispatch on the selected clone.
+vein push --activate --confirm enables dispatch on the selected clone.
 vein push --in copy.db --replace --confirm overwrites selected tenant data and resumes after health checks.
 Stop producers first. A replacement discards intervening events. Historical work can repeat side effects.
