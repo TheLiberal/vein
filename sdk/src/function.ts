@@ -180,9 +180,9 @@ export class InngestFunction<
           if (v && typeof v === "object" && "error" in v && v.error !== undefined) {
             stepMap[k] = { error: v.error };
           } else if (v && typeof v === "object" && "data" in v) {
-            stepMap[k] = v.data;
+            stepMap[k] = { data: v.data };
           } else {
-            stepMap[k] = v;
+            stepMap[k] = { data: v };
           }
         }
         const memoLookup = new Proxy(stepMap, {
@@ -228,6 +228,7 @@ export class InngestFunction<
           sendEvents: (payloads) => fn.client.sendWithTransport(payloads, undefined, fn),
           appId: fn.client.id,
           runId: data.runId,
+          requestedRunStep: resolved.requestedRunStep,
         });
         const event = data.event;
         const events = data.events?.length ? data.events : [event];

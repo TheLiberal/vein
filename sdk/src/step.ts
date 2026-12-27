@@ -2,6 +2,7 @@ import { outsideHandler, withExecutingStep } from "./experimental.js";
 import { durationMs } from "./duration.js";
 import { copyInput } from "./callback-input.js";
 import { isRecord, wireEvents } from "./inputs.js";
+import { InngestExecutionV1 } from "./internals.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   NonRetriableError,
@@ -161,6 +162,7 @@ export interface StepRunnerContext {
   replayCount?: number;
   legacyStepIds?: boolean;
   finalAttempt?: boolean;
+  requestedRunStep?: string;
 }
 
 export interface StepCodec {
@@ -293,7 +295,13 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
     return new StepInterrupt(opcodes, noRetry, retryAfter, retryDeadline);
   }
 
+  function matchesTarget(stepId: string): boolean {
+    if (!ctx.requestedRunStep) return true;
+    return stepId === ctx.requestedRunStep || InngestExecutionV1._internals.hashId(stepId) === ctx.requestedRunStep;
+  }
+
   function control(op: StepOpcode) {
+    if (!matchesTarget(op.id)) return;
     if (!managed) throw new StepInterrupt([op]);
     // The engine commits only the first control from a turn.
     if (batchClosed || pendingControl) return;
@@ -503,7 +511,7 @@ function makeStepTurn(ctx: StepRunnerContext, managed: boolean): StepTurnControl
         return replayData(id);
       }
 
-      if (batchClosed) return neverResolve<never>();
+      if (batchClosed || !matchesTarget(id)) return neverResolve<never>();
       const args = snapshot(() => copyInput(input));
       return executeRun<StepReturn<Awaited<T>>>(id, name, () => fn(...args()));
     },
