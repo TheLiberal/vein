@@ -56,12 +56,46 @@ test("installation previews, preserves unrelated JSONC and TOML, detects clients
       other: { command: "secret" },
       vein: { command: "vein", args: ["mcp"] },
     });
-    expect(existsSync(join(home, ".agents/skills/vein/SKILL.md"))).toBeTrue();
+    const skillPath = join(home, ".agents/skills/vein/SKILL.md");
+    const skill = readFileSync(skillPath, "utf8");
+    const reference = readFileSync(
+      join(import.meta.dir, "../../docs-site/public/llms-full.txt"),
+      "utf8",
+    );
+    const tools = [
+      "vein_status",
+      "vein_functions",
+      "vein_events",
+      "vein_runs",
+      "vein_run",
+      "vein_run_action",
+      "vein_envs",
+      "vein_realtime",
+    ];
+    for (const guide of [skill, reference]) {
+      expect(
+        [...guide.matchAll(/^- (vein_\w+) /gm)].map((match) => match[1]),
+      ).toEqual(tools);
+      for (const value of [
+        "VEIN_API_KEY",
+        "vein_ro_...",
+        "vein_rw_...",
+        "vein diff RUN_A RUN_B",
+      ])
+        expect(guide).toContain(value);
+      expect(guide).not.toMatch(
+        /vein_diff_runs|vein_diagnose_run|vein_list_runs|vein_inspect_run|dryRun|confirm\s*:/,
+      );
+    }
     const again = JSON.parse(
       (await command(home, ["mcp", "install", "--skill"])).out,
     );
     expect(again.files).toHaveLength(8);
     expect(again.files.every((f: any) => f.action === "unchanged")).toBeTrue();
+    writeFileSync(skillPath, skill + "Custom guidance");
+    expect((await command(home, args)).code).toBe(1);
+    expect(readFileSync(skillPath, "utf8")).toBe(skill + "Custom guidance");
+    writeFileSync(skillPath, skill);
     writeFileSync(json, "{invalid");
     expect((await command(home, args)).code).toBe(1);
     expect(readFileSync(json, "utf8")).toBe("{invalid");
