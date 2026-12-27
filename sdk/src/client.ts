@@ -1,6 +1,6 @@
 import { _currentAsyncCtx, outsideHandler } from "./async-scope.js";
 import { wireEvents } from "./inputs.js";
-import { initializeMiddleware } from "./middleware.js";
+import { initializeMiddleware, replayLogger } from "./middleware.js";
 import { SDK_HEADER } from "./version.js";
 import { InngestFunction } from "./function.js";
 import type { InngestMiddleware } from "./middleware.js";
@@ -14,6 +14,7 @@ import type {
   Logger,
   MergeCtx,
   MiddlewareCtx,
+  MiddlewareRegisterReturn,
   TriggerOptions,
 } from "./types.js";
 
@@ -67,10 +68,11 @@ export class Inngest<
   public readonly env?: string;
   public readonly isDev: boolean;
   public readonly logger: Logger;
-  public readonly middleware: readonly InngestMiddleware.Any[];
+  public readonly rawMiddleware: readonly InngestMiddleware.Any[];
+  private middlewarePromise?: Promise<MiddlewareRegisterReturn[]>;
   private eventKey: string;
   private baseUrl: string;
-  private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly fetchImpl?: typeof globalThis.fetch;
 
   constructor(opts: ClientOptions<TMiddleware, EventSchemas<TEvents> | TEvents>) {
     this.id = opts.id;
@@ -98,8 +100,38 @@ export class Inngest<
       "http://127.0.0.1:8288"
     ).replace(/\/$/, "");
     this.logger = opts.logger ?? defaultLogger;
-    this.middleware = opts.middleware ?? [];
-    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.rawMiddleware = opts.middleware ?? [];
+    this.fetchImpl = opts.fetch;
+  }
+
+  public get middleware(): Promise<MiddlewareRegisterReturn[]> {
+    if (!this.middlewarePromise) {
+      const builtInLogger: MiddlewareRegisterReturn = {
+        onFunctionRun: () => {
+          let replaying = true;
+          return {
+            transformInput: ({ ctx }) => ({
+              ctx: {
+                logger: replayLogger(ctx.logger ?? this.logger, () => replaying),
+              },
+            }),
+            beforeExecution: () => {
+              replaying = false;
+            },
+            beforeResponse: () => {
+              replaying = true;
+            },
+          };
+        },
+      };
+      this.middlewarePromise = initializeMiddleware({ client: this }).then(
+        (regs) => [builtInLogger, ...regs]
+      );
+      this.middlewarePromise.catch(() => {
+        this.middlewarePromise = undefined;
+      });
+    }
+    return this.middlewarePromise;
   }
 
   public setEventKey(eventKey: string): void {
@@ -163,11 +195,11 @@ export class Inngest<
     payload: EventPayload | EventPayload[],
     options?: { env?: string }
   ): Promise<{ ids: string[] }> {
-    return this.sendWithTransport(payload, this.fetchImpl, undefined, options?.env);
+    return this.sendWithTransport(payload, this.fetchImpl ?? globalThis.fetch, undefined, options?.env);
   }
 
   /** @internal Shared with the in-memory test transport. */
-  public async sendWithTransport(payload: EventPayload | EventPayload[], transport: typeof globalThis.fetch = this.fetchImpl, fn?: InngestFunction.Any, env = this.env) {
+  public async sendWithTransport(payload: EventPayload | EventPayload[], transport: typeof globalThis.fetch = this.fetchImpl ?? globalThis.fetch, fn?: InngestFunction.Any, env = this.env) {
     // Sending is a single transport operation. Hooks must not suspend the
     // handler for a durable fetch after the event has already been accepted.
     return outsideHandler(() => this.deliverEvents(payload, transport, fn, env));

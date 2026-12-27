@@ -26,7 +26,8 @@ export function initializeMiddleware({ client, fn }: MiddlewareInitArgs) {
   if (!cached) {
     cached = Promise.resolve().then(async () => {
       const result: MiddlewareRegisterReturn[] = [];
-      for (const mw of (fn ? fn.opts.middleware : client.middleware) ?? []) {
+      const stack = (fn ? fn.opts.middleware : client.rawMiddleware) ?? [];
+      for (const mw of stack) {
         result.push(await mw.init({ client, fn }));
       }
       return result;

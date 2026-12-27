@@ -1153,7 +1153,18 @@ if (import.meta.main && process.argv[2] === "stage") {
                   generation === cell.generation &&
                   slot === cell.slot &&
                   leaseStillHeld(cell),
-                dispatch: (p, init) => fetch("http://" + ip + ":8288" + p, init),
+                dispatch: (p, init) => {
+                  const targetPath = p.startsWith("/e/cloud")
+                    ? "/e/" + cell.event + p.slice(8)
+                    : p;
+                  const headers = new Headers(init.headers);
+                  headers.set("Authorization", "Bearer " + cell.admin);
+                  headers.set("X-Vein-Cell-Epoch", String(cell.epoch));
+                  return fetch("http://" + ip + ":8288" + targetPath, {
+                    ...init,
+                    headers,
+                  });
+                },
               }
             : undefined,
         );

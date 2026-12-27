@@ -1,6 +1,6 @@
 {
   "name": "@vein-dev/sdk",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Ultra-fast, drop-in Inngest-compatible TypeScript SDK for the Vein durable execution engine (written in Blood).",
   "license": "MIT",
   "repository": {
@@ -237,6 +237,17 @@
         "default": "./dist/cjs/sveltekit.cjs"
       },
       "default": "./dist/sveltekit.js"
+    },
+    "./internals": {
+      "import": {
+        "types": "./dist/internals.d.ts",
+        "default": "./dist/internals.js"
+      },
+      "require": {
+        "types": "./dist/cjs/internals.d.cts",
+        "default": "./dist/cjs/internals.cjs"
+      },
+      "default": "./dist/internals.js"
     }
   },
   "scripts": {
@@ -312,6 +323,9 @@
       ],
       "sveltekit": [
         "dist/sveltekit.d.ts"
+      ],
+      "internals": [
+        "dist/internals.d.ts"
       ]
     }
   },

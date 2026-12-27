@@ -4,6 +4,7 @@ export { encryptionMiddleware } from "./encryption.js";
 export type { EncryptionMiddlewareOptions } from "./encryption.js";
 export { EventSchemas, fetch, Inngest } from "./client.js";
 export {
+  deserializeError,
   internalEvents,
   serializeError,
   NonRetriableError,

@@ -1,6 +1,9 @@
 import type { Inngest } from "./client.js";
+import { InngestExecutionV1 } from "./internals.js";
+import { isTerminalError, RetryAfterError, safeInstanceOf, serializeError } from "./errors.js";
 import type { InngestMiddleware } from "./middleware.js";
 import type {
+  EventPayload,
   FunctionOptions,
   Handler,
   TriggerOptions,
@@ -48,7 +51,15 @@ export class InngestFunction<
     return `${prefix}-${rawId}`;
   }
 
-  public getConfig(appId: string, appUrl: string): Record<string, unknown> {
+  public getConfig(opts: { baseUrl: URL | string; appPrefix: string }): Record<string, unknown>[];
+  public getConfig(appId: string, appUrl: string): Record<string, unknown>;
+  public getConfig(
+    appIdOrOpts: string | { baseUrl: URL | string; appPrefix: string },
+    appUrl?: string
+  ): Record<string, unknown> | Record<string, unknown>[] {
+    const objectForm = typeof appIdOrOpts === "object" && appIdOrOpts !== null;
+    const appId = objectForm ? appIdOrOpts.appPrefix : appIdOrOpts;
+    const resolvedUrl = objectForm ? String(appIdOrOpts.baseUrl) : (appUrl ?? "");
     const fnId = this.id(appId);
     const triggers = (this.opts.triggers ?? []).map((t) => {
       if ("cron" in t) {
@@ -69,7 +80,7 @@ export class InngestFunction<
             ? this.opts.concurrency
             : [this.opts.concurrency];
 
-    return {
+    const primary: Record<string, unknown> = {
       id: fnId,
       name: this.name,
       triggers,
@@ -91,12 +102,168 @@ export class InngestFunction<
           name: "step",
           runtime: {
             type: "http",
-            url: `${appUrl}?fnId=${encodeURIComponent(fnId)}&stepId=step`,
+            url: `${resolvedUrl}?fnId=${encodeURIComponent(fnId)}&stepId=step`,
           },
           retries: {
             attempts: this.opts.retries ?? 3,
           },
         },
+      },
+    };
+    if (!objectForm) return primary;
+    if (!this.opts.onFailure) return [primary];
+    const failureId = `${fnId}-failure`;
+    const failureConfig: Record<string, unknown> = {
+      id: failureId,
+      name: `${this.name} (failure)`,
+      triggers: [
+        {
+          event: "inngest/function.failed",
+          expression: `event.data.function_id == '${fnId}'`,
+        },
+      ],
+      retries: 0,
+      steps: {
+        step: {
+          id: "step",
+          name: "step",
+          runtime: {
+            type: "http",
+            url: `${resolvedUrl}?fnId=${encodeURIComponent(failureId)}&stepId=step`,
+          },
+          retries: { attempts: 0 },
+        },
+      },
+    };
+    return [primary, failureConfig];
+  }
+
+  public createExecution(options: {
+    version?: number;
+    data: {
+      event: EventPayload;
+      events?: EventPayload[];
+      runId: string;
+      attempt?: number;
+      maxAttempts?: number;
+    };
+    stepState?: Record<string, { id?: string; data?: unknown; error?: unknown }>;
+    requestedRunStep?: string;
+    reqArgs?: readonly any[];
+  }) {
+    const fn = this;
+    return {
+      async start(): Promise<{
+        type: string;
+        data?: unknown;
+        error?: unknown;
+        retriable?: boolean | string;
+        step?: { id: string; op?: string; displayName?: string; data?: unknown; error?: unknown; opts?: Record<string, unknown> };
+        steps?: { id: string; op?: string; displayName?: string; data?: unknown; error?: unknown; opts?: Record<string, unknown> }[];
+      }> {
+        const rawState = options.stepState ?? {};
+        const stepMap: Record<string, any> = {};
+        for (const [k, v] of Object.entries(rawState)) {
+          if (v && typeof v === "object" && "error" in v && v.error !== undefined) {
+            stepMap[k] = { error: v.error };
+          } else if (v && typeof v === "object" && "data" in v) {
+            stepMap[k] = v.data;
+          } else {
+            stepMap[k] = v;
+          }
+        }
+        const memoLookup = new Proxy(stepMap, {
+          get(target, prop) {
+            if (typeof prop === "string") {
+              if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
+              const hashed = InngestExecutionV1._internals.hashId(prop);
+              if (Object.prototype.hasOwnProperty.call(target, hashed)) return target[hashed];
+            }
+            return Reflect.get(target, prop);
+          },
+          has(target, prop) {
+            if (typeof prop === "string") {
+              if (Object.prototype.hasOwnProperty.call(target, prop)) return true;
+              const hashed = InngestExecutionV1._internals.hashId(prop);
+              if (Object.prototype.hasOwnProperty.call(target, hashed)) return true;
+            }
+            return Reflect.has(target, prop);
+          },
+          getOwnPropertyDescriptor(target, prop) {
+            if (typeof prop === "string") {
+              if (Object.prototype.hasOwnProperty.call(target, prop)) {
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+              }
+              const hashed = InngestExecutionV1._internals.hashId(prop);
+              if (Object.prototype.hasOwnProperty.call(target, hashed)) {
+                return { configurable: true, enumerable: true, value: target[hashed], writable: true };
+              }
+            }
+            return Reflect.getOwnPropertyDescriptor(target, prop);
+          },
+        });
+        const attempt = options.data.attempt ?? 0;
+        const maxAttempts = options.data.maxAttempts ?? ((fn.opts.retries ?? 3) + 1);
+        const [{ executeTurn }, { createStepTurn }] = await Promise.all([
+          import("./execution.js"),
+          import("./step.js"),
+        ]);
+        const stepTurn = createStepTurn({
+          memoizedSteps: memoLookup,
+          finalAttempt: attempt + 1 >= maxAttempts,
+          sendEvents: (payloads) => fn.client.sendWithTransport(payloads, undefined, fn),
+          appId: fn.client.id,
+          runId: options.data.runId,
+        });
+        const event = options.data.event;
+        const events = options.data.events?.length ? options.data.events : [event];
+        const ctx: any = {
+          event,
+          events,
+          step: stepTurn.step,
+          runId: options.data.runId,
+          attempt,
+          maxAttempts,
+          logger: fn.client.logger,
+        };
+        const { interrupt, result } = await executeTurn(
+          fn,
+          ctx,
+          memoLookup,
+          stepTurn,
+          options.reqArgs ?? []
+        );
+        if (interrupt) {
+          const ops = interrupt.opcodes.map((op) => ({
+            id: InngestExecutionV1._internals.hashId(op.id),
+            op: op.op,
+            displayName: op.name,
+            ...(op.data !== undefined ? { data: op.data } : {}),
+            ...(op.error !== undefined ? { error: op.error } : {}),
+            ...(op.opts !== undefined ? { opts: op.opts } : {}),
+          }));
+          if (ops.length === 1 && (ops[0]!.op === "StepRun" || ops[0]!.op === "StepError")) {
+            return { type: "step-ran", step: ops[0]! };
+          }
+          return { type: "steps-found", steps: ops };
+        }
+        if ("error" in result) {
+          const err = result.error;
+          const retriable = isTerminalError(err)
+            ? false
+            : safeInstanceOf(err, RetryAfterError)
+              ? String((err as RetryAfterError).retryAfter)
+              : true;
+          return {
+            type: "function-rejected",
+            error: serializeError(err),
+            retriable,
+          };
+        }
+        return {
+          type: "function-resolved",
+          data: result.json !== undefined ? JSON.parse(result.json) : undefined,
+        };
       },
     };
   }

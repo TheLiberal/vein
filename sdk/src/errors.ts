@@ -66,7 +66,7 @@ export class StepError extends Error {
   constructor(first: string, second?: string | ErrorData, cause?: unknown) {
     const data = typeof second === "object" && second ? deserializeError(second) : undefined;
     super(data?.message ?? first);
-    this.name = data?.name ?? "StepError";
+    this.name = data ? "Error" : "StepError";
     this.stepId = typeof second === "string" ? second : data ? first : undefined;
     if (data) this.stack = data.stack;
     this.cause = data ? data.cause : cause;
