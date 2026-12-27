@@ -1308,6 +1308,11 @@ pub fn Store.rollback_tx(mut s: Store) needs { std.sys.Fs } {
     s.rollback_if_in_tx()
 }
 
+pub fn Store.import_paused(mut s: Store) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_import_pause'", [])?
+    rows.rows.len() > 0u64
+}
+
 /// Read persisted split-brain fence state: `(fenced_epoch, observed_epoch)`.
 /// `fenced_epoch` is the highest local epoch that was itself fenced;
 /// `observed_epoch` is the highest epoch ever observed (active or from a peer/router).
