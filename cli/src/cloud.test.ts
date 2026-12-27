@@ -24,7 +24,7 @@ async function cli(args: string[], env: Record<string, string>, requests: object
   return { code: await proc.exited, stdout, stderr };
 }
 
-test("live tools share tenant auth, including metrics, pagination, polling and writes", async () => {
+test("live tools share tenant auth, including metrics, log pages and writes", async () => {
   const seen: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -37,8 +37,10 @@ test("live tools share tenant auth, including metrics, pagination, polling and w
         return new Response(null, { status: 401 });
       const path = new URL(req.url).pathname;
       seen.push(path);
-      if (path === "/metrics") return new Response("total 42");
+      if (path === "/metrics") return new Response('vein_runs_total{status="queued"} 3');
+      if (path === "/health") return Response.json({ runs: { queued: 11 } });
       if (path === "/e/cloud") return Response.json({ ids: [(await req.json()).id] });
+      if (path === "/v1/runs/run/logs") return Response.json({ logs: [], total: 0, truncated: false, nextCursor: null });
       if (path === "/v1/runs/run") return Response.json(run);
       return Response.json({ data: [run], nextCursor: null });
     },
@@ -51,33 +53,25 @@ test("live tools share tenant auth, including metrics, pagination, polling and w
       VEIN_ADMIN_TOKEN: "wrong",
       VEIN_EVENT_KEY: "local-key",
     };
-    const id = { runId: "run" },
-      write = { confirm: true };
     const requests = [
       call("status"),
-      call("metrics"),
-      call("list_apps"),
-      call("list_functions"),
-      call("sync_app", { url: "https://example.com", ...write }),
-      call("send_event", { name: "go", ...write }),
-      call("list_events"),
-      call("list_runs"),
-      call("inspect_run", id),
-      call("replay_run", { ...id, ...write }),
-      call("replay_failed", { dryRun: true }),
-      call("cancel_run", { ...id, ...write }),
-      call("realtime_publish", { channel: "a", topic: "b", data: {}, ...write }),
-      call("search_runs", { query: "x" }),
-      call("delete_env", { env: "dev", dryRun: true }),
-      call("wait_for_run", id),
-      call("trigger_and_wait", { name: "go", ...write }),
-      call("cancel_function", { functionId: "fn", dryRun: true }),
-      call("diagnose_run", id),
-      call("pause_function", { functionId: "fn", ...write }),
-      call("resume_function", { functionId: "fn", ...write }),
-      call("rewind_run", { ...id, stepId: "charge", ...write }),
-      call("cancel_run", { ...id, dryRun: true }),
-      call("cancel_run", id),
+      call("functions", { action: "list" }),
+      call("functions", { action: "sync", url: "https://example.com" }),
+      call("functions", { action: "pause", functionId: "fn" }),
+      call("functions", { action: "resume", functionId: "fn" }),
+      call("events", { action: "send", name: "go" }),
+      call("events", { action: "list" }),
+      call("runs", { query: "x" }),
+      call("run", { runId: "run" }),
+      call("run", { runId: "run", view: "logs" }),
+      call("run_action", { action: "replay", runId: "run" }),
+      call("run_action", { action: "replay", failed: true }),
+      call("run_action", { action: "cancel", runId: "run" }),
+      call("run_action", { action: "cancel", functionId: "fn" }),
+      call("run_action", { action: "rewind", runId: "run", stepId: "charge" }),
+      call("envs", { action: "list" }),
+      call("envs", { action: "delete", env: "dev" }),
+      call("realtime", { channel: "a", topic: "b", data: {} }),
       { method: "tools/list" },
     ];
     const result = await cli(["mcp", "--url", server.url.origin], env, requests);
@@ -88,20 +82,18 @@ test("live tools share tenant auth, including metrics, pagination, polling and w
       .map((line) => JSON.parse(line))
       .sort((a, b) => a.id - b.id);
     expect(replies).toHaveLength(requests.length);
-    for (const r of replies.slice(0, 23)) {
+    for (const r of replies.slice(0, -1)) {
       expect(r.error).toBeUndefined();
       expect(r.result.isError).toBeFalsy();
     }
-    expect(JSON.parse(replies[18].result.content[0].text)).toMatchObject({
-      failingStep: "charge",
-      cause: "declined",
-    });
-    expect(replies[23].error.code).toBe(-32602);
-    expect(replies[24].result.tools).toHaveLength(23);
-    for (const path of ["/v1/functions/pause", "/v1/functions/unpause", "/v1/runs/run/rewind"])
-      expect(seen).toContain(path);
-    expect(seen.filter((path) => path.endsWith("/cancel"))).toHaveLength(1);
-    expect(seen.filter((path) => path === "/e/cloud")).toHaveLength(2);
+    expect(JSON.parse(replies[0].result.content[0].text).queueDepth).toBe(3);
+    expect(replies.at(-1).result.tools).toHaveLength(8);
+    expect(seen.sort()).toEqual([
+      "/health", "/metrics", "/v1/apps", "/v1/functions", "/api/v1/apps/sync", "/v1/functions/pause",
+      "/v1/functions/unpause", "/e/cloud", "/v1/events", "/v1/runs", "/v1/runs/run", "/v1/runs/run/logs", "/v1/runs/run/replay",
+      "/v1/bulk/replay-failed", "/v1/runs/run/cancel", "/v1/bulk/cancel-fn", "/v1/runs/run/rewind",
+      "/v1/envs", "/v1/bulk/delete-env", "/v1/realtime/publish",
+    ].sort());
   } finally {
     server.stop(true);
   }
@@ -156,11 +148,14 @@ test("private login, verified non-clobbering pull and offline inspection", async
     expect((await cli(["send", "go", "--snapshot", file], env)).stderr).toContain("only with");
     expect((await cli(["runs", "--snapshot", file], env)).stdout).toContain("hello");
     const offline = await cli(["mcp", "--snapshot", file], { ...env, VEIN_CLOUD_URL: "invalid" }, [
-      call("diagnose_run", { runId: "run" }),
-      call("cancel_run", { runId: "run" }),
-      call("search_runs", { query: "hello{" }),
-      call("inspect_run", { runId: "child" }),
-      call("list_runs"),
+      call("run", { runId: "run", view: "full" }),
+      call("run_action", { action: "cancel", runId: "run" }),
+      call("runs", { query: "hello{" }),
+      call("run", { runId: "child", view: "full" }),
+      call("runs"),
+      call("runs", { eventId: "absent" }),
+      call("run", { runId: "run", view: "logs" }),
+      { method: "tools/list" },
     ]);
     const results = offline.stdout
       .trim()
@@ -172,53 +167,14 @@ test("private login, verified non-clobbering pull and offline inspection", async
     expect(parsed(2).data).toEqual([]);
     expect(parsed(3)).toMatchObject({ isFailureHandler: true, runKind: "failure", parentRunId: "run" });
     expect(parsed(4).data).toHaveLength(2);
+    expect(parsed(5).data).toEqual([]);
+    expect(results[6].error.code).toBe(-32602);
+    expect(results[7].result.tools.map((tool: any) => tool.name)).toEqual(["vein_runs", "vein_run"]);
     expect(offline.stdout).toContain("waitForEvent: payment");
     expect(offline.stdout).toContain("Unsupported offline operation");
   } finally {
     server.stop(true);
     rmSync(HOME, { recursive: true });
-  }
-});
-
-test("diagnosis distinguishes caught errors and checks observed concurrency", async () => {
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(req) {
-      const path = new URL(req.url).pathname;
-      const fn = { env: "prod", functionId: "billing" };
-      if (path === "/v1/runs/caught")
-        return Response.json({
-          ...run,
-          id: "caught",
-          error: { message: "handler crash" },
-          stepTelemetry: [{ id: "charge", op: "StepError" }],
-        });
-      if (path === "/v1/runs/queued") return Response.json({ ...fn, status: "QUEUED" });
-      if (path === "/v1/functions")
-        return Response.json({ data: [{ id: "billing", env: "prod", concurrency: { limit: 1 } }] });
-      if (!new URL(req.url).searchParams.has("cursor"))
-        return Response.json({
-          data: [{ ...fn, functionId: "billing-other", status: "RUNNING" }],
-          nextCursor: "123",
-        });
-      return Response.json({ data: [{ ...fn, status: "RUNNING" }], nextCursor: null });
-    },
-  });
-  try {
-    const result = await cli(
-      ["mcp", "--url", server.url.origin],
-      {},
-      ["caught", "queued"].map((runId) => call("diagnose_run", { runId })),
-    );
-    const replies = result.stdout
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(JSON.parse(line).result.content[0].text));
-    expect(replies.find((r) => r.runId === "caught")).toMatchObject({ failingStep: null, cause: "handler crash" });
-    expect(replies.find((r) => r.runId === "queued").blockingReason).toContain("concurrency limit reached");
-  } finally {
-    server.stop(true);
   }
 });
 
@@ -243,7 +199,7 @@ test("saved credentials stay on their origin and metrics refuses redirects", asy
   try {
     const env = { HOME, VEIN_CLOUD_URL: remote.url.origin };
     expect((await cli(["login"], { ...env, VEIN_CLOUD_TOKEN: "private", VEIN_TENANT_ID: tenant })).code).toBe(0);
-    const result = await cli(["mcp", "--url", remote.url.origin], env, [call("metrics")]);
+    const result = await cli(["mcp", "--url", remote.url.origin], env, [call("status")]);
     expect(JSON.parse(result.stdout).result.isError).toBeTrue();
     expect(
       (await cli(["status", "--url", local.url.origin], { ...env, VEIN_CLOUD_URL: local.url.origin })).code,
@@ -305,10 +261,26 @@ test("single key selects Cloud for CLI and MCP, including previews and compariso
     const env = {VEIN_API_KEY:key,VEIN_CLOUD_URL:server.url.origin};
     for (const cmd of [["envs"],["webhooks"],["apps"],["diff","a","b"],["replay","--failed","--dry-run","--fn","fn","--env","dev"],["cancel","--fn","fn","--env","dev","--dry-run"]])
       expect((await cli(cmd,env)).code).toBe(0);
-    const mcp = await cli(["mcp"],env,[call("diff_runs",{runA:"a",runB:"b"})]);
-    expect(JSON.parse(JSON.parse(mcp.stdout).result.content[0].text).status).toEqual(["FAILED","FAILED"]);
+    const mcp = await cli(["mcp"],env,[call("run",{runId:"a"})]);
+    expect(JSON.parse(JSON.parse(mcp.stdout).result.content[0].text).status).toBe("FAILED");
     expect(seen.slice(0,3)).toEqual(["/v1/envs","/v1/webhooks","/v1/apps"]);
     expect(seen.filter(path=>path.startsWith("/v1/preview/"))).toEqual(["/v1/preview/replay-failed","/v1/preview/cancel-fn"]);
-    expect(seen.filter(path=>path.startsWith("/v1/runs/"))).toHaveLength(4);
+    expect(seen.filter(path=>path.startsWith("/v1/runs/"))).toHaveLength(3);
   } finally {server.stop(true);}
+});
+
+test("MCP forwards direct mutations and surfaces read-key denial from Cloud", async () => {
+  const key = "vein_ro_" + tenant + "_" + "b".repeat(43);
+  const seen: unknown[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    seen.push([req.method, new URL(req.url).pathname, req.headers.get("authorization"), await req.json()]);
+    return new Response("read only", { status: 403 });
+  } });
+  try {
+    const reply = await cli(["mcp"], { VEIN_API_KEY: key, VEIN_CLOUD_URL: server.url.origin }, [
+      call("run_action", { action: "cancel", functionId: "fn", env: "dev" }),
+    ]);
+    expect(seen).toEqual([["POST", "/v1/bulk/cancel-fn", "Bearer " + key, { functionId: "fn", env: "dev" }]]);
+    expect(JSON.parse(reply.stdout).result.content[0].text).toContain("HTTP 403");
+  } finally { server.stop(true); }
 });

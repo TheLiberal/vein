@@ -598,6 +598,7 @@ CREATE TABLE IF NOT EXISTS run_claims (
     let has_reclaimed = false
     let has_throttle_key = false
     let has_throttle_deferred = false
+    let has_logs = false
     let has_origin = false
     let has_token_required = false
     for i in 0..runs_ti.rows.len() {
@@ -613,10 +614,29 @@ CREATE TABLE IF NOT EXISTS run_claims (
         if col_name == "reclaimed" { has_reclaimed = true }
         if col_name == "throttle_key" { has_throttle_key = true }
         if col_name == "throttle_deferred" { has_throttle_deferred = true }
+        if col_name == "logs_truncated" { has_logs = true }
         if col_name == "origin_parent_id" { has_origin = true }
         if col_name == "token_required" { has_token_required = true }
     }
     let _ = db.exec("BEGIN IMMEDIATE")?
+    if !has_logs {
+        let _ = db.exec("ALTER TABLE runs ADD COLUMN logs_truncated INTEGER NOT NULL DEFAULT 0")?
+    }
+    // At most 1000 entries of 6144 bytes per run, including JSON metadata.
+    let _ = db.exec(r#"
+CREATE TABLE IF NOT EXISTS run_logs (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, env TEXT NOT NULL, run_id TEXT NOT NULL,
+ entry TEXT NOT NULL CHECK(length(CAST(entry AS BLOB))<=6144)
+);
+CREATE INDEX IF NOT EXISTS idx_run_logs ON run_logs(env,run_id,id);
+CREATE TRIGGER IF NOT EXISTS prune_run_logs AFTER DELETE ON runs BEGIN
+ DELETE FROM run_logs WHERE env=old.env AND run_id=old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS bound_run_logs AFTER INSERT ON run_logs BEGIN
+ DELETE FROM run_logs WHERE id=(SELECT id FROM run_logs WHERE env=new.env AND run_id=new.run_id ORDER BY id DESC LIMIT 1 OFFSET 1000);
+ UPDATE runs SET logs_truncated=1 WHERE changes()>0 AND id=new.run_id AND logs_truncated=0;
+END;
+"#)?
     // Live parent pointers are cleared on settlement. Retain provenance separately
     // so reads never affect wakeups, replay, or cancellation.
     if !has_origin {
@@ -4403,6 +4423,117 @@ pub fn Store.bulk_action(mut s: Store, env: str, fn_id: str, action: str, previe
     if action == "delete" { return s.delete_env(env, ts_now)? }
     if action == "cancel" { return s.cancel_fn_runs(env, fn_id, ts_now)? }
     s.replay_failed_runs(env, fn_id, ts_now)?
+}
+
+// The SDK sends ASCII JSON. Ignore malformed optional diagnostics.
+pub fn Store.record_logs(mut s: Store, run: RunRecord, raw: str, truncated: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    if truncated {
+        let target: Vec<bsqlite.OwnedVal> = [txt(run.id.clone()), num(run.claim_gen)]
+        let _ = s.db.exec_params("UPDATE runs SET logs_truncated=1 WHERE id=? AND status='RUNNING' AND claim_gen=?", target.view_of())?
+    }
+    if raw.len() > 6144 { return }
+    let p: Vec<bsqlite.OwnedVal> = [txt(raw), txt(run.id.clone()), num(run.claim_gen)]
+    let _ = s.db.exec_params(r#"
+INSERT OR IGNORE INTO run_logs(env,run_id,entry)
+SELECT r.env,r.id,json_object('ts',json_extract(j.value,'$.ts'),'stepId',json_extract(j.value,'$.stepId'),
+ 'level',json_extract(j.value,'$.level'),'message',json_extract(j.value,'$.message'),
+ 'meta',j.value -> 'meta') FROM runs r,
+ json_each(CASE WHEN json_valid(?1) THEN ?1 ELSE '[]' END) j
+WHERE r.id=?2 AND r.status='RUNNING' AND r.claim_gen=?3
+ AND CASE WHEN j.type='object' THEN
+   json_extract(j.value,'$.level') IN ('debug','info','warn','error')
+   AND json_type(j.value,'$.ts')='integer'
+   AND json_type(j.value,'$.message')='text'
+   AND length(CAST(json_extract(j.value,'$.message') AS BLOB))<=4096
+   AND json_type(j.value,'$.stepId') IN ('null','text')
+ END
+LIMIT 100
+"#, p.view_of())?
+}
+
+pub fn Store.logs_json(mut s: Store, id: str, step: str, level: str, search: str, cursor: i64, limit: i64) -> Option<str>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [txt(id), txt(step), txt(level), txt(search), num(cursor), num(limit + 1)]
+    let rows = s.db.query_params(r#"
+WITH filtered AS (
+ SELECT l.id,entry FROM runs r JOIN run_logs l ON l.env=r.env AND l.run_id=r.id
+ WHERE r.id=?1 AND (?2='' OR json_extract(entry,'$.stepId')=?2)
+ AND (?3='' OR json_extract(entry,'$.level')=?3)
+ AND (?4='' OR instr(lower(json_extract(entry,'$.message')),lower(?4))
+ OR instr(lower(json_extract(entry,'$.meta')),lower(?4)))
+), page AS (SELECT * FROM filtered WHERE id>?5 ORDER BY id LIMIT ?6)
+SELECT page.id,page.entry,(SELECT count(*) FROM filtered),r.logs_truncated
+FROM runs r LEFT JOIN page ON 1 WHERE r.id=?1 ORDER BY page.id
+"#, p.view_of())?
+    if rows.rows.len() == 0 { return .None }
+    let data = ""
+    let next = "null"
+    for i in 0..std.num.min(rows.rows.len(), limit.to_u64()) {
+        let entry = cell_str(rows, i, 1)
+        if entry.is_empty() { break }
+        if i > 0 { data.push(",") }
+        let seq = cell_i64(rows, i, 0)
+        data.push("{\"id\":\"$seq\",${entry[1..entry.len()]}")
+        if i + 1 == limit.to_u64() && rows.rows.len() > limit.to_u64() { next = json_quote("$seq") }
+    }
+    let lost = cell_i64(rows, 0, 3) != 0
+    .Some("{\"logs\":[$data],\"nextCursor\":$next,\"truncated\":$lost,\"total\":${cell_i64(rows, 0, 2)}}")
+}
+
+// Avoid transferring large payloads to MCP even before its final response budget.
+pub fn Store.auto_inspect(mut s: Store, id: str) -> Option<str>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    let p: Vec<bsqlite.OwnedVal> = [txt(id)]
+    let rs = s.db.query_params(r#"
+SELECT length(CAST(steps_json AS BLOB))+length(CAST(event_json AS BLOB))+
+ length(CAST(output_json AS BLOB))+length(CAST(error_json AS BLOB))+length(CAST(step_telemetry AS BLOB))
+ FROM runs WHERE id=?
+"#, p.view_of())?
+    if rs.rows.len() == 0 { return .None }
+    if cell_i64(rs, 0, 0) > 22000 { return s.inspect_steps(id, "")? }
+    s.get_run_json(id)?
+}
+
+pub fn Store.inspect_steps(mut s: Store, id: str, step: str) -> Option<str>
+    needs { std.sys.Fs } fails { bsqlite.Error }
+{
+    if !step.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [txt(id), txt(step)]
+        let rs = s.db.query_params("SELECT CASE j.type WHEN 'text' THEN json_quote(j.value) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null' ELSE CAST(j.value AS TEXT) END FROM runs r,json_each(r.steps_json) j WHERE r.id=? AND j.key=?", p.view_of())?
+        if rs.rows.len() == 0 { return .None }
+        return .Some(cell_str(rs, 0, 0))
+    }
+    let p: Vec<bsqlite.OwnedVal> = [txt(id)]
+    let rs = s.db.query_params("SELECT env,fn_id,status,attempt,step_telemetry FROM runs WHERE id=?", p.view_of())?
+    if rs.rows.len() == 0 { return .None }
+    let times = Map.new<str, str>()
+    let telemetry = std.json.decode<std.json.Value>("[${cell_str(rs, 0, 4)}]") ?? std.json.Value.Null
+    if telemetry is .List { items } {
+        for item in items.view_of() {
+            if item.get_view("durationMs") is .Some(ms) {
+                times.insert(op_string(item, "id"), "$ms")
+            }
+        }
+    }
+    let steps = s.db.query_params(r#"
+SELECT j.key, CASE WHEN j.type='object' THEN json_type(j.value,'$.error') ELSE NULL END,
+ length(CAST(j.value AS BLOB)) FROM runs r,json_each(r.steps_json) j WHERE r.id=?
+"#, p.view_of())?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":${json_quote(id)},\"env\":${json_quote(cell_str(rs, 0, 0))},\"functionId\":${json_quote(cell_str(rs, 0, 1))},\"status\":${json_quote(cell_str(rs, 0, 2))},\"attempt\":${cell_i64(rs, 0, 3)},\"steps\":[")
+    for i in 0..steps.rows.len() {
+        let key = cell_str(steps, i, 0)
+        let status = if cell_str(steps, i, 1).is_empty() { "COMPLETED" } else { "FAILED" }
+        let duration = times.lookup(key) ?? "null"
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"stepId\":${json_quote(key)},\"status\":\"$status\",\"durationMs\":$duration,\"outputBytes\":${cell_i64(steps, i, 2)}}")
+    }
+    out.push_str("]}")
+    .Some(std.bytes.Bytes.into_str(move out) ?? "{}")
 }
 
 pub fn Store.get_run_json(mut s: Store, run_id: str) -> Option<str>

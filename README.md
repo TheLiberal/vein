@@ -24,7 +24,7 @@
   - Bulk function cancellation (`vein cancel --fn <id>`)
   - Zero-RAM durable sleeps & `waitForEvent` with CEL expression evaluation
   - Built-in dark-mode Inspector UI at `http://localhost:8288/`
-- **AI-Native MCP Server (`vein mcp`):** 23 MCP tools + 3 live resources so Claude Code, Cursor, Codex, and Antigravity can inspect step traces, emit test events, sync apps, and replay failed runs directly.
+- **AI-Native MCP Server (`vein mcp`):** 8 MCP tools + 3 live resources so Claude Code, Cursor, Codex, and Antigravity can inspect step traces, emit test events, sync apps, and replay failed runs directly.
 
 ## Quick Start (Zero Blood Install Required)
 
@@ -65,26 +65,28 @@ The VPS command above requires a source-built engine. The CLI can download a rel
 
 With the built CLI on PATH, preview `vein mcp install --client all --skill --dry-run`. Choose a client and remove `--dry-run` to install. The [agent reference](docs-site/public/llms-full.txt) covers local `vein test`, bounded `vein diff`, inventory, bulk previews and owner-only snapshot imports with `vein push`. Confirmed imports create a paused cell by default. Overwriting the selected tenant requires `--replace --confirm`. On enabled Cloud deployments, set just `VEIN_API_KEY` to a tenant read key (`vein_ro_`) or write key (`vein_rw_`).
 
-Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The 23 tools below are in the repository CLI. The npm 0.4.0 CLI has fewer tools and requires an existing engine for local development. The [tool and resource reference](docs-site/content/docs/cli-and-mcp.mdx) lists parameters and authentication settings.
+Run `node cli/dist/cli.js mcp` over stdio from the checkout above. The [CLI and MCP reference](docs-site/content/docs/cli-and-mcp.mdx) covers all eight tools. MCP writes execute immediately. Configure permissions in your agent harness or use a scoped `vein_ro_` key for read-only access.
 
-| Task | Tools |
+| Tool | Purpose |
 |---|---|
-| Inspect the engine | `vein_status`, `vein_metrics`, `vein_list_apps`, `vein_list_functions` |
-| Register apps and send events | `vein_sync_app`, `vein_send_event`, `vein_list_events`, `vein_trigger_and_wait` |
-| Trace runs | `vein_list_runs`, `vein_search_runs`, `vein_inspect_run`, `vein_diff_runs`, `vein_wait_for_run`, `vein_diagnose_run` |
-| Dispatch and rewind | `vein_pause_function`, `vein_resume_function`, `vein_rewind_run` |
-| Replay or cancel | `vein_replay_run`, `vein_replay_failed`, `vein_cancel_run`, `vein_cancel_function` |
-| Publish and manage environments | `vein_realtime_publish`, `vein_delete_env` |
+| `vein_status` | Read health, apps, queue depth and metrics |
+| `vein_functions` | List, sync, pause or resume functions |
+| `vein_events` | List or send events |
+| `vein_runs` | Search and filter paginated runs |
+| `vein_run` | Read a summary, one step, logs or the full trace |
+| `vein_run_action` | Replay, cancel or rewind |
+| `vein_envs` | List environments or delete a non-production environment |
+| `vein_realtime` | Publish to a channel and topic |
 
-Read `vein://status`, `vein://functions` and `vein://runs/failed` for health, registered functions and recent failures.
+For long traces, start with `vein inspect RUN_ID --compact`. Use `vein inspect RUN_ID --step STEP_ID` for one payload or `vein logs RUN_ID --step STEP_ID --level warn` for one page of function logs. Follow a run with `vein tail --run RUN_ID`. Use `vein_run` with `view: "logs"` for filtered pages. MCP automatically summarizes large runs and returns continuation cursors for log pages. Logs are stored separately from encrypted payloads. Keep sensitive data out of logger calls.
 
-`vein://functions` shows 25 compact registrations. Continue with `vein_list_functions` using `compact: true` and the returned `nextCursor` as `cursor` (default limit 25, maximum 100). Omit `compact` for full registrations. Extended scheduling, step telemetry, lineage and failure-handler markers require engine support and are absent from v0.4.2 at `e1f831c`. Both event tools accept `env`. After delivery, `vein_trigger_and_wait` reports unmatched event names early. See the [CLI and MCP reference](docs-site/content/docs/cli-and-mcp.mdx).
+Read `vein://status`, `vein://functions` and `vein://runs/failed` for health, registered functions and recent failures. For paginated lists, pass `nextCursor` as `cursor` with the same filters.
 
 ### Cloud targets and offline inspection
 
-On deployments with the Cloud management route enabled, set `VEIN_CLOUD_TOKEN` and `VEIN_TENANT_ID` in your secret manager. Run `vein login` to save them locally if needed. Use `vein mcp --url https://api.vein.run` for the same 23 tools. Cloud MCP writes require confirmation. `VEIN_CLOUD_TENANT_ID` is a fallback for `VEIN_TENANT_ID`.
+On deployments with the Cloud management route enabled, set `VEIN_CLOUD_TOKEN` and `VEIN_TENANT_ID` in your secret manager. Run `vein login` to save them locally if needed. Use `vein mcp --url https://api.vein.run` for the same 8 tools. `VEIN_CLOUD_TENANT_ID` is a fallback for `VEIN_TENANT_ID`.
 
-With a matching engine or updated Cloud deployment, use `vein pause my-function`, `vein resume my-function` or `vein rewind RUN_ID --step STEP_ID`. All three default to `prod` and accept `--env`, `--url` and `--json`. Rewind repeats the selected step and can repeat external effects. These three MCP tools require `dryRun: true` or `confirm: true` locally and on Cloud.
+With a matching engine or updated Cloud deployment, use `vein pause my-function`, `vein resume my-function` or `vein rewind RUN_ID --step STEP_ID`. All three default to `prod` and accept `--env`, `--url` and `--json`. Rewind repeats the selected step and can repeat external effects.
 
 Owners can run `vein pull --out ./vein-prod.db` and inspect the copy with `vein runs --snapshot ./vein-prod.db` or `vein mcp --snapshot ./vein-prod.db` on Node 22.13+. Offline inspection never starts workers. Protect this file like production data.
 
@@ -94,7 +96,7 @@ Owners can run `vein pull --out ./vein-prod.db` and inspect the copy with `vein 
 |---|---|
 | `engine/` | Pure-Blood durable execution engine (`bsqlite` WAL, `http`, `schedule` cron, CEL evaluator, built-in Inspector UI) |
 | `sdk/` | Zero-dependency, ultra-fast drop-in TypeScript SDK (`@vein-dev/sdk`) |
-| `cli/` | Full-featured `vein` CLI + 23-tool Model Context Protocol (`vein mcp`) server |
+| `cli/` | Full-featured `vein` CLI + 8-tool Model Context Protocol (`vein mcp`) server |
 | `examples/` | 3 open-source showcase apps (`ai-research-pipeline`, `human-in-the-loop-approvals`, `webhook-fanout-engine`) |
 | `site/` | Crimson Glass marketing site and docs |
 | `cloud/` | Open-source Vein Cloud HA stack (Cloudflare Edge + DO Journal, PlanetScale 3-region quorum, Fly.io NVMe cell pool, Console UI, AWS standby) — see [Self-Hosted HA Guide](./cloud/SELF_HOSTING_HA.md) |

@@ -22,7 +22,8 @@ export async function executeTurn(
   controller: StepTurnController,
   reqArgs: readonly any[] = [],
   appId = fn.client.id,
-  failureAlias = false
+  failureAlias = false,
+  capture?: (level: string, args: unknown[]) => void
 ): Promise<{ interrupt?: StepInterrupt; result: { json?: string; error?: unknown } }> {
   const client = fn.client;
   let handler = fn.fn;
@@ -73,7 +74,7 @@ export async function executeTurn(
       controller.setSteps(steps);
       const outputHooks = [...hooks].reverse();
       for (const hook of outputHooks) await hook.afterMemoization?.();
-      ctx.logger = replayLogger(ctx.logger, () => Boolean(_currentAsyncCtx()?.inHandler && controller.replaying));
+      ctx.logger = replayLogger(ctx.logger, () => Boolean(_currentAsyncCtx()?.inHandler && controller.replaying), capture);
       for (const hook of hooks) await hook.beforeExecution?.();
       try {
         const outcome = await Promise.race([

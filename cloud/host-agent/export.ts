@@ -173,7 +173,7 @@ export async function managementRequest(
     return grant.scope === "owner" ? snapshot(grant, req.signal) : deny(403);
   const read =
     req.method === "GET" &&
-    /^\/(health|metrics|v1\/(apps|events|functions|runs(\/[\w-]+)?))$/.test(
+    /^\/(health|metrics|v1\/(apps|events|functions|runs(\/[\w-]+(\/logs|\/steps\/[^/]+)?)?))$/.test(
       pathname,
     );
   const preview =

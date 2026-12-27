@@ -37,7 +37,7 @@ export function Select({
       <BaseSelect.Trigger
         aria-label={ariaLabel}
         className={cn(
-          "flex h-9 w-full items-center justify-between gap-2 rounded-md border border-border bg-background/70 px-3 text-sm text-foreground shadow-xs transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
+          "btn-3d-neutral flex h-9 w-full items-center justify-between gap-2 rounded-lg px-3 text-sm text-foreground transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer",
           className,
         )}
       >

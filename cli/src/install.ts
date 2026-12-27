@@ -26,10 +26,10 @@ When vein_run_action is present, compose these eight live MCP tools:
 - vein_status checks engine health and metrics.
 - vein_functions lists registrations, syncs apps and pauses or resumes functions.
 - vein_events lists events or sends one.
-- vein_runs searches and filters runs. Start with a small page and follow nextCursor via cursor.
-- vein_run inspects one run. Start with the summary, then fetch the relevant step or log page when available.
+- vein_runs searches and filters runs. Start with limit 10 and follow nextCursor via cursor.
+- vein_run inspects one run. Start with view summary, use step or logs for detail, and full for payloads.
 - vein_run_action replays, cancels or rewinds runs.
-- vein_envs lists or deletes environments.
+- vein_envs lists environments or deletes a non-production environment.
 - vein_realtime publishes channel messages.
 
 To investigate a failure, filter runs by function and environment, inspect the failed run and a successful one,
@@ -40,9 +40,11 @@ On the eight-tool server, writes execute directly within the key's scope. Config
 Check the target environment and run IDs. Replay and rewind can repeat side effects.
 Reference: https://vein.run/llms-full.txt
 `;
-// Exact bytes shipped by the first installer. Never replace a customized skill.
-const previousSkillHash =
-  "56c224f7e429609f166bbfc89ea29482cdd39c26479b44f9451c36a76792e4c6";
+// Exact bytes shipped by previous installers. Never replace a customized skill.
+const previousSkillHashes = new Set([
+  "56c224f7e429609f166bbfc89ea29482cdd39c26479b44f9451c36a76792e4c6",
+  "0b70e867743c2fdc0b0da7f1d7c387474514ddd8b8413ed67f7d3962cebd8c41",
+]);
 const table = (x: unknown) => !!x && typeof x === "object" && !Array.isArray(x);
 const command = { command: "vein", args: ["mcp"] };
 function merge(raw: string, codex: boolean) {
@@ -117,7 +119,7 @@ export function install(
       isSkill &&
       before !== undefined &&
       before !== skill &&
-      createHash("sha256").update(before).digest("hex") !== previousSkillHash
+      !previousSkillHashes.has(createHash("sha256").update(before).digest("hex"))
     )
       throw Error("Refusing to overwrite custom skill " + file);
     const after = isSkill ? skill : merge(before ?? (codex ? "" : "{}"), codex);

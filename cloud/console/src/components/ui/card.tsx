@@ -9,7 +9,7 @@ export function Card({
     <div
       data-slot="card"
       className={cn(
-        "rounded-xl border border-border bg-card/90 text-card-foreground shadow-sm",
+        "surface-raised rounded-xl text-card-foreground",
         className,
       )}
       {...props}

@@ -25,6 +25,8 @@ priv const R_LIST_APPS: u32 = 6
 priv const R_LIST_FNS: u32 = 7
 priv const R_LIST_EVENTS: u32 = 8
 priv const R_LIST_RUNS: u32 = 9
+priv const R_RUN_LOGS: u32 = 39
+priv const R_RUN_STEP: u32 = 40
 priv const R_GET_RUN: u32 = 10
 priv const R_CANCEL_RUN: u32 = 11
 priv const R_REPLAY_RUN: u32 = 12
@@ -409,6 +411,8 @@ priv layer VeinApp(
         b.add(.Get, "/v1/functions", R_LIST_FNS)?
         b.add(.Get, "/v1/events", R_LIST_EVENTS)?
         b.add(.Get, "/v1/runs", R_LIST_RUNS)?
+        b.add(.Get, "/v1/runs/{id}/logs", R_RUN_LOGS)?
+        b.add(.Get, "/v1/runs/{id}/steps/{step}", R_RUN_STEP)?
         b.add(.Get, "/v1/runs/{id}", R_GET_RUN)?
         b.add(.Post, "/v1/functions/pause", R_PAUSE)?
         b.add(.Post, "/v1/functions/unpause", R_UNPAUSE)?
@@ -467,7 +471,7 @@ priv layer VeinApp(
         }
         let is_epoch_exempt = is_probe_or_cors || route_id == R_METRICS
         let is_admin_route = match route_id {
-            R_PREVIEW_CANCEL | R_PREVIEW_REPLAY | R_PREVIEW_DELETE | R_SCOPED_DELETE | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_GET_RUN | R_PAUSE | R_UNPAUSE | R_REWIND | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
+            R_PREVIEW_CANCEL | R_PREVIEW_REPLAY | R_PREVIEW_DELETE | R_SCOPED_DELETE | R_METRICS | R_APP_SYNC | R_LIST_APPS | R_LIST_FNS | R_LIST_EVENTS | R_LIST_RUNS | R_RUN_LOGS | R_RUN_STEP | R_GET_RUN | R_PAUSE | R_UNPAUSE | R_REWIND | R_CANCEL_RUN | R_REPLAY_RUN | R_REPLAY_FAILED | R_BULK_CANCEL | R_DELETE_ENV | R_SEARCH_RUNS => true
             _ => false
         }
 
@@ -973,10 +977,45 @@ priv layer VeinApp(
                     .Err(e) => storage_unavailable_response(e)
                 }
             }
-            R_GET_RUN => {
+            R_GET_RUN | R_RUN_LOGS | R_RUN_STEP => {
                 let id = req.param(0) ?? ""
+                let raw = std.text.from_utf8_slice(req.query()) ?? ""
+                let pairs = try { http.parse_query_pairs(raw)? } catch {
+                    _ => return json_response(400u16, "{}")
+                }
+                let compact = ""
+                let step = ""
+                let level = ""
+                let search = ""
+                let limit: i64 = 50
+                let cursor: i64 = 0
+                for (key, val) in pairs.view_of() {
+                    if key == "compact" { compact = val.clone() }
+                    if key == "stepId" { step = val.clone() }
+                    if key == "level" { level = val.clone() }
+                    if key == "q" { search = val.clone() }
+                    if key == "limit" { limit = std.num.parse_i64(val.clone()) ?? 0 }
+                    if key == "cursor" { cursor = std.num.parse_i64(val.clone()) ?? -1 }
+                }
+                if route_id == R_RUN_STEP {
+                    step = ""
+                    try { std.url.decode_segment(req.param(1) ?? "", mut step)? } catch {
+                        _ => return json_response(400u16, "{}")
+                    }
+                }
+                if limit < 1 || limit > 200 || cursor < 0 {
+                    return json_response(400u16, r#"{"error":"Expected limit 1-200 and nonnegative cursor"}"#)
+                }
                 let res: Result<Option<str>, bsqlite.Error> = std.sync.Shared.with_mutex(store_lock, { mut st =>
-                    try { st.get_run_json(id.clone())? }
+                    if route_id == R_RUN_LOGS {
+                        try { st.logs_json(id.clone(), step.clone(), level.clone(), search.clone(), cursor, limit)? }
+                    } else if route_id == R_RUN_STEP || !step.is_empty() {
+                        try { st.inspect_steps(id.clone(), step.clone())? }
+                    } else if compact == "auto" {
+                        try { st.auto_inspect(id.clone())? }
+                    } else if compact == "true" {
+                        try { st.inspect_steps(id.clone(), "")? }
+                    } else { try { st.get_run_json(id.clone())? } }
                 })
                 match res {
                     .Ok(.Some(body)) => json_response(200u16, body)
@@ -1202,6 +1241,16 @@ priv layer VeinApp(
                     }
                 }
                 let headers = http.ClientHeaders.new()
+                if parsed.get_view("logsTruncated") is .Some(flag) {
+                    if (flag.as_str() ?? "") == "true" {
+                        let _ = try headers.append("x-vein-logs-truncated", "true")
+                    }
+                }
+                if parsed.get_view("logs") is .Some(logs) {
+                    if logs.as_str() is .Some(raw_logs) {
+                        let _ = try headers.append("x-vein-logs", raw_logs)
+                    }
+                }
                 if parsed.get_view("noRetry") is .Some(nrv) {
                     if nrv.as_bool() is .Some(b) {
                         let _ = try headers.append("x-inngest-no-retry", if b { "true" } else { "false" })

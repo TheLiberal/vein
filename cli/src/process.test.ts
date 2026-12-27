@@ -12,7 +12,7 @@ test("all HTTP commands send admin auth and exit nonzero on errors", async () =>
     return Response.json({ error: "denied" }, { status: 403 });
   } });
   try {
-    for (const command of ["status", "doctor", "sync http://localhost", "send test", "functions", "runs", "events", "inspect x", "pause fn", "resume fn", "rewind run --step s", "cancel x", "cancel --fn x", "replay x", "replay --failed"]) {
+    for (const command of ["status", "doctor", "sync http://localhost", "send test", "functions", "runs", "events", "inspect x", "logs x", "tail --run x", "pause fn", "resume fn", "rewind run --step s", "cancel x", "cancel --fn x", "replay x", "replay --failed"]) {
       const proc = Bun.spawn([...cli, ...command.split(" ")], {
         env: { ...process.env, VEIN_ADMIN_TOKEN: "test", VEIN_BASE_URL: server.url.href },
         stdout: "pipe", stderr: "pipe",
@@ -65,12 +65,12 @@ while true; do sleep 0.05; done
   });
 }
 
-test("stdio cancellation interrupts a wait even in the same input chunk, without a late response", async () => {
+test("stdio cancellation interrupts a run read even in the same input chunk, without a late response", async () => {
   const server = Bun.serve({ port: 0, fetch: () => Response.json({ status: "WAITING" }) });
   const proc = Bun.spawn([...cli, "mcp", "--url", server.url.href], { stdin: "pipe", stdout: "pipe" });
   try {
     proc.stdin.write([
-      { id: 1, method: "tools/call", params: { name: "vein_wait_for_run", arguments: { runId: "x", timeoutMs: 1200 } } },
+      { id: 1, method: "tools/call", params: { name: "vein_run", arguments: { runId: "x" } } },
       { method: "notifications/cancelled", params: { requestId: 1 } },
       { id: 2, method: "ping" },
     ].map(req => JSON.stringify({ jsonrpc: "2.0", ...req }) + "\n").join(""));
@@ -128,5 +128,44 @@ test("send and functions reject unknown flags before HTTP", async () => {
       expect(await proc.exited).toBe(1);
     }
     expect(hits).toBe(0);
+  } finally { server.stop(true); }
+});
+
+test("tail prints JSON lines and follows the last observed log cursor", async () => {
+  const paths: string[] = [];
+  const server = Bun.serve({ port: 0, fetch(req) {
+    paths.push(req.url);
+    if (paths.length > 1) return new Response("shutdown", { status: 503 });
+    return Response.json({ logs: [{ id: "91", message: "one" }], nextCursor: null });
+  } });
+  const proc = Bun.spawn([...cli, "tail", "--run", "r", "--url", server.url.href], { stdout: "pipe", stderr: "pipe" });
+  try {
+    expect(await new Response(proc.stdout).json()).toEqual({ runId: "r", id: "91", message: "one" });
+    expect(paths[1]).toContain("cursor=91");
+  } finally { proc.kill(); server.stop(true); }
+});
+
+test("logs and inspect encode filters and step IDs independently", async () => {
+  const paths: string[] = [];
+  const server = Bun.serve({ port: 0, fetch(req) {
+    paths.push(req.url.slice(server.url.origin.length));
+    return Response.json({ logs: [], nextCursor: null, truncated: false, total: 0 });
+  } });
+  try {
+    for (const command of [
+      ["inspect", "run", "--compact"],
+      ["inspect", "run", "--step", "one"],
+      ["inspect", "run", "--step", "a/b"],
+      ["logs", "run", "--step", "a/b", "--level", "warn", "--search", "a & b", "--limit", "3", "--cursor", "4"],
+    ]) {
+      const proc = Bun.spawn([...cli, ...command, "--url", server.url.href], { stdout: "pipe" });
+      expect(await proc.exited).toBe(0);
+    }
+    expect(paths).toEqual([
+      "/v1/runs/run?compact=true",
+      "/v1/runs/run/steps/one",
+      "/v1/runs/run?stepId=a%2Fb",
+      "/v1/runs/run/logs?stepId=a%2Fb&level=warn&q=a%20%26%20b&limit=3&cursor=4",
+    ]);
   } finally { server.stop(true); }
 });

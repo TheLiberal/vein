@@ -35,9 +35,9 @@ Older servers may require explicit confirmation for writes. The CLI examples wor
 - vein_functions lists registrations, syncs an app and pauses or resumes functions.
 - vein_events lists events or sends a new event.
 - vein_runs lists or searches runs by function, environment and status.
-- vein_run inspects one run. Start with its summary and request a step or page of logs when available.
+- vein_run inspects one run. Start with view summary, use step or logs for detail, and full for payloads.
 - vein_run_action replays, cancels or rewinds runs, including bulk replay and cancellation.
-- vein_envs lists or deletes environments.
+- vein_envs lists environments or deletes a non-production environment.
 - vein_realtime publishes a message to a channel.
 
 Compose small calls. To investigate a failure, filter vein_runs by function and environment, then use
