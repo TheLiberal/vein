@@ -39,7 +39,7 @@ function managementScope(method: string, pathname: string) {
   if (method === "GET" && pathname === "/v1/snapshot") return "owner" as const;
   if (
     (method === "GET" &&
-      /^\/(health|metrics|v1\/(envs|webhooks|apps|events|functions|runs(\/[\w-]+)?))$/.test(
+      /^\/(health|metrics|v1\/(envs|webhooks|apps|events|functions|runs(\/[\w-]+(\/logs|\/steps\/[^/]+)?)?))$/.test(
         pathname,
       )) ||
     (method === "POST" &&

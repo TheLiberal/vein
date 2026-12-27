@@ -174,6 +174,8 @@ export async function connect(opts: ConnectOptions): Promise<WorkerConnection> {
                 claimToken: item.claimToken ?? "",
                 status: resp.status,
                 body: respBody,
+                logs: resp.headers.get("x-vein-logs") ?? undefined,
+                logsTruncated: resp.headers.get("x-vein-logs-truncated") ?? undefined,
                 noRetry,
                 retryAfter,
                 attempt: item.payload?.ctx?.attempt ?? 0,

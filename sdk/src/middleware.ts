@@ -40,7 +40,7 @@ export function initializeMiddleware({ client, fn }: MiddlewareInitArgs) {
 
 // Wrap the final middleware-provided logger, including child loggers. Keep
 // custom methods bound to their original receiver (e.g. private class fields).
-export function replayLogger(logger: Logger, replaying: () => boolean): Logger {
+export function replayLogger(logger: Logger, replaying: () => boolean, capture?: (level: string, args: unknown[]) => void): Logger {
   const target = typeof logger === "function" ? (() => {}) : Object.create(logger);
   return new Proxy(target, {
     apply(_, receiver, args) {
@@ -51,8 +51,9 @@ export function replayLogger(logger: Logger, replaying: () => boolean): Logger {
       if (typeof value !== "function") return value;
       return (...args: any[]) => {
         if (replaying() && ["info", "warn", "debug", "error", "trace", "fatal", "log"].includes(String(key))) return;
+        capture?.(String(key), args);
         const result = outsideHandler(() => value.apply(logger, args));
-        return key === "child" ? replayLogger(result, replaying) : result;
+        return key === "child" ? replayLogger(result, replaying, capture) : result;
       };
     },
   });

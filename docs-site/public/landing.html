@@ -273,7 +273,8 @@ node cli/dist/cli.js sync http://localhost:3000/api/inngest
 
 <span class="quiet"># in another terminal, inspect and replay one failed run</span>
 node cli/dist/cli.js runs --status FAILED
-node cli/dist/cli.js inspect &lt;runId&gt;
+node cli/dist/cli.js inspect &lt;runId&gt; --compact
+node cli/dist/cli.js logs &lt;runId&gt; --limit 20
 node cli/dist/cli.js replay &lt;runId&gt;
 
 <span class="quiet"># MCP server for your coding agent (23 tools + 3 resources)</span>
