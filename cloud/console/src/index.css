@@ -40,30 +40,30 @@
 
 :root {
   color-scheme: dark;
-  --radius: 0.625rem;
-  --background: #060608;
+  --radius: 0.65rem;
+  --background: #0d0d10;
   --foreground: #f4f4f6;
-  --card: #0c0c10;
+  --card: #15151a;
   --card-foreground: #f4f4f6;
-  --popover: #101016;
+  --popover: #18181e;
   --popover-foreground: #f4f4f6;
   --primary: #e11d48;
   --primary-foreground: #fff5f7;
-  --secondary: #15151c;
-  --secondary-foreground: #e4e4ea;
-  --muted: #13131a;
-  --muted-foreground: #8c8c9a;
-  --accent: #1a1a24;
+  --secondary: #1e1e25;
+  --secondary-foreground: #e6e6ec;
+  --muted: #121216;
+  --muted-foreground: #8b8b99;
+  --accent: #22222b;
   --accent-foreground: #f4f4f6;
   --destructive: #ef4444;
   --destructive-foreground: #fef2f2;
-  --border: #1f1f29;
-  --input: #1d1d27;
-  --ring: #e11d48;
-  --sidebar: #09090d;
-  --sidebar-foreground: #d4d4dc;
-  --sidebar-border: #191922;
-  --sidebar-accent: #16161f;
+  --border: rgba(255, 255, 255, 0.075);
+  --input: rgba(255, 255, 255, 0.08);
+  --ring: #f43f5e;
+  --sidebar: #101014;
+  --sidebar-foreground: #cfcfd9;
+  --sidebar-border: rgba(255, 255, 255, 0.065);
+  --sidebar-accent: #1b1b22;
   --sidebar-accent-foreground: #f4f4f6;
 }
 
@@ -74,11 +74,17 @@
 
   body {
     @apply bg-background text-foreground font-sans;
-    background-image: radial-gradient(
-      ellipse 80% 45% at 75% -15%,
-      rgba(159, 18, 57, 0.14),
-      transparent 65%
-    );
+    background-image:
+      radial-gradient(
+        ellipse 75% 42% at 65% -12%,
+        rgba(225, 29, 72, 0.14),
+        transparent 62%
+      ),
+      radial-gradient(
+        ellipse 50% 35% at 15% 0%,
+        rgba(159, 18, 57, 0.07),
+        transparent 55%
+      );
     background-attachment: fixed;
   }
 
@@ -89,7 +95,85 @@
   }
 }
 
-/* Subtle custom scrollbars for dense logs & tables */
+/* Tactile 3D surface utilities */
+.surface-raised {
+  background: linear-gradient(180deg, #1b1b21 0%, #141418 100%);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.065),
+    0 1px 2px rgba(0, 0, 0, 0.55),
+    0 10px 28px -12px rgba(0, 0, 0, 0.72);
+}
+
+.surface-raised-hover {
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    transform 150ms ease;
+}
+
+.surface-raised-hover:hover {
+  border-color: rgba(244, 63, 94, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 2px 4px rgba(0, 0, 0, 0.6),
+    0 14px 32px -12px rgba(225, 29, 72, 0.22);
+}
+
+.surface-well {
+  background: #0f0f13;
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.68),
+    0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.btn-3d-primary {
+  background: linear-gradient(180deg, #f43f5e 0%, #e11d48 55%, #be123c 100%);
+  border: 1px solid rgba(255, 160, 180, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.28),
+    0 1px 2px rgba(0, 0, 0, 0.65),
+    0 6px 18px -4px rgba(225, 29, 72, 0.5);
+}
+
+.btn-3d-primary:hover {
+  background: linear-gradient(180deg, #fb7185 0%, #f43f5e 52%, #e11d48 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.25),
+    0 2px 4px rgba(0, 0, 0, 0.7),
+    0 8px 22px -4px rgba(244, 63, 94, 0.58);
+}
+
+.btn-3d-primary:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.45),
+    0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.btn-3d-neutral {
+  background: linear-gradient(180deg, #23232b 0%, #19191f 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.085),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.35),
+    0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+.btn-3d-neutral:hover {
+  background: linear-gradient(180deg, #2a2a34 0%, #1f1f27 100%);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.btn-3d-neutral:active {
+  transform: translateY(1px);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+/* Subtle custom scrollbars */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -98,9 +182,9 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #22222d;
+  background: #272733;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #323242;
+  background: #38384a;
 }

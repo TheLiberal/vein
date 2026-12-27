@@ -103,7 +103,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       {/* Brand header */}
       <div className="flex items-center justify-between border-b border-sidebar-border px-4 py-3.5">
         <Link to="/" className="flex items-center gap-2.5 group">
-          <div className="flex size-8 items-center justify-center rounded-lg border border-primary/25 bg-primary/10">
+          <div className="flex size-8 items-center justify-center rounded-lg bg-gradient-to-b from-primary/25 to-primary/10 border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_2px_8px_-2px_rgba(225,29,72,0.4)]">
             <img src="/favicon.svg" alt="" className="size-4.5" />
           </div>
           <div className="text-sm font-semibold tracking-tight text-foreground">
@@ -185,10 +185,10 @@ export function AppShell({ children }: { children: ReactNode }) {
               to={item.to}
               onClick={() => setMobileOpen(false)}
               className={cn(
-                "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+                "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-all",
                 active
-                  ? "bg-primary/12 text-foreground border border-primary/25"
-                  : "text-sidebar-foreground/80 border border-transparent hover:bg-sidebar-accent hover:text-foreground",
+                  ? "bg-gradient-to-b from-primary/22 to-primary/10 text-foreground border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_2px_10px_-3px_rgba(225,29,72,0.35)]"
+                  : "text-sidebar-foreground/80 border border-transparent hover:bg-sidebar-accent/80 hover:text-foreground",
                 disabled && "opacity-45",
               )}
             >

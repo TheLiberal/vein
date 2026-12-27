@@ -4,26 +4,23 @@ import type * as React from "react";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 cursor-pointer",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0 cursor-pointer select-none",
   {
     variants: {
       variant: {
-        default:
-          "bg-primary text-primary-foreground shadow-xs hover:bg-primary/90",
+        default: "btn-3d-primary text-primary-foreground",
         destructive:
-          "bg-destructive/15 text-red-400 border border-destructive/30 hover:bg-destructive/25",
-        outline:
-          "border border-border bg-card/60 text-foreground hover:bg-accent hover:text-accent-foreground",
-        secondary:
-          "bg-secondary text-secondary-foreground hover:bg-secondary/80",
-        ghost: "text-muted-foreground hover:bg-accent hover:text-foreground",
+          "bg-gradient-to-b from-red-500/20 to-red-600/15 text-red-300 border border-red-500/30 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_1px_2px_rgba(0,0,0,0.5)] hover:from-red-500/30 hover:to-red-600/20 active:translate-y-px",
+        outline: "btn-3d-neutral text-foreground",
+        secondary: "btn-3d-neutral text-secondary-foreground",
+        ghost: "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
         link: "text-primary underline-offset-4 hover:underline",
       },
       size: {
         default: "h-9 px-3.5 py-2",
-        sm: "h-8 rounded-md px-3 text-xs",
-        xs: "h-7 rounded px-2.5 text-xs",
-        lg: "h-10 rounded-md px-5",
+        sm: "h-8 rounded-lg px-3 text-xs",
+        xs: "h-7 rounded-md px-2.5 text-xs",
+        lg: "h-10 rounded-lg px-5",
         icon: "size-9",
         "icon-sm": "size-8",
       },

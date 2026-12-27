@@ -11,7 +11,7 @@ export function TabsList({
   return (
     <BaseTabs.List
       className={cn(
-        "inline-flex items-center gap-1 rounded-lg border border-border bg-muted/50 p-1",
+        "surface-well inline-flex items-center gap-1 rounded-xl p-1",
         className,
       )}
       {...props}
@@ -26,7 +26,7 @@ export function TabsTrigger({
   return (
     <BaseTabs.Tab
       className={cn(
-        "inline-flex items-center justify-center rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground data-[selected]:bg-card data-[selected]:text-foreground data-[selected]:shadow-xs cursor-pointer",
+        "inline-flex items-center justify-center rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground transition-all hover:text-foreground data-[selected]:bg-gradient-to-b data-[selected]:from-[#25252e] data-[selected]:to-[#1b1b22] data-[selected]:text-foreground data-[selected]:border data-[selected]:border-white/10 data-[selected]:shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_1px_2px_rgba(0,0,0,0.5)] cursor-pointer border border-transparent",
         className,
       )}
       {...props}
