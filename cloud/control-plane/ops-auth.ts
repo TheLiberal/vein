@@ -1,11 +1,14 @@
 import { passkey } from "@better-auth/passkey";
 import { betterAuth } from "better-auth";
+import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { hashPassword } from "better-auth/crypto";
 import { twoFactor } from "better-auth/plugins";
-import { Pool } from "pg";
+import { count, eq } from "drizzle-orm";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
+import * as schema from "./schema";
 
 export interface OpsAuthConfig {
-  databaseUrl: string;
+  orm: NodePgDatabase<typeof schema>;
   secret: string;
   baseURL: string;
   origin: string;
@@ -38,11 +41,6 @@ export type OpsAuthCheck =
     };
 
 export function createOpsAuth(cfg: OpsAuthConfig) {
-  const pool = new Pool({
-    connectionString: cfg.databaseUrl,
-    ssl: cfg.dev ? false : { rejectUnauthorized: true },
-  });
-
   const rpID = cfg.dev ? "localhost" : new URL(cfg.origin).hostname;
   const allowlist = new Set(
     (cfg.allowlistEmails ?? (cfg.dev ? "admin@vein.run" : ""))
@@ -56,7 +54,17 @@ export function createOpsAuth(cfg: OpsAuthConfig) {
     baseURL: cfg.baseURL,
     basePath: "/ops/auth",
     secret: cfg.secret,
-    database: pool,
+    database: drizzleAdapter(cfg.orm, {
+      provider: "pg",
+      schema: {
+        ops_user: schema.opsUser,
+        ops_session: schema.opsSession,
+        ops_account: schema.opsAccount,
+        ops_verification: schema.opsVerification,
+        ops_two_factor: schema.opsTwoFactor,
+        ops_passkey: schema.opsPasskey,
+      },
+    }),
     trustedOrigins: cfg.dev
       ? [
           cfg.origin,
@@ -105,11 +113,11 @@ export function createOpsAuth(cfg: OpsAuthConfig) {
   });
 
   async function passkeyCount(userId: string): Promise<number> {
-    const res = await pool.query<{ count: string }>(
-      `select count(*)::text as count from ops_passkey where "userId" = $1`,
-      [userId],
-    );
-    return Number(res.rows[0]?.count ?? 0);
+    const [row] = await cfg.orm
+      .select({ value: count() })
+      .from(schema.opsPasskey)
+      .where(eq(schema.opsPasskey.userId, userId));
+    return Number(row?.value ?? 0);
   }
 
   async function verify(req: Request): Promise<OpsAuthCheck> {
@@ -145,31 +153,34 @@ export function createOpsAuth(cfg: OpsAuthConfig) {
     password = "vein-ops-local-dev!",
     name = "Vein Operator",
   ) {
-    const existing = await pool.query(
-      "select id from ops_user where email = $1",
-      [email.toLowerCase()],
-    );
-    if (existing.rows.length > 0) return;
+    const existing = await cfg.orm
+      .select({ id: schema.opsUser.id })
+      .from(schema.opsUser)
+      .where(eq(schema.opsUser.email, email.toLowerCase()));
+    if (existing.length > 0) return;
     const userId = crypto.randomUUID();
     const accountId = crypto.randomUUID();
     const passwordHash = await hashPassword(password);
-    await pool.query(
-      `insert into ops_user(id, name, email, "emailVerified", "twoFactorEnabled")
-       values($1, $2, $3, true, false)`,
-      [userId, name, email.toLowerCase()],
-    );
-    await pool.query(
-      `insert into ops_account(id, "accountId", "providerId", "userId", password)
-       values($1, $2, 'credential', $2, $3)`,
-      [accountId, userId, passwordHash],
-    );
+    await cfg.orm.insert(schema.opsUser).values({
+      id: userId,
+      name,
+      email: email.toLowerCase(),
+      emailVerified: true,
+      twoFactorEnabled: false,
+    });
+    await cfg.orm.insert(schema.opsAccount).values({
+      id: accountId,
+      accountId: userId,
+      providerId: "credential",
+      userId,
+      password: passwordHash,
+    });
   }
 
   return {
     handler: (req: Request) => auth.handler(req),
     verify,
     seedLocalOperator,
-    pool,
   };
 }
 

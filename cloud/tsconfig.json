@@ -4,9 +4,10 @@
     "skipLibCheck": true,
     "target": "ESNext",
     "module": "Preserve",
+    "jsx": "react-jsx",
     "types": ["bun"],
     "allowImportingTsExtensions": true
   },
-  "include": ["**/*.ts"],
-  "exclude": ["node_modules"]
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["node_modules", "console"]
 }

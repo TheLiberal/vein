@@ -1,5 +1,8 @@
 import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
 import postgres from "postgres";
+import * as schema from "./schema";
 export type Query = (
   sql: string,
   params?: any[],
@@ -17,7 +20,17 @@ const MIGRATIONS = [
   "/005_billing_alerts.sql",
   "/006_scoped_keys.sql",
   "/007_ops_better_auth.sql",
+  "/008_customer_better_auth.sql",
 ];
+
+export function createDrizzle(url: string, dev = false) {
+  const pool = new Pool({
+    connectionString: url,
+    ssl: dev ? false : { rejectUnauthorized: true },
+  });
+  const orm = drizzle(pool, { schema });
+  return { pool, orm };
+}
 
 export async function local(): Promise<DB> {
   const db = new PGlite();
@@ -52,6 +65,9 @@ export async function localPostgres(url: string): Promise<DB> {
   } else {
     await db.unsafe(
       await Bun.file(import.meta.dir + "/007_ops_better_auth.sql").text(),
+    );
+    await db.unsafe(
+      await Bun.file(import.meta.dir + "/008_customer_better_auth.sql").text(),
     );
   }
   const run =

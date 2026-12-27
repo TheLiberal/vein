@@ -1,5 +1,15 @@
+import { Hono } from "hono";
 import { Ops } from "./ops";
+import { createCustomerAuth } from "./customer-auth";
+import { createMailer } from "./mail";
 import { createOpsAuth } from "./ops-auth";
+import {
+  checkoutSchema,
+  issueKeySchema,
+  parseJsonBody,
+  provisionSchema,
+  revokeKeySchema,
+} from "./validators";
 import { tenantProxy } from "./proxy";
 import { snapshotLimit, Plans, replica, seal, open, region } from "./plans";
 import { Alerts } from "./alerts";
@@ -10,7 +20,7 @@ import { Teams, clientIP } from "./teams";
 import { audit } from "./audit";
 import { sealEventKey, signManagementGrant } from "../route";
 import { Quorum } from "./quorum";
-import { local, localPostgres, seedDemo, catalog } from "./db";
+import { local, localPostgres, seedDemo, catalog, createDrizzle } from "./db";
 import { Service, isId, requireThat, uuid } from "./service";
 import { Billing } from "./billing";
 import { digest } from "../route";
@@ -162,21 +172,56 @@ const dedicated =
     service.root,
     service.signer,
   ].includes(admin!);
-const opsDbUrl = dev ? process.env.LOCAL_DATABASE_URL : env("DATABASE_URL");
-const opsOrigin = dev ? "http://127.0.0.1:4317" : "https://app.vein.run";
-const opsAuth = opsDbUrl
+const pgUrl = dev ? process.env.LOCAL_DATABASE_URL : env("DATABASE_URL");
+const drizzleDb = pgUrl ? createDrizzle(pgUrl, dev) : undefined;
+const mailer = createMailer({
+  resendApiKey: process.env.RESEND_API_KEY,
+  from: process.env.RESEND_FROM,
+  webhookUrl: process.env.AUTH_MAIL_URL,
+  webhookToken: process.env.AUTH_MAIL_TOKEN,
+  dev,
+});
+const authBaseURL = dev
+  ? localOrigin
+  : (process.env.OPS_AUTH_URL ?? "https://vein-cloud-control.fly.dev");
+const authOrigin = dev ? localOrigin : "https://app.vein.run";
+
+const opsAuth = drizzleDb
   ? createOpsAuth({
-      databaseUrl: opsDbUrl,
+      orm: drizzleDb.orm,
       secret: service.derive("cloud:ops:better-auth:v1"),
-      baseURL: dev
-        ? "http://127.0.0.1:4317"
-        : (process.env.OPS_AUTH_URL ?? "https://vein-cloud-control.fly.dev"),
-      origin: opsOrigin,
+      baseURL: authBaseURL,
+      origin: authOrigin,
       dev,
       allowlistEmails: process.env.OPS_ADMIN_EMAILS,
     })
   : undefined;
 if (dev && opsAuth) await opsAuth.seedLocalOperator();
+
+const customerAuth = drizzleDb
+  ? createCustomerAuth({
+      orm: drizzleDb.orm,
+      mailer,
+      secret: service.derive("cloud:customer:better-auth:v1"),
+      baseURL: authBaseURL,
+      origin: authOrigin,
+      dev,
+      github:
+        process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET
+          ? {
+              clientId: process.env.GITHUB_CLIENT_ID,
+              clientSecret: process.env.GITHUB_CLIENT_SECRET,
+            }
+          : undefined,
+      google:
+        process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+          ? {
+              clientId: process.env.GOOGLE_CLIENT_ID,
+              clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+            }
+          : undefined,
+    })
+  : undefined;
 
 const ops = new Ops({
   db,
@@ -643,29 +688,30 @@ async function api(req: Request, ip?: string) {
         ),
       });
     }
-    case "/provision":
-      requireThat(
-        isId(b.operation) && Object.hasOwn(service.hosts, region(b.region)),
-        400,
-      );
+    case "/provision": {
+      const input = parseJsonBody(provisionSchema, b);
+      requireThat(Object.hasOwn(service.hosts, region(input.region)), 400);
       if (
         !dev &&
         (
           await db.query(
             "select 1 from plans where owner=$1 and auto_topup and not exists(select 1 from tenants where owner=$1 and operation=$2)",
-            [owner, b.operation],
+            [owner, input.operation],
           )
         ).length
       ) {
-        requireThat(
-          typeof b.name === "string" && /^[\w -]{1,48}$/.test(b.name),
-          400,
-        );
-        await plans.refill((await billing()).stripe, owner, b.operation);
+        await plans.refill((await billing()).stripe, owner, input.operation);
       }
       return json(
-        await service.provision(owner, b.name, b.operation, actor, b.region),
+        await service.provision(
+          owner,
+          input.name,
+          input.operation,
+          actor,
+          input.region,
+        ),
       );
+    }
     case "/signing-key":
     case "/inspect":
     case "/replay":
@@ -735,90 +781,109 @@ async function api(req: Request, ip?: string) {
       await audit(db.query, owner, actor, "sync", b.id);
       return json({ synced: true });
     }
-    case "/issue":
+    case "/issue": {
+      const input = parseJsonBody(issueKeySchema, b);
       return json(
-        await service.changeKey(owner, b.id, undefined, undefined, actor),
+        await service.changeKey(owner, input.id, undefined, undefined, actor),
       );
+    }
     case "/revoke": {
-      requireThat(isId(b.keyId), 400);
+      const input = parseJsonBody(revokeKeySchema, b);
       const result = await service.changeKey(
         owner,
-        b.id,
-        b.keyId,
-        (version) => invalidate(b.id, version),
+        input.id,
+        input.keyId,
+        (version) => invalidate(input.id, version),
         actor,
       );
       return json(result);
     }
-    case "/checkout":
-      requireThat(
-        [2900, 5800, 14500].includes(b.cents) && isId(b.operation),
-        400,
-      );
+    case "/checkout": {
+      const input = parseJsonBody(checkoutSchema, b);
       if (!dev)
         return json(
-          await (await billing()).create(owner, b.cents, b.operation),
+          await (await billing()).create(owner, input.cents, input.operation),
         );
-      await service.credit(owner, b.cents, "demo:" + b.operation);
+      await service.credit(owner, input.cents, "demo:" + input.operation);
       return json({});
+    }
     default:
       throw new Response(null, { status: 404 });
   }
 }
+
+const app = new Hono<{ Variables: { clientIp?: string } }>();
+
+app.use("*", async (c, next) => {
+  const reqOrigin = c.req.header("origin");
+  const devHosts = new Set([localHost, `localhost:${localPort}`]);
+  const devOrigins = new Set([
+    localOrigin,
+    `http://localhost:${localPort}`,
+    "http://localhost:5173",
+  ]);
+  const origin = dev
+    ? reqOrigin && devOrigins.has(reqOrigin)
+      ? reqOrigin
+      : localOrigin
+    : "https://app.vein.run";
+  if (
+    (dev && !devHosts.has(c.req.header("host") ?? "")) ||
+    (reqOrigin && reqOrigin !== origin)
+  ) {
+    return c.body(null, 403);
+  }
+  await next();
+  const path = c.req.path;
+  if (
+    !path.startsWith("/ops") &&
+    path !== "/healthz" &&
+    c.req.method !== "OPTIONS"
+  ) {
+    ops.traffic.record(c.res.status);
+    if (c.res.status >= 500) {
+      if (path === "/renew")
+        ops.logs.add("quorum", "error", "Quorum unavailable");
+      else ops.logs.add("control-plane", "error", "Request failed");
+    }
+  }
+  c.res.headers.set("Access-Control-Allow-Origin", origin);
+  c.res.headers.set("Access-Control-Allow-Credentials", "true");
+  c.res.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+  c.res.headers.set("Access-Control-Allow-Methods", "GET, POST");
+  c.res.headers.set("Access-Control-Expose-Headers", "X-Next-Cursor");
+  c.res.headers.set("Cache-Control", "no-store");
+  c.res.headers.set("X-Content-Type-Options", "nosniff");
+});
+
+app.onError((err) => {
+  if (err instanceof Response) return err;
+  const code = (err as { code?: string })?.code;
+  return new Response(null, { status: code === "23505" ? 409 : 500 });
+});
+
+app.options("*", (c) => c.body(null, 204));
+app.get("/healthz", (c) => c.json({}));
+
+app.all("/api/auth/*", (c) => {
+  if (!customerAuth) return c.body(null, 503);
+  return customerAuth.handler(c.req.raw);
+});
+
+app.all("/ops/*", (c) => ops.handle(c.req.raw));
+
+app.all("*", async (c) => {
+  const ip = (c.env as { ip?: string } | undefined)?.ip;
+  return api(c.req.raw, ip);
+});
+
 Bun.serve({
   hostname: dev ? "127.0.0.1" : "0.0.0.0",
   port: dev ? localPort : 8080,
   maxRequestBodySize: 262144,
-  async fetch(req, server) {
-    const reqOrigin = req.headers.get("origin");
-    const devHosts = new Set([localHost, `localhost:${localPort}`]);
-    const devOrigins = new Set([
-      localOrigin,
-      `http://localhost:${localPort}`,
-      "http://localhost:5173",
-    ]);
-    const origin = dev
-      ? reqOrigin && devOrigins.has(reqOrigin)
-        ? reqOrigin
-        : localOrigin
-      : "https://app.vein.run";
-    if (
-      (dev && !devHosts.has(req.headers.get("host") ?? "")) ||
-      (reqOrigin && reqOrigin !== origin)
-    )
-      return new Response(null, { status: 403 });
-    const res = await api(
-      req,
-      clientIP(req, server.requestIP(req)?.address, ingress),
-    ).catch((e) =>
-      e instanceof Response
-        ? e
-        : new Response(null, { status: e.code === "23505" ? 409 : 500 }),
-    );
-    const path = new URL(req.url).pathname;
-    if (
-      !path.startsWith("/ops") &&
-      path !== "/healthz" &&
-      req.method !== "OPTIONS"
-    ) {
-      ops.traffic.record(res.status);
-      if (res.status >= 500) {
-        if (path === "/renew")
-          ops.logs.add("quorum", "error", "Quorum unavailable");
-        else ops.logs.add("control-plane", "error", "Request failed");
-      }
-    }
-    for (const [k, v] of Object.entries({
-      "Access-Control-Allow-Origin": origin,
-      "Access-Control-Allow-Credentials": "true",
-      "Access-Control-Allow-Headers": "Authorization, Content-Type",
-      "Access-Control-Allow-Methods": "GET, POST",
-      "Access-Control-Expose-Headers": "X-Next-Cursor",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-    }))
-      res.headers.set(k, v);
-    return res;
+  fetch(req, server) {
+    const ip = clientIP(req, server.requestIP(req)?.address, ingress);
+    return app.fetch(req, { ip });
   },
 });
 console.log(
