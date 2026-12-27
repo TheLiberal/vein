@@ -1,163 +1,366 @@
 namespace vein
 
-/// Built-in zero-dependency dark-mode Vein Inspector UI served at `GET /`.
+/// Self-contained inspector. Dynamic values are rendered only as text nodes.
 pub fn inspector_html() -> str {
     r#"<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Vein — Durable Execution Inspector</title>
 <style>
-  :root {
-    --bg: #08080a; --panel: #101014; --border: #1f1f26;
-    --text: #eae6df; --muted: #8a8792; --red: #ff3b30;
-    --green: #10b981; --amber: #f59e0b; --blue: #3b82f6;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 13px; line-height: 1.5;
-  }
-  header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 14px 24px; border-bottom: 1px solid var(--border);
-    background: linear-gradient(180deg, #0d0d11 0%, #08080a 100%);
-  }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.08em; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--red); box-shadow: 0 0 10px var(--red); }
-  .badge { font-size: 11px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); }
-  main { max-width: 1280px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
-  .card h3 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-  .metric { font-size: 26px; font-weight: 700; }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; }
-  .pill { padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; }
-  .COMPLETED { background: rgba(16,185,129,.15); color: var(--green); }
-  .RUNNING, .QUEUED { background: rgba(59,130,246,.15); color: var(--blue); }
-  .SLEEPING, .WAITING, .DEBOUNCING { background: rgba(245,158,11,.15); color: var(--amber); }
-  .FAILED, .CANCELLED { background: rgba(255,59,48,.15); color: var(--red); }
-  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  input, button {
-    background: #14141a; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 7px 11px; font-family: inherit; font-size: 12px;
-  }
-  button { cursor: pointer; font-weight: 600; }
-  button.primary { background: var(--red); border-color: var(--red); color: #fff; }
-  button:hover { opacity: 0.9; }
+:root { color-scheme:dark; --line:#ffffff18; --muted:#ada6b3; --accent:#ff536d }
+* { box-sizing:border-box }
+body { margin:0; color:#f8f5f7; background:radial-gradient(ellipse at 18% 0%,#3a101e,transparent 55%),#09090e;
+  background-attachment:fixed; font:14px/1.5 system-ui,sans-serif; min-height:100vh }
+main { margin:auto; max-width:1480px; padding:24px clamp(14px,3vw,48px) }
+header, form, .row { display:flex; flex-wrap:wrap; align-items:center; gap:9px }
+header, .row { justify-content:space-between }
+header { margin-bottom:24px }
+strong { font-size:20px; letter-spacing:.12em }
+strong:before { content:'◆'; color:var(--accent); margin-right:10px; text-shadow:0 0 16px crimson }
+h1,h2,h3,p { margin:0 }
+h1,h2 { font-size:18px; letter-spacing:-.02em }
+h3, th, small { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.08em }
+h3 { margin:18px 0 6px }
+section, dialog, details, .stats div { background:#17151dcc; backdrop-filter:blur(20px);
+  border:1px solid var(--line); border-radius:14px; padding:18px; min-width:0 }
+dialog { background:#1b1721; width:min(440px,92vw) }
+dialog::backdrop { background:#07060bef }
+dialog form, details form, section form { margin-top:14px }
+.stats, .workspace { display:grid; gap:14px; margin:14px 0 }
+.stats { grid-template-columns:repeat(6,1fr) }
+.stats b { display:block; font-size:25px; font-variant-numeric:tabular-nums }
+.workspace { grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); align-items:start }
+button,input,select { color:inherit; font:inherit; border:1px solid var(--line); padding:7px 11px; border-radius:8px; max-width:100% }
+input,select { background:#0b0a10; min-width:0 }
+input { flex:1 1 140px }
+button,summary { cursor:pointer }
+button { background:#ffffff0b; font-size:13px }
+button:hover, tr.selected { background:#ef305324 }
+button:hover, :focus-visible { outline:1px solid var(--accent) }
+button:disabled { opacity:.45; cursor:default }
+.primary { background:#c4193b; font-weight:600 }
+.scroll { overflow:auto; max-height:62vh; margin:12px 0 }
+table { width:100%; text-align:left; border-collapse:collapse; font-size:13px }
+th,td { border-bottom:1px solid var(--line); padding:10px 8px }
+th { position:sticky; top:0; background:#1c1922 }
+td:first-child { padding-left:1px }
+td button.link { background:none; padding:0; border:none; font-weight:600; text-align:left }
+code,pre { font:12px/1.6 ui-monospace,monospace }
+pre { background:#0a090e; border-radius:8px; padding:12px; max-height:260px; overflow:auto; white-space:pre-wrap }
+code { display:block; color:var(--muted) }
+section,pre { overflow-wrap:anywhere }
+p,summary,#live { color:var(--muted) }
+#detail>p { padding:26px 0 }
+.pill { color:#e7bc70; font:11px monospace; background:#ffffff09; border-radius:20px; padding:4px 8px }
+.COMPLETED,#live.ok { color:#61dfb1 }
+.FAILED,#error,#authError { color:#ff798e }
+.RUNNING { color:#83c3ff }
+.CANCELLED { color:var(--muted) }
+.track { height:8px; background:#ffffff10; border-radius:6px; margin:5px 0 14px }
+.track div { height:100%; border-radius:6px; background:linear-gradient(90deg,#d82047,#ff7189) }
+#notice,#error { margin:8px 0 }
+@media(max-width:950px) { .workspace { grid-template-columns:1fr } .stats { grid-template-columns:repeat(3,1fr) } }
+@media(max-width:520px) { .stats { grid-template-columns:repeat(2,1fr); gap:6px } .stats div,section { padding:12px } }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand"><span class="dot"></span>VEIN <span class="badge">BLOOD ENGINE</span></div>
-  <div class="toolbar">
-    <input id="syncUrl" placeholder="http://localhost:3000/api/inngest" style="width:270px" />
-    <button onclick="syncApp()">Sync App</button>
-    <button class="primary" onclick="refresh()">Refresh</button>
-  </div>
-</header>
 <main>
-  <div class="stats">
-    <div class="card"><h3>Apps</h3><div class="metric" id="s-apps">0</div></div>
-    <div class="card"><h3>Functions</h3><div class="metric" id="s-fns">0</div></div>
-    <div class="card"><h3>Events</h3><div class="metric" id="s-evs">0</div></div>
-    <div class="card"><h3>Completed</h3><div class="metric" style="color:var(--green)" id="s-ok">0</div></div>
-    <div class="card"><h3>In Flight</h3><div class="metric" style="color:var(--amber)" id="s-q">0</div></div>
-    <div class="card"><h3>Failed</h3><div class="metric" style="color:var(--red)" id="s-fail">0</div></div>
-  </div>
-  <div class="card">
-    <h3>Send Test Event</h3>
-    <div class="toolbar">
-      <input id="evName" value="demo/hello" style="width:220px" />
-      <input id="evData" value='{"message":"hello from vein"}' style="flex:1;min-width:240px" />
-      <button class="primary" onclick="sendEvent()">Emit Event</button>
-    </div>
-  </div>
-  <div class="grid2">
-    <div class="card">
-      <h3>Recent Runs</h3>
-      <table><thead><tr><th>Function</th><th>Status</th><th>Attempt</th><th>ID</th></tr></thead><tbody id="runs"></tbody></table>
-    </div>
-    <div class="card">
-      <h3>Registered Functions</h3>
-      <table><thead><tr><th>ID</th><th>App</th><th>Retries</th></tr></thead><tbody id="fns"></tbody></table>
-    </div>
-  </div>
-</main>
-<div id="authModal" style="display:none;position:fixed;inset:0;background:rgba(7,7,10,.86);backdrop-filter:blur(12px);align-items:center;justify-content:center;z-index:50">
-  <div class="card" style="width:380px;max-width:92vw;border-color:rgba(220,38,38,.35)">
-    <h3 style="color:var(--text);margin-bottom:8px">Admin Token Required</h3>
-    <p style="font-size:12px;color:var(--muted);margin:0 0 12px">Enter <code style="color:var(--text)">VEIN_ADMIN_TOKEN</code> to unlock the Inspector UI.</p>
-    <input id="adminTokenInput" type="password" placeholder="vein-adm-..." style="width:100%;box-sizing:border-box;margin-bottom:10px" onkeydown="if(event.key==='Enter')saveToken()" />
-    <div id="authErr" style="display:none;color:#f87171;font-size:12px;margin-bottom:8px">Invalid admin token.</div>
-    <button class="primary" style="width:100%" onclick="saveToken()">Unlock Inspector</button>
-  </div>
+<header>
+  <div class="row"><strong>VEIN</strong><h1>Inspector</h1><small>BLOOD ENGINE</small></div>
+  <div class="row"><span id="live">Connecting…</span><button id="refresh">Refresh</button>
+    <button id="unlock">Decrypt payloads</button><button id="logout" hidden>Sign out</button></div>
+</header>
+<div id="stats" class="stats"></div>
+<details><summary>Sync app or send test event</summary>
+  <form id="sync"><input id="url" required type="url" aria-label="App URL" placeholder="http://localhost:3000/api/inngest"><button>Sync app</button></form>
+  <form id="emit"><input id="name" required aria-label="Event name" value="demo/hello">
+    <input id="data" aria-label="Event data as JSON" value='{"message":"hello from vein"}'><button>Send test event</button></form>
+</details>
+<div id="notice" role="status"></div><div id="error" role="alert"></div>
+<div class="workspace">
+  <section><h2>Runs</h2>
+    <form id="filters">
+      <input type="search" name="query" aria-label="Search runs" placeholder="Run ID, function or payload">
+      <input name="env" aria-label="Environment" placeholder="Environment">
+      <select name="status" aria-label="Run status"><option value="">All statuses</option></select>
+      <button class="primary">Search</button>
+    </form>
+    <div class="scroll"><table><thead><tr><th>Function / Run</th><th>Status</th><th>Attempt</th><th>Created</th></tr></thead><tbody id="runs"></tbody></table></div>
+    <div class="row"><button id="newer" disabled>← Newer</button><span id="page"></span><button id="older" disabled>Older →</button></div>
+  </section>
+  <section id="detail"><h2>Run details</h2><p>Select a run to inspect its steps and payloads.</p></section>
 </div>
+<section><h2>Queue &amp; concurrency</h2>
+  <div class="scroll"><table><thead><tr><th>Function / App</th><th>Environment</th><th>Queued</th><th>Running</th><th>Waiting</th><th>Concurrency</th><th>Retries</th><th>Dispatch</th></tr></thead><tbody id="functions"></tbody></table></div>
+  <p>Waiting includes sleeping, batching and debouncing. Pausing holds new dispatches while running work finishes.</p>
+</section>
+</main>
+<dialog id="authModal"><h2>Admin token required</h2><p>Enter VEIN_ADMIN_TOKEN to unlock this inspector.</p>
+  <p id="authError" role="alert"></p><form id="login"><input type="password" id="token" aria-label="Admin token" required><button>Sign in</button></form>
+</dialog>
+<dialog id="keys"><h2>Decrypt payloads</h2><p>Enter the SDK’s 32-byte AES-GCM key in hex or base64. It stays in memory in this tab until locked or reloaded.</p>
+  <p id="keyError" role="alert"></p><form id="keyForm" autocomplete="off"><input id="key" type="password" aria-label="SDK key" required><button>Unlock</button><button type="button" id="close">Close</button></form>
+</dialog>
 <script>
-function authHeaders(extra) {
-  const h = Object.assign({}, extra || {});
-  const t = sessionStorage.getItem('vein_admin_token');
-  if (t) h['Authorization'] = 'Bearer ' + t;
-  return h;
+'use strict';
+const $ = id => document.getElementById(id);
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
 }
-function showAuth(err) {
-  document.getElementById('authModal').style.display = 'flex';
-  document.getElementById('authErr').style.display = err ? 'block' : 'none';
-  document.getElementById('adminTokenInput').focus();
+function row(...children) {
+  const box = el('div', null, 'row');
+  box.append(...children);
+  return box;
 }
-async function saveToken() {
-  const v = document.getElementById('adminTokenInput').value.trim();
-  if (!v) return;
-  sessionStorage.setItem('vein_admin_token', v);
-  const res = await fetch('/v1/runs', { headers: authHeaders() });
-  if (res.status === 401) { showAuth(true); return; }
-  document.getElementById('authModal').style.display = 'none';
-  refresh();
+function cells(body, ...values) {
+  const tr = el('tr');
+  for (const value of values) {
+    const td = el('td');
+    td.append(value);
+    tr.append(td);
+  }
+  body.append(tr);
+  return tr;
 }
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function button(label, fn) {
+  const b = el('button', label);
+  b.onclick = fn;
+  return b;
 }
+const terminal = ['COMPLETED','FAILED','CANCELLED'];
+for (const status of ['QUEUED','RUNNING','SLEEPING','WAITING','BATCHING','DEBOUNCING',...terminal])
+  $('filters').elements.status.add(new Option(status,status));
+const pill = status => el('span',status,'pill '+status);
+const pretty = value => el('pre',JSON.stringify(value,null,2) ?? '—');
+const path = id => '/v1/runs/'+encodeURIComponent(id);
+let selected, key, revision = 0, busy = false, loading = false;
+let filters = new URLSearchParams(), cursors = [''], next;
+let token = sessionStorage.getItem('vein_admin_token');
+async function api(url, body) {
+  const headers = {};
+  if (token && url !== '/e/local') headers.Authorization = 'Bearer '+token;
+  if (body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(url,{headers,method:body?'POST':'GET',body:JSON.stringify(body),redirect:'error'});
+  if (res.status === 401 && url !== '/e/local') {
+    $('keys').close();
+    $('authError').textContent = token ? 'Check your admin token.' : '';
+    if (!$('authModal').open) $('authModal').showModal();
+  }
+  const data = await res.json();
+  if (!res.ok) throw Error(data.error || 'HTTP '+res.status);
+  return data;
+}
+async function mutate(url, body, message, warning) {
+  if (busy || (warning && !confirm(warning))) return;
+  busy = true;
+  $('notice').textContent = '';
+  try {
+    await api(url,body);
+    $('notice').textContent = message;
+    await refresh();
+  } catch (e) { $('notice').textContent = 'Action failed — '+e.message; }
+  finally { busy = false; }
+}
+function showFunctions(fns) {
+  const list = $('functions');
+  list.replaceChildren();
+  if (!fns.length) cells(list,'No functions registered');
+  for (const f of fns) {
+    const action = f.paused ? 'unpause' : 'pause';
+    const control = button(f.paused?'Resume':'Pause', () => mutate('/v1/functions/'+action,
+      {env:f.env,functionId:f.id}, f.id+(f.paused?' resumed':' paused'), control.textContent+' '+f.id+' in '+f.env+'?'));
+    if (!f.paused && (f.debounce || f.batchEvents)) {
+      control.disabled = true;
+      control.title = 'Grouped functions cannot be paused';
+    }
+    const label = el('div',f.id);
+    label.append(el('code',f.appId));
+    cells(list,label,f.env,f.queued,f.running,f.waiting,
+      el('code',f.concurrency && JSON.stringify(f.concurrency)!=='[]'?JSON.stringify(f.concurrency):'Unlimited'),
+      f.retries,control);
+  }
+}
+function showRuns(page) {
+  const list = $('runs');
+  list.replaceChildren();
+  if (!page.data.length) cells(list,'No matching runs');
+  for (const r of page.data) {
+    const link = button(r.functionId, () => {
+      selected = r.id;
+      lastDetail = undefined;
+      $('detail').replaceChildren(el('p','Loading run…'));
+      refresh();
+      if (matchMedia('(max-width:950px)').matches) $('detail').scrollIntoView();
+    });
+    link.className = 'link';
+    link.append(el('code',r.env+' · '+r.id));
+    const tr = cells(list,link,pill(r.status),r.attempt+'/'+r.maxAttempts,new Date(r.createdAtMs).toLocaleString());
+    if (r.id === selected) tr.className = 'selected';
+  }
+  next = page.nextCursor;
+  $('older').disabled = !next;
+  $('newer').disabled = cursors.length === 1;
+  $('page').textContent = 'Page '+cursors.length;
+}
+const bytes = s => Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+async function decode(value, context) {
+  if (value?.__vein_enc_v1 !== true) return value;
+  if (!key) return 'Encrypted · unlock with the SDK key';
+  try {
+    const iv = bytes(value.iv);
+    if (iv.length !== 12 || Object.keys(value).length !== 3) throw Error();
+    const additionalData = new TextEncoder().encode(JSON.stringify(['__vein_enc_v1',...context]));
+    const plain = await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData},key,bytes(value.ct));
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch { return 'Decryption failed · check the key and payload context'; }
+}
+async function eventData(event) {
+  if (!event?.data?.__vein_enc_v1) return event;
+  return {...event,data:await decode(event.data,['event.data',event.name,event.id])};
+}
+function waterfall(box,r) {
+  const trace = r.stepTelemetry || [];
+  box.append(el('h3','Step waterfall'));
+  if (!trace.length) return box.append(el('p','No timings recorded.'));
+  const start = trace.reduce((n,t)=>Math.min(n,t.startedAtMs),r.startedAtMs||Infinity);
+  const end = trace.reduce((n,t)=>Math.max(n,t.endedAtMs),r.endedAtMs||0);
+  const span = Math.max(1,end-start);
+  for (const t of trace) {
+    const track = el('div',null,'track'), bar = el('div');
+    const left = Math.min(99,100*(t.startedAtMs-start)/span);
+    bar.style.marginLeft = left+'%';
+    bar.style.width = Math.min(100-left,Math.max(1,100*t.durationMs/span))+'%';
+    track.append(bar);
+    box.append(row(el('b',t.name||t.id),el('code',t.op+' · attempt '+(t.attempt+1)+' · '+t.durationMs+' ms')),track);
+  }
+}
+async function showDetail(r, rev) {
+  const box = document.createDocumentFragment();
+  const done = terminal.includes(r.status);
+  const action = done?'replay':'cancel';
+  const control = button(done?'Replay':'Cancel',()=>mutate(path(r.id)+'/'+action,{},done?'Replay queued':'Run cancelled',
+    (done?'Replay from the beginning? External effects may repeat.':'Cancel this run?')+'\n'+r.functionId+' · '+r.env+' · '+r.id));
+  box.append(row(el('h2',r.functionId),pill(r.status),control),el('code',r.env+' · '+r.id));
+  waterfall(box,r);
+  box.append(el('h3','Input event'),pretty(await eventData(r.event)));
+  for (const [id,step] of Object.entries(r.steps||{})) {
+    const label = row(el('code',id));
+    if (done && !r.parentRunId && !r.isFailureHandler) label.append(button('Rewind',()=>mutate(path(r.id)+'/rewind',
+      {env:r.env,stepId:id},'Rewind queued','Run '+id+' and subsequent steps again? External effects may repeat.\n'+r.id)));
+    const value = step?.data;
+    const result = value?.data?.__vein_enc_v1 ? await eventData(value) :
+      await decode(value,['step.data',r.functionId,r.id,id]);
+    box.append(label,pretty(step?.error ?? result));
+  }
+  box.append(el('h3','Output'),pretty(r.output));
+  if (r.error) box.append(el('h3','Error'),pretty(r.error));
+  if (rev === revision) $('detail').replaceChildren(box);
+}
+let lastDetail, lastPage, lastFunctions;
 async function refresh() {
-  const [stRes, runsRes, fnsRes] = await Promise.all([
-    fetch('/health'),
-    fetch('/v1/runs', { headers: authHeaders() }),
-    fetch('/v1/functions', { headers: authHeaders() }),
-  ]);
-  if (runsRes.status === 401 || fnsRes.status === 401) { showAuth(false); return; }
-  const [st, runs, fns] = await Promise.all([stRes.json(), runsRes.json(), fnsRes.json()]);
-  document.getElementById('s-apps').textContent = st.apps;
-  document.getElementById('s-fns').textContent = st.functions;
-  document.getElementById('s-evs').textContent = st.events;
-  document.getElementById('s-ok').textContent = st.runs.completed;
-  document.getElementById('s-q').textContent = st.runs.queued + st.runs.running;
-  document.getElementById('s-fail').textContent = st.runs.failed;
-  document.getElementById('runs').innerHTML = (runs.data || []).slice(0, 25).map(r =>
-    `<tr><td>${esc(r.functionId)}</td><td><span class="pill ${esc(r.status)}">${esc(r.status)}</span></td><td>${esc(r.attempt)}/${esc(r.maxAttempts)}</td><td style="color:var(--muted)">${esc(String(r.id || '').slice(0,12))}</td></tr>`
-  ).join('');
-  document.getElementById('fns').innerHTML = (fns.data || []).slice(0, 50).map(f =>
-    `<tr><td>${esc(f.id)}</td><td style="color:var(--muted)">${esc(f.appId)}</td><td>${esc(f.retries)}</td></tr>`
-  ).join('');
+  const rev = ++revision;
+  loading = true;
+  const params = new URLSearchParams(filters);
+  params.set('compact','true');
+  params.set('limit','25');
+  if (cursors.at(-1)) params.set('cursor',cursors.at(-1));
+  try {
+    const [health,page,functions] = await Promise.all([api('/health'),api('/v1/runs?'+params),api('/v1/functions')]);
+    if (rev !== revision) return;
+    if (token) sessionStorage.setItem('vein_admin_token',token);
+    $('logout').hidden = !token;
+    $('authModal').close();
+    const stats = {Apps:health.apps,Functions:health.functions,Events:health.events,Running:health.runs.running,
+      Completed:health.runs.completed,Failed:health.runs.failed};
+    $('stats').replaceChildren(...Object.entries(stats).map(([name,value])=>{
+      const card = el('div');
+      card.append(el('small',name),el('b',value));
+      return card;
+    }));
+    // Keep focus and scroll position on unchanged tables during polling.
+    const pageSnapshot = JSON.stringify([page,selected,cursors.length]);
+    if (pageSnapshot !== lastPage) {
+      showRuns(page);
+      lastPage = pageSnapshot;
+    }
+    const fnSnapshot = JSON.stringify(functions.data);
+    if (fnSnapshot !== lastFunctions) {
+      showFunctions(functions.data);
+      lastFunctions = fnSnapshot;
+    }
+    if (selected) {
+      const run = await api(path(selected));
+      if (rev !== revision) return;
+      const snapshot = JSON.stringify(run);
+      if (lastDetail !== snapshot) {
+        await showDetail(run,rev);
+        if (rev === revision) lastDetail = snapshot;
+      }
+    }
+    if (rev !== revision) return;
+    $('error').textContent = '';
+    $('live').textContent = '● Live';
+    $('live').className = 'ok';
+  } catch (e) {
+    if (rev !== revision) return;
+    $('error').textContent = e.message;
+    $('live').textContent = 'Updates paused';
+    $('live').className = '';
+  } finally { if (rev === revision) loading = false; }
 }
-async function syncApp() {
-  const url = document.getElementById('syncUrl').value.trim();
-  if (!url) return;
-  await fetch('/api/v1/apps/sync', { method: 'POST', headers: authHeaders({'content-type':'application/json'}), body: JSON.stringify({ url }) });
+function submit(id, fn) {
+  $(id).onsubmit = e => { e.preventDefault(); fn(); };
+}
+submit('filters',()=>{
+  filters = new URLSearchParams(new FormData($('filters')));
+  cursors = [''];
+  refresh();
+});
+$('older').onclick = ()=>{ if(next && !loading) { cursors.push(next); refresh(); } };
+$('newer').onclick = ()=>{ if(!loading) { cursors.pop(); refresh(); } };
+submit('sync',()=>mutate('/api/v1/apps/sync',{url:$('url').value.trim()},'App synced'));
+submit('emit',()=>{
+  try { mutate('/e/local',{name:$('name').value.trim(),data:JSON.parse($('data').value||'{}')},'Test event sent'); }
+  catch { $('notice').textContent = 'Enter valid JSON for event data.'; }
+});
+$('authModal').oncancel = e=>e.preventDefault();
+submit('login',()=>{
+  token = $('token').value.trim();
+  $('token').value = '';
+  refresh();
+});
+$('logout').onclick = ()=>{ sessionStorage.removeItem('vein_admin_token'); location.reload(); };
+function setKey(value) {
+  key = value;
+  $('unlock').textContent = key?'Lock payloads':'Decrypt payloads';
+  lastDetail = undefined;
+  if (selected) $('detail').replaceChildren(el('p','Loading run…'));
   refresh();
 }
-async function sendEvent() {
-  const name = document.getElementById('evName').value.trim();
-  const data = JSON.parse(document.getElementById('evData').value || '{}');
-  await fetch('/e/local', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ name, data }) });
-  setTimeout(refresh, 200);
-}
+$('unlock').onclick = ()=>key?setKey(null):$('keys').showModal();
+$('close').onclick = ()=>$('keys').close();
+$('keys').onclose = ()=>{ $('key').value = ''; $('keyError').textContent = ''; };
+submit('keyForm',async ()=>{
+  const s = $('key').value.trim();
+  $('key').value = '';
+  try {
+    if (!crypto.subtle) throw Error();
+    const raw = /^[a-f0-9]{64}$/i.test(s)?Uint8Array.from(s.match(/../g),n=>parseInt(n,16)):bytes(s);
+    if (raw.length !== 32) throw Error();
+    const imported = await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt']);
+    $('keys').close();
+    setKey(imported);
+  } catch { $('keyError').textContent = 'Use a 32-byte key on localhost or HTTPS.'; }
+});
+$('refresh').onclick = refresh;
 refresh();
-setInterval(refresh, 2000);
+setInterval(()=>{ if (!document.hidden && !loading && !busy && !$('authModal').open) refresh(); },3000);
 </script>
 </body>
 </html>"#
