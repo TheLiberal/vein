@@ -1,4 +1,5 @@
 import { Ops } from "./ops";
+import { createOpsAuth } from "./ops-auth";
 import { tenantProxy } from "./proxy";
 import { snapshotLimit, Plans, replica, seal, open, region } from "./plans";
 import { Alerts } from "./alerts";
@@ -161,12 +162,29 @@ const dedicated =
     service.root,
     service.signer,
   ].includes(admin!);
+const opsDbUrl = dev ? process.env.LOCAL_DATABASE_URL : env("DATABASE_URL");
+const opsOrigin = dev ? "http://127.0.0.1:4317" : "https://app.vein.run";
+const opsAuth = opsDbUrl
+  ? createOpsAuth({
+      databaseUrl: opsDbUrl,
+      secret: service.derive("cloud:ops:better-auth:v1"),
+      baseURL: dev
+        ? "http://127.0.0.1:4317"
+        : (process.env.OPS_AUTH_URL ?? "https://vein-cloud-control.fly.dev"),
+      origin: opsOrigin,
+      dev,
+      allowlistEmails: process.env.OPS_ADMIN_EMAILS,
+    })
+  : undefined;
+if (dev && opsAuth) await opsAuth.seedLocalOperator();
+
 const ops = new Ops({
   db,
   voters,
   hosts: service.hosts,
   machines,
   auth,
+  opsAuth,
   token: dedicated ? admin : undefined,
   emails: process.env.OPS_ADMIN_EMAILS,
 });
@@ -781,6 +799,7 @@ Bun.serve({
     }
     for (const [k, v] of Object.entries({
       "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Credentials": "true",
       "Access-Control-Allow-Headers": "Authorization, Content-Type",
       "Access-Control-Allow-Methods": "GET, POST",
       "Access-Control-Expose-Headers": "X-Next-Cursor",

@@ -1,5 +1,6 @@
 import type { DB } from "./db";
 import type { Auth } from "./auth";
+import type { OpsAuth } from "./ops-auth";
 import { isId } from "./service";
 import {
   Counters,
@@ -19,6 +20,7 @@ type Config = {
   hosts: Record<string, string>;
   machines: Map<string, string>;
   auth: Pick<Auth, "session">;
+  opsAuth?: OpsAuth;
   token?: string;
   emails?: string;
   request?: typeof fetch;
@@ -133,20 +135,64 @@ export class Ops {
     return !!user && this.emails.has(user.email.toLowerCase());
   }
   async handle(req: Request) {
-    const { token } = this.config;
-    const deny = (status: number) =>
-      new Response(null, { status, headers: { "cache-control": "no-store" } });
-    const configured = token && /^\S{32,}$/.test(token);
-    if (!configured && !this.emails.size) return deny(503);
-    const bearer = /^Bearer (\S+)$/.exec(
-      req.headers.get("authorization") ?? "",
-    )?.[1];
-    if (!bearer) return deny(403);
-    if (!configured || !equal(bearer, token)) {
-      if (!(await this.hasSession(bearer))) return deny(403);
-    }
-    if (req.method !== "GET") return deny(405);
     const url = new URL(req.url);
+    const { token, opsAuth } = this.config;
+    const deny = (status: number, body?: Record<string, unknown>) =>
+      body
+        ? Response.json(body, { status, headers: { "cache-control": "no-store" } })
+        : new Response(null, { status, headers: { "cache-control": "no-store" } });
+
+    if (url.pathname.startsWith("/ops/auth")) {
+      if (!opsAuth) return deny(503);
+      return opsAuth.handler(req);
+    }
+
+    if (url.pathname === "/ops/me") {
+      if (req.method !== "GET") return deny(405);
+      if (!opsAuth) return deny(503);
+      const check = await opsAuth.verify(req);
+      if (check.ok) {
+        return Response.json(
+          { authenticated: true, mfaRequired: false, user: check.user },
+          { headers: { "cache-control": "no-store" } },
+        );
+      }
+      if (check.code === "MFA_REQUIRED") {
+        return Response.json(
+          { authenticated: true, mfaRequired: true, user: check.user },
+          { headers: { "cache-control": "no-store" } },
+        );
+      }
+      return Response.json(
+        { authenticated: false, mfaRequired: false, code: check.code },
+        { status: check.status, headers: { "cache-control": "no-store" } },
+      );
+    }
+
+    const configured = token && /^\S{32,}$/.test(token);
+    if (!configured && !this.emails.size && !opsAuth) return deny(503);
+
+    let authorized = false;
+    if (opsAuth) {
+      const check = await opsAuth.verify(req);
+      if (check.ok) {
+        authorized = true;
+      } else if (check.code === "MFA_REQUIRED") {
+        return deny(403, { code: "MFA_REQUIRED" });
+      }
+    }
+
+    if (!authorized) {
+      const bearer = /^Bearer (\S+)$/.exec(
+        req.headers.get("authorization") ?? "",
+      )?.[1];
+      if (!bearer) return deny(403);
+      if (!configured || !equal(bearer, token)) {
+        if (!(await this.hasSession(bearer))) return deny(403);
+      }
+    }
+
+    if (req.method !== "GET") return deny(405);
     const json = (data: unknown) =>
       Response.json(data, { headers: { "cache-control": "no-store" } });
     switch (url.pathname) {

@@ -16,6 +16,7 @@ const MIGRATIONS = [
   "/004_envs_webhooks.sql",
   "/005_billing_alerts.sql",
   "/006_scoped_keys.sql",
+  "/007_ops_better_auth.sql",
 ];
 
 export async function local(): Promise<DB> {
@@ -48,6 +49,10 @@ export async function localPostgres(url: string): Promise<DB> {
     for (const file of MIGRATIONS) {
       await db.unsafe(await Bun.file(import.meta.dir + file).text());
     }
+  } else {
+    await db.unsafe(
+      await Bun.file(import.meta.dir + "/007_ops_better_auth.sql").text(),
+    );
   }
   const run =
     (sql: Pick<typeof db, "unsafe">): Query =>

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   Activity,
@@ -6,15 +6,19 @@ import {
   ArrowLeft,
   ChevronRight,
   Database,
+  Fingerprint,
+  KeyRound,
   LogOut,
   Pause,
   Play,
   RefreshCw,
   Server,
   ShieldCheck,
+  Smartphone,
   Terminal,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +28,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input, Label } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import {
@@ -34,8 +45,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { ApiError, CONTROL_BASE } from "@/lib/api";
-import { useCloud } from "@/lib/cloud-context";
+import { ApiError, CONTROL_BASE, isLocalMode } from "@/lib/api";
+import { opsAuthClient } from "@/lib/ops-auth-client";
 import type {
   LogLine,
   Overview,
@@ -43,7 +54,18 @@ import type {
   Runtime,
 } from "../../../control-plane/ops-types";
 
-const storage = "vein-ops-token";
+interface OpsMe {
+  authenticated: boolean;
+  mfaRequired: boolean;
+  user?: {
+    id: string;
+    email: string;
+    name: string;
+    twoFactorEnabled: boolean;
+    passkeyCount: number;
+  };
+}
+
 const date = (t?: string | number | null) =>
   t ? new Date(t).toLocaleString() : "—";
 const duration = (n?: number | null) =>
@@ -67,38 +89,56 @@ const bytes = (n?: number | null) =>
 const options = (values: string[]) =>
   values.map((value) => ({ value, label: value }));
 
-async function read<T>(
-  path: string,
-  token: string,
-  signal: AbortSignal,
-): Promise<T> {
+async function readOps<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(CONTROL_BASE + "/ops/" + path, {
-    headers: { Authorization: "Bearer " + token },
+    credentials: "include",
     redirect: "error",
     cache: "no-store",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(10000)])
+      : AbortSignal.timeout(10000),
   });
-  if (!res.ok)
+  if (!res.ok) {
     throw new ApiError(
       res.status,
       res.status === 503 ? "Operator service unavailable." : "Access denied.",
     );
+  }
   return res.json();
 }
 
 export default function Operations() {
-  const { token, isSessionToken, logout } = useCloud();
-  const [credential, setCredential] = useState(() =>
-    isSessionToken ? "" : (sessionStorage.getItem(storage) ?? ""),
-  );
-  const [denied, setDenied] = useState("");
-  const session = !credential && isSessionToken && !denied;
-  const key = session ? token : credential;
-  const [attempt, setAttempt] = useState(0);
-  function reset(message: string) {
-    sessionStorage.removeItem(storage);
-    setCredential("");
-    setDenied(message);
+  const queryClient = useQueryClient();
+  const [mfaDialogOpen, setMfaDialogOpen] = useState(false);
+
+  const meQuery = useQuery<OpsMe>({
+    queryKey: ["ops-me"],
+    queryFn: async () => {
+      const res = await fetch(CONTROL_BASE + "/ops/me", {
+        credentials: "include",
+        cache: "no-store",
+      });
+      if (res.status === 401 || res.status === 403) {
+        return { authenticated: false, mfaRequired: false };
+      }
+      if (!res.ok) throw new ApiError(res.status, "Operator auth unavailable.");
+      return res.json();
+    },
+    retry: false,
+  });
+
+  const me = meQuery.data;
+
+  async function refreshSession() {
+    await queryClient.invalidateQueries({ queryKey: ["ops-me"] });
+  }
+
+  async function signOut() {
+    await opsAuthClient.signOut();
+    queryClient.removeQueries({ queryKey: ["fleet"] });
+    queryClient.removeQueries({ queryKey: ["logs"] });
+    await refreshSession();
+    toast.info("Signed out of internal operations.");
   }
 
   return (
@@ -121,109 +161,473 @@ export default function Operations() {
             </Badge>
           </div>
 
-          <Link to="/">
-            <Button variant="ghost" size="xs">
-              <ArrowLeft className="size-3.5" />
-              Customer console
-            </Button>
-          </Link>
+          <div className="flex items-center gap-2">
+            {me?.authenticated && !me.mfaRequired && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => setMfaDialogOpen(true)}
+              >
+                <Fingerprint className="size-3.5 text-primary" />
+                MFA &amp; Passkeys
+              </Button>
+            )}
+            <Link to="/">
+              <Button variant="ghost" size="xs">
+                <ArrowLeft className="size-3.5" />
+                Customer console
+              </Button>
+            </Link>
+          </div>
         </div>
       </header>
 
       <main className="mx-auto w-full max-w-[1520px] flex-1 space-y-6 px-4 py-6 sm:px-8 sm:py-8">
-        {key ? (
-          <Dashboard
-            key={attempt}
-            token={key}
-            session={session}
-            reset={reset}
-            signOut={() => {
-              reset("Signed out.");
-              if (session) void logout();
-            }}
+        {meQuery.isLoading ? (
+          <div className="py-20 text-center text-sm text-muted-foreground">
+            Verifying operator session…
+          </div>
+        ) : !me?.authenticated ? (
+          <OperatorSignIn onAuthenticated={refreshSession} />
+        ) : me.mfaRequired && me.user ? (
+          <MandatoryMfaSetup
+            user={me.user}
+            onCompleted={refreshSession}
+            onSignOut={signOut}
           />
         ) : (
-          <div className="mx-auto mt-[10vh] max-w-md space-y-6">
-            <div className="flex flex-col items-center text-center gap-3">
-              <div className="flex size-12 items-center justify-center rounded-2xl bg-gradient-to-b from-primary/25 to-primary/10 border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_6px_20px_-4px_rgba(225,29,72,0.45)]">
-                <ShieldCheck className="size-6 text-rose-300" />
-              </div>
-              <div>
-                <h1 className="text-2xl font-semibold tracking-tight">
-                  Fleet access
-                </h1>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  Use your operator token to inspect fleet health, quorum
-                  voters, and live logs.
-                </p>
-              </div>
-            </div>
-
-            <Card className="p-6 space-y-5">
-              {denied && (
-                <div
-                  role="alert"
-                  className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
-                >
-                  <AlertTriangle className="size-3.5 shrink-0" />
-                  {denied}
-                </div>
-              )}
-              <form
-                className="space-y-4"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const value = String(
-                    new FormData(e.currentTarget).get("key"),
-                  ).trim();
-                  if (value) {
-                    setAttempt((a) => a + 1);
-                    setCredential(value);
-                  }
-                }}
-              >
-                <div className="space-y-1.5">
-                  <Label htmlFor="ops-key">Operator token</Label>
-                  <Input
-                    id="ops-key"
-                    name="key"
-                    type="password"
-                    autoComplete="off"
-                    placeholder="Paste OPERATOR_TOKEN"
-                    required
-                  />
-                </div>
-                <Button type="submit" className="w-full">
-                  View fleet
-                  <ChevronRight className="size-4" />
-                </Button>
-              </form>
-              <div className="pt-1 text-center">
-                <Link
-                  to="/"
-                  className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-                >
-                  Return to console
-                </Link>
-              </div>
-            </Card>
-          </div>
+          <Dashboard
+            userEmail={me.user?.email}
+            signOut={signOut}
+            onUnauthorized={refreshSession}
+          />
         )}
       </main>
+
+      {me?.user && (
+        <Dialog open={mfaDialogOpen} onOpenChange={setMfaDialogOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Operator MFA &amp; Passkeys</DialogTitle>
+              <DialogDescription>
+                Signed in as <code>{me.user.email}</code> ·{" "}
+                {me.user.passkeyCount} passkey
+                {me.user.passkeyCount === 1 ? "" : "s"} ·{" "}
+                {me.user.twoFactorEnabled ? "TOTP enabled" : "TOTP not set"}
+              </DialogDescription>
+            </DialogHeader>
+            <MfaEnrollmentControls
+              onEnrolled={async () => {
+                await refreshSession();
+                setMfaDialogOpen(false);
+              }}
+            />
+          </DialogContent>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
+function OperatorSignIn({
+  onAuthenticated,
+}: {
+  onAuthenticated: () => Promise<void>;
+}) {
+  const [email, setEmail] = useState(isLocalMode ? "admin@vein.run" : "");
+  const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [needsTotp, setNeedsTotp] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function onPasswordSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const res = await opsAuthClient.signIn.email({
+        email: email.trim(),
+        password,
+      });
+      if (res.error) {
+        setError(res.error.message ?? "Invalid operator credentials.");
+        return;
+      }
+      if ((res.data as { twoFactorRedirect?: boolean } | null)?.twoFactorRedirect) {
+        setNeedsTotp(true);
+        return;
+      }
+      await onAuthenticated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sign-in failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onVerifyTotp(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const res = await opsAuthClient.twoFactor.verifyTotp({
+        code: totpCode.trim(),
+      });
+      if (res.error) {
+        setError(res.error.message ?? "Invalid authenticator code.");
+        return;
+      }
+      await onAuthenticated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Verification failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onPasskeySignIn() {
+    setError("");
+    setBusy(true);
+    try {
+      const res = await opsAuthClient.signIn.passkey();
+      if (res?.error) {
+        setError(res.error.message ?? "Passkey sign-in failed.");
+        return;
+      }
+      await onAuthenticated();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Passkey assertion cancelled.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mx-auto mt-[8vh] max-w-md space-y-6">
+      <div className="flex flex-col items-center text-center gap-3">
+        <div className="flex size-12 items-center justify-center rounded-2xl bg-gradient-to-b from-primary/25 to-primary/10 border border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2),0_6px_20px_-4px_rgba(225,29,72,0.45)]">
+          <ShieldCheck className="size-6 text-rose-300" />
+        </div>
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Operator sign in
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Invite-only fleet access with mandatory MFA &amp; passkeys.
+          </p>
+        </div>
+      </div>
+
+      <Card className="p-6 space-y-5">
+        {error && (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+          >
+            <AlertTriangle className="size-3.5 shrink-0" />
+            {error}
+          </div>
+        )}
+
+        {needsTotp ? (
+          <form onSubmit={onVerifyTotp} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="ops-totp">Authenticator code</Label>
+              <Input
+                id="ops-totp"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="6-digit code"
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                required
+              />
+            </div>
+            <Button type="submit" className="w-full" disabled={busy}>
+              Verify &amp; continue
+            </Button>
+          </form>
+        ) : (
+          <>
+            <Button
+              type="button"
+              className="w-full"
+              onClick={onPasskeySignIn}
+              disabled={busy}
+            >
+              <Fingerprint className="size-4" />
+              Sign in with Passkey
+            </Button>
+
+            <div className="relative flex items-center py-0.5">
+              <div className="flex-1 border-t border-border" />
+              <span className="px-3 text-[11px] uppercase tracking-wider text-muted-foreground">
+                or operator credentials
+              </span>
+              <div className="flex-1 border-t border-border" />
+            </div>
+
+            <form onSubmit={onPasswordSubmit} className="space-y-3.5">
+              <div className="space-y-1.5">
+                <Label htmlFor="ops-email">Operator email</Label>
+                <Input
+                  id="ops-email"
+                  type="email"
+                  autoComplete="username webauthn"
+                  placeholder="you@vein.run"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="ops-password">Password</Label>
+                <Input
+                  id="ops-password"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="••••••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                />
+              </div>
+              <Button
+                type="submit"
+                variant="outline"
+                className="w-full"
+                disabled={busy}
+              >
+                Continue
+                <ChevronRight className="size-4" />
+              </Button>
+            </form>
+          </>
+        )}
+
+        <div className="surface-well rounded-lg px-3 py-2 text-[11px] text-muted-foreground">
+          Public signups are disabled. Accounts are provisioned exclusively via
+          the operator allowlist.
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function MandatoryMfaSetup({
+  user,
+  onCompleted,
+  onSignOut,
+}: {
+  user: NonNullable<OpsMe["user"]>;
+  onCompleted: () => Promise<void>;
+  onSignOut: () => Promise<void>;
+}) {
+  return (
+    <div className="mx-auto mt-[6vh] max-w-lg space-y-6">
+      <div className="flex flex-col items-center text-center gap-3">
+        <div className="flex size-12 items-center justify-center rounded-2xl bg-gradient-to-b from-amber-500/25 to-primary/15 border border-amber-500/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]">
+          <KeyRound className="size-6 text-amber-300" />
+        </div>
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Enroll MFA to access fleet
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Signed in as <code className="text-foreground">{user.email}</code>.
+            Register a passkey or authenticator app before viewing production
+            telemetry.
+          </p>
+        </div>
+      </div>
+
+      <Card className="p-6 space-y-5">
+        <MfaEnrollmentControls onEnrolled={onCompleted} />
+        <div className="pt-2 border-t border-border flex justify-end">
+          <Button variant="ghost" size="xs" onClick={() => void onSignOut()}>
+            <LogOut className="size-3.5" />
+            Sign out
+          </Button>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function MfaEnrollmentControls({
+  onEnrolled,
+}: {
+  onEnrolled: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [totpPassword, setTotpPassword] = useState("");
+  const [totpUri, setTotpUri] = useState<string | null>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [error, setError] = useState("");
+
+  async function onAddPasskey() {
+    setError("");
+    setBusy(true);
+    try {
+      const res = await opsAuthClient.passkey.addPasskey({
+        name: "Operator Passkey",
+      });
+      if (res?.error) {
+        setError(res.error.message ?? "Could not register passkey.");
+        return;
+      }
+      toast.success("Passkey registered.");
+      await onEnrolled();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Passkey registration cancelled.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onStartTotp(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const res = await opsAuthClient.twoFactor.enable({
+        password: totpPassword,
+      });
+      if (res.error) {
+        setError(res.error.message ?? "Could not enable TOTP.");
+        return;
+      }
+      setTotpUri(
+        res.data && "totpURI" in res.data ? res.data.totpURI : null,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to start TOTP.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onConfirmTotp(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      const res = await opsAuthClient.twoFactor.verifyTotp({
+        code: totpCode.trim(),
+      });
+      if (res.error) {
+        setError(res.error.message ?? "Invalid 6-digit code.");
+        return;
+      }
+      toast.success("Authenticator app enabled.");
+      await onEnrolled();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Verification failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+        >
+          <AlertTriangle className="size-3.5 shrink-0" />
+          {error}
+        </div>
+      )}
+
+      {/* Option 1: Passkey */}
+      <div className="space-y-2.5">
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <Fingerprint className="size-4 text-primary" />
+          Passkey (Recommended)
+        </div>
+        <p className="text-xs text-muted-foreground">
+          Use Touch ID, Face ID, or a hardware security key for passwordless,
+          phishing-resistant access.
+        </p>
+        <Button
+          type="button"
+          className="w-full"
+          onClick={onAddPasskey}
+          disabled={busy}
+        >
+          <Fingerprint className="size-4" />
+          Register Passkey
+        </Button>
+      </div>
+
+      <div className="relative flex items-center">
+        <div className="flex-1 border-t border-border" />
+        <span className="px-3 text-[11px] uppercase tracking-wider text-muted-foreground">
+          or
+        </span>
+        <div className="flex-1 border-t border-border" />
+      </div>
+
+      {/* Option 2: TOTP Authenticator */}
+      <div className="space-y-3">
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <Smartphone className="size-4 text-primary" />
+          Authenticator app (TOTP)
+        </div>
+        {!totpUri ? (
+          <form onSubmit={onStartTotp} className="space-y-2.5">
+            <Input
+              type="password"
+              placeholder="Confirm operator password"
+              value={totpPassword}
+              onChange={(e) => setTotpPassword(e.target.value)}
+              required
+            />
+            <Button
+              type="submit"
+              variant="outline"
+              className="w-full"
+              disabled={busy || !totpPassword}
+            >
+              Generate TOTP secret
+            </Button>
+          </form>
+        ) : (
+          <form onSubmit={onConfirmTotp} className="space-y-3">
+            <div className="surface-well rounded-lg p-3 text-[11px] font-mono break-all select-all">
+              {totpUri}
+            </div>
+            <Input
+              inputMode="numeric"
+              placeholder="Enter 6-digit code from app"
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value)}
+              required
+            />
+            <Button type="submit" className="w-full" disabled={busy}>
+              Verify &amp; enable TOTP
+            </Button>
+          </form>
+        )}
+      </div>
     </div>
   );
 }
 
 function Dashboard({
-  token,
-  session,
-  reset,
+  userEmail,
   signOut,
+  onUnauthorized,
 }: {
-  token: string;
-  session: boolean;
-  reset: (message: string) => void;
-  signOut: () => void;
+  userEmail?: string;
+  signOut: () => Promise<void>;
+  onUnauthorized: () => Promise<void>;
 }) {
   const [id] = useState(() => crypto.randomUUID());
   const [interval, setIntervalValue] = useState("5");
@@ -253,23 +657,22 @@ function Dashboard({
     queryKey: ["fleet", id],
     queryFn: async ({ signal }) =>
       Promise.all([
-        read<Overview>("overview", token, signal),
-        read<Pool[]>("hosts", token, signal),
+        readOps<Overview>("overview", signal),
+        readOps<Pool[]>("hosts", signal),
       ]),
   });
   const logs = useQuery({
     ...common,
     queryKey: ["logs", id, search],
     enabled: !!fleet.data && !paused,
-    queryFn: ({ signal }) => read<LogLine[]>("logs?" + search, token, signal),
+    queryFn: ({ signal }) => readOps<LogLine[]>("logs?" + search, signal),
   });
   const denied = [fleet.error, logs.error].find(
     (e) => e instanceof ApiError && [401, 403, 503].includes(e.status),
   );
   useEffect(() => {
-    if (denied) reset(denied.message);
-    else if (fleet.data && !session) sessionStorage.setItem(storage, token);
-  }, [denied, fleet.data, session, token, reset]);
+    if (denied) void onUnauthorized();
+  }, [denied, onUnauthorized]);
   if (denied) return null;
 
   return (
@@ -280,6 +683,7 @@ function Dashboard({
             Fleet overview
           </h1>
           <p className="mt-0.5 text-xs text-muted-foreground font-mono">
+            {userEmail ? `${userEmail} · ` : ""}
             {fleet.data
               ? "Updated " + date(fleet.dataUpdatedAt)
               : fleet.isFetching
@@ -313,7 +717,7 @@ function Dashboard({
             />
             Refresh
           </Button>
-          <Button variant="ghost" size="sm" onClick={signOut}>
+          <Button variant="ghost" size="sm" onClick={() => void signOut()}>
             <LogOut className="size-3.5" />
             Sign out
           </Button>
@@ -629,9 +1033,7 @@ export function Fleet({
 
   return (
     <>
-      {/* 3-Column Tactile Crimson Bento (matching OpenCode / Vein Cloud Overview) */}
       <section className="grid gap-4 lg:grid-cols-3">
-        {/* Card 1: Fleet health & pool capacity */}
         <Card className="surface-raised-hover flex flex-col justify-between">
           <CardHeader className="pb-3">
             <div className="flex items-start justify-between">
@@ -695,7 +1097,6 @@ export function Fleet({
           </CardContent>
         </Card>
 
-        {/* Card 2: Quorum & Litestream durability */}
         <Card className="surface-raised-hover flex flex-col justify-between">
           <CardHeader className="pb-3">
             <div className="flex items-start justify-between">
@@ -749,7 +1150,6 @@ export function Fleet({
           </CardContent>
         </Card>
 
-        {/* Card 3: Traffic & reliability */}
         <Card className="surface-raised-hover flex flex-col justify-between">
           <CardHeader className="pb-3">
             <div className="flex items-start justify-between">
@@ -798,7 +1198,6 @@ export function Fleet({
         </Card>
       </section>
 
-      {/* Pool hosts table */}
       <Card className="overflow-hidden">
         <div className="flex items-center justify-between p-4">
           <h2 className="text-sm font-semibold tracking-tight">Pool hosts</h2>
@@ -821,7 +1220,6 @@ export function Fleet({
         />
       </Card>
 
-      {/* Quorum, leases & cells table */}
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center gap-2.5 p-4">
           <h2 className="mr-auto text-sm font-semibold tracking-tight">
@@ -856,7 +1254,6 @@ export function Fleet({
         </div>
       </Card>
 
-      {/* Collapsible failover & audit history */}
       <Card className="p-4">
         <details className="text-sm">
           <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
