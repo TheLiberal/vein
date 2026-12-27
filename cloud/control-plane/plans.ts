@@ -448,3 +448,25 @@ export class Plans {
     });
   }
 }
+
+// Decimal bytes, matching the customer-facing storage units.
+export function snapshotLimit(
+  tier: string,
+  enterprise = process.env.VEIN_ENTERPRISE_IMPORT_BYTES,
+) {
+  switch (tier) {
+    case "free":
+      return 500_000_000;
+    case "prepaid":
+      return 5_000_000_000;
+    case "pro":
+      return 25_000_000_000;
+    case "enterprise": {
+      const bytes = Number(enterprise ?? 100_000_000_000);
+      requireThat(Number.isSafeInteger(bytes) && bytes > 0, 503);
+      return bytes;
+    }
+    default:
+      throw new Response(null, { status: 403 });
+  }
+}

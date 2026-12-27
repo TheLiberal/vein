@@ -12,14 +12,12 @@ import { SignInView } from "@/components/sign-in";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useCloud } from "@/lib/cloud-context";
-import { BillingPage } from "@/pages/billing";
-import { DlqPage } from "@/pages/dlq";
 import { EventsPage } from "@/pages/events";
 import { FunctionsPage } from "@/pages/functions";
-import { KeysPage } from "@/pages/keys";
 import { OverviewPage } from "@/pages/overview";
 import { QuickstartPage } from "@/pages/quickstart";
 import { RunsPage } from "@/pages/runs";
+import { SettingsPage } from "@/pages/settings";
 
 function RootLayout() {
   const { isAuthenticated, overviewLoading, overview } = useCloud();
@@ -136,19 +134,25 @@ const functionsRoute = createRoute({
 const dlqRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/dlq",
-  component: DlqPage,
+  component: () => <RunsPage initialTab="dlq" />,
+});
+
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings",
+  component: () => <SettingsPage initialTab="keys" />,
 });
 
 const keysRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/keys",
-  component: KeysPage,
+  component: () => <SettingsPage initialTab="keys" />,
 });
 
 const billingRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/billing",
-  component: BillingPage,
+  component: () => <SettingsPage initialTab="billing" />,
 });
 
 const quickstartRoute = createRoute({
@@ -169,6 +173,7 @@ const routeTree = rootRoute.addChildren([
   eventsRoute,
   functionsRoute,
   dlqRoute,
+  settingsRoute,
   keysRoute,
   billingRoute,
   quickstartRoute,

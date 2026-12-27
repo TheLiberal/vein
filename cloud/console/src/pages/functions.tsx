@@ -58,7 +58,7 @@ export function FunctionsPage() {
     return (
       <Card className="border-dashed">
         <CardContent className="py-12 text-center text-sm text-muted-foreground">
-          Create a tenant in Overview first.
+          Create an app in Overview first.
         </CardContent>
       </Card>
     );

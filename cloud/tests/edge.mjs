@@ -10,6 +10,8 @@ let offline = false,
   keys = [await digest(key)],
   version = 1;
 const received = [];
+const readerKey = "vein_ro_" + tenant + "_" + "a".repeat(43);
+const writerKey = "vein_rw_" + tenant + "_" + "b".repeat(43);
 const mf = new Miniflare({
   modules: true,
   scriptPath: "dist/worker.js",
@@ -27,11 +29,33 @@ const mf = new Miniflare({
       assert.equal(body.id, tenant);
       if (body.scope === "read" && body.token === "reader")
         return Response.json({ origin: "https://host.test", epoch, grant: "cell-read" });
+      if (body.importing) {
+        assert.equal(body.scope,"owner");
+        assert.equal(body.bytes,3);
+        assert.equal(body.operation,tenant);
+        assert.equal(body.replace,true);
+        if(body.action==="prepare")return Response.json({tenant,limit:500000000});
+        assert.equal(body.action,"import");
+        return Response.json({origin:"https://host.test",epoch,grant:"cell-owner"});
+      }
+      if (body.token === readerKey) {
+        assert.equal(body.scope, "read");
+        if (body.inventory === "webhooks")
+          return Response.json({origin:"https://host.test",epoch,grant:"legacy-grant"});
+        assert.equal(body.inventory, "envs");
+        return Response.json({data:[{cell:tenant}]});
+      }
       assert.equal(body.scope, "write");
-      if (body.token !== "writer") return new Response(null, { status: 403 });
+      if (body.token !== "writer" && body.token !== writerKey) return new Response(null, { status: 403 });
       return Response.json({ origin: "https://host.test", epoch, grant: "cell-write" });
     }
     if (new URL(req.url).pathname.startsWith("/manage/")) {
+      if(new URL(req.url).pathname.endsWith("/snapshot/import")){
+        assert.equal(req.headers.get("authorization"),"Bearer cell-owner");
+        assert.equal(req.headers.get("x-vein-sha256"),await digest("abc"));
+        assert.equal(await req.text(),"abc");
+        return Response.json({offset:3},{status:202});
+      }
       assert.equal(req.headers.get("authorization"), req.method === "GET" ? "Bearer cell-read" : "Bearer cell-write");
       assert.equal(req.headers.get("x-vein-tenant-id"), tenant);
       assert.equal(req.headers.get("x-vein-cell-epoch"), String(epoch));
@@ -93,6 +117,22 @@ try {
     });
     assert.deepEqual(await response.json(), { path: "/manage/" + tenant + path });
   }
+  for(const action of ["prepare","import"]){
+    const req = await mf.dispatchFetch("https://api.vein.run/v1/snapshot/"+action+"?operation="+tenant+"&bytes=3&replace=true&offset=0",{
+      method:"POST",headers:{authorization:"Bearer owner","x-vein-tenant-id":tenant,"x-vein-sha256":await digest("abc")},
+      body:action==="import"?"abc":undefined,
+    });
+    assert.deepEqual(await req.json(),action==="import"?{offset:3}:{tenant,limit:500000000});
+  }
+  const inventory = await mf.dispatchFetch("https://api.vein.run/v1/envs", {
+    headers:{authorization:"Bearer " + readerKey},
+  });
+  assert.deepEqual(await inventory.json(), {data:[{cell:tenant}]});
+  const legacy = await mf.dispatchFetch("https://api.vein.run/v1/webhooks", {
+    headers:{authorization:"Bearer " + readerKey},
+  });
+  assert.equal(legacy.status,502);
+  assert.equal(await legacy.text(),"");
   for (const path of ["/v1/functions/pause", "/v1/functions/unpause", "/v1/runs/run-1/rewind"]) {
     const body = path.endsWith("rewind") ? { env: "dev", stepId: "s" } : { env: "dev", functionId: "f" };
     const control = (token) => mf.dispatchFetch("https://api.vein.run" + path, {
@@ -101,6 +141,11 @@ try {
       body: JSON.stringify(body),
     });
     assert.equal((await control("reader")).status, 403);
+    assert.equal((await control(readerKey)).status,403);
+    const write = await mf.dispatchFetch("https://api.vein.run" + path, {
+      method:"POST", headers:{authorization:"Bearer " + writerKey}, body:JSON.stringify(body),
+    });
+    assert.deepEqual(await write.json(), {path:"/manage/" + tenant + path,body});
     assert.deepEqual(await (await control("writer")).json(), { path: "/manage/" + tenant + path, body });
   }
   const upgrade = await mf.dispatchFetch(

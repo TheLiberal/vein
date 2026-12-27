@@ -25,6 +25,50 @@ Prebuilt binaries support Linux x64 and arm64 and Apple Silicon macOS. If no bin
 
 ---
 
+## Agent setup and local tests
+
+Put the built `vein` executable on PATH. Run the preview first, then restart your client after installation.
+
+```bash
+vein mcp install --client all --skill --dry-run
+vein mcp install --client codex --skill
+vein test vein.functions.ts --event '{"name":"app/user.created","data":{"email":"test@example.com"}}'
+vein test welcome-user --file vein.functions.ts --event '{"email":"test@example.com"}'
+vein diff RUN_A RUN_B
+vein replay --failed --fn welcome-user --env prod --dry-run
+vein cancel --fn welcome-user --env prod --dry-run
+```
+
+Omit `--client` to detect user configuration directories. Choose `claude`, `cursor`, `codex`, `windsurf` or `all` to create entries explicitly. The installer adds a stdio server running `vein mcp`, preserves unrelated entries and stops on conflicting custom entries. It writes each file atomically. Supply credentials through the client environment. The optional skill provides an investigation workflow. See [the agent reference](/llms-full.txt).
+
+Local tests load the project's installed `@vein-dev/sdk` and execute one exported function through TestEngine. An ID defaults to `vein.functions.ts`. Pass an event envelope or data object. Use a runtime that loads your module (Node with TypeScript support or Bun). Only load trusted code with test credentials. Real handler I/O still runs. Traces include opcodes, memoized steps, sleeps, sent events and errors. Failures exit nonzero.
+
+Diff reports B minus A in milliseconds when both runs have start and end times. It compares triggers, errors, step values and relative order using telemetry then memoized IDs. Previews and ID lists are clipped to fit 8 KiB. Bulk dry runs query the engine with the same filters as execution. Counts may change before execution.
+
+## Tenant credentials and inventory
+
+On an enabled Cloud deployment, an owner can POST `{"scope":"read","tenant":"TENANT_UUID"}` or the same body with `"write"` to the control plane's `/keys/issue`. Optional `expiresAt` is an ISO timestamp. Save the returned key once as `VEIN_API_KEY` in your secret manager. Use `vein status` or `vein mcp` directly. The key selects Cloud and takes precedence over legacy credentials. An explicit local `--url` never receives the key.
+
+Read keys (`vein_ro_`) permit inspection and previews. Write keys (`vein_rw_`) add send, sync, replay, cancel, pause, resume, rewind and other management writes. Both are bound to one tenant. List apps with `vein apps`. Cloud also exposes `vein envs` for the selected cell and `vein webhooks` for its source metadata. Neither returns webhook secrets.
+
+### Import a snapshot
+
+Use owner credentials and a standalone database from `vein pull` or a consistent SQLite backup. The CLI uses temporary local disk equal to the snapshot size. A dry run performs local integrity and schema checks and prints the digest without contacting Cloud. Compare it with a trusted SHA-256.
+
+```bash
+vein push --in copy.db --dry-run
+vein push --in copy.db --sha256 HEX --confirm
+```
+
+By default Cloud provisions a **new paused cell** in the selected tenant's region. This uses a plan slot or a prepaid reservation, including if upload later fails. The source stays live. Save the operation UUID printed before provisioning. Repeat the command with `--operation UUID` to reuse the reservation and continue an interrupted upload while the host retains progress. Uploads expire after 30 minutes of inactivity. A host change can require retransmission.
+
+To inspect the clone, set `VEIN_TENANT_ID` to the returned tenant UUID with your owner token. Check app URLs, signing credentials, pending work and the intended destination before running `vein push --activate --confirm`. Activation enables timers and dispatch. Previously running work is requeued and may repeat side effects.
+
+To overwrite the selected tenant, run `vein push --in copy.db --replace --dry-run` and then `vein push --in copy.db --replace --confirm`. This replaces workflow data, including any events received since the snapshot. Quiesce producers first. The host drains workers, takes a backup, imports the data and checks engine health before resuming automatically. If the health check fails while the host still holds the lease, it restores the prior data and restarts the previous engine. A lost lease stops local recovery to avoid competing writers.
+
+The per-snapshot limits are 500 MB for Free, 5 GB for prepaid, 25 GB for Pro and 100 GB by default for Enterprise. A new clone requires spare plan capacity. Cloud also checks available disk space. These limits apply to Cloud uploads only. Scoped keys cannot import or export.
+
+
 ## Engine compatibility
 
 Bulk replay and function cancellation require the [engine built from this checkout](/docs/self-hosting/deploy#build-a-compatible-engine). The downloaded v0.4.2 engine ignores environment filters on its original bulk routes. The repository CLI and MCP server use separate scoped routes, so these operations return an error on older engines. Do not use legacy clients for bulk changes on shared engines.
@@ -41,6 +85,11 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | `vein pull --out FILE` | Download a verified SQLite snapshot as a tenant owner |
 | `vein runs --snapshot FILE`, `vein inspect RUN_ID --snapshot FILE`, `vein mcp --snapshot FILE` | Inspect a local snapshot without starting workers |
 | `vein mcp [--url http://127.0.0.1:8288]` | Start the 23-tool MCP JSON-RPC 2.0 stdio server |
+| `vein mcp install [--client CLIENT] [--skill] [--dry-run]` | Configure local agent clients |
+| `vein test <fileOrFnId> --event JSON [--file FILE]` | Run an exported function locally |
+| `vein diff <runA> <runB>` | Compare two runs in at most 8 KiB |
+| `vein apps`, `vein envs`, `vein webhooks` | Read app or Cloud cell inventory |
+| `vein push --in FILE [--sha256 HEX] --dry-run` | Validate a portable database. Replace `--dry-run` with `--confirm` to create a paused clone |
 | `vein status [--url URL]` | Print live `/health` JSON counters (`apps`, `functions`, `events`, `runs`) |
 | `vein sync <appUrl> [--url URL]` | Pull-sync an app's `/api/inngest` endpoint (`POST /api/v1/apps/sync`) |
 | `vein send <eventName> [jsonData] [--id ID] [--env ENV]` | Emit an event to `POST /e/{eventKey}` |
@@ -52,8 +101,8 @@ All commands target `VEIN_BASE_URL` → `INNGEST_BASE_URL` → `http://127.0.0.1
 | `vein pause <functionId>` | Hold queued and future dispatch for one function |
 | `vein resume <functionId>` | Restore dispatch and original due times |
 | `vein rewind <runId> --step <stepId>` | Requeue a terminal run from the selected step, inclusive |
-| `vein replay <runId \| --failed [--fn ID]>` | Replay a single run or bulk-replay all `FAILED` runs in the DLQ |
-| `vein cancel <runId \| --fn ID>` | Cancel a single run or bulk-cancel all active runs of a function |
+| `vein replay <runId \| --failed [--fn ID] [--dry-run]>` | Replay a single run or bulk-replay all `FAILED` runs in the DLQ |
+| `vein cancel <runId \| --fn ID [--dry-run]>` | Cancel a single run or bulk-cancel all active runs of a function |
 | `vein events [--limit 25]` | List recently ingested events |
 | `vein init [file]` | Scaffold a starter `vein.functions.ts` durable function |
 | `vein doctor` | Verify engine binary availability and server `/health` connectivity |
@@ -136,7 +185,7 @@ Offline mode requires Node 22.13+ with `node:sqlite`. It exposes **list, search,
 
 Start with `vein_inspect_run({ runId, compact: true })`. Each summary contains `stepId`, `status`, `durationMs` (null when unavailable) and `outputBytes` for the stored result envelope. Continue with `nextStepOffset` as `stepOffset`. MCP summarizes traces above 50 steps or the response budget even if compact mode is omitted. For a single result pass `stepId`. Oversized results return a preview. Use `vein inspect RUN_ID --step STEP_ID` for the complete payload.
 
-The corresponding live endpoints are `GET /v1/runs/{runId}?compact=true`, `GET /v1/runs/{runId}/steps/{stepId}` and `GET /v1/runs/{runId}/logs`. For IDs containing slashes use `GET /v1/runs/{runId}?stepId=...`. The logs endpoint accepts `stepId`, `level` (debug, info, warn or error), `q` for a message or metadata substring, `limit` (default 50, maximum 200) and `cursor`. Pass `nextCursor` with the same filters until null. `total` counts retained matches. `truncated` indicates dropped entries or an MCP page shortened to fit its 24 KiB budget.
+For a log page use `vein_inspect_run({ runId, view: "logs", stepId, level: "warn", search: "retry" })`. The corresponding live endpoints are `GET /v1/runs/{runId}?compact=true`, `GET /v1/runs/{runId}/steps/{stepId}` and `GET /v1/runs/{runId}/logs`. For IDs containing slashes use `GET /v1/runs/{runId}?stepId=...`. The logs endpoint accepts `stepId`, `level` (debug, info, warn or error), `q` for a message or metadata substring, `limit` (default 50, maximum 200) and `cursor`. Pass `nextCursor` with the same filters until null. `total` counts retained matches. `truncated` indicates dropped entries or an MCP page shortened to fit its 24 KiB budget.
 
 The SDK captures function logger calls in a separate response header up to 100 entries or 6 KiB per turn, with messages capped at 4 KiB. Function-level entries have a null step ID. The engine retains the latest 1,000 entries per run until the run is deleted. Common credential fields and authorization headers are redacted in captured logs. Your configured logger still receives the original arguments. Logs are separate from payload encryption, so avoid logging sensitive data.
 
@@ -151,7 +200,7 @@ The SDK captures function logger calls in a separate response header up to 100 e
 | 5 | `vein_send_event` | `name: string` *(required)*, `data?: object`, `id?: string`, `user?: object`, `env?: string` | Emit a durable event to trigger matching functions or wake `step.waitForEvent` runs. |
 | 6 | `vein_list_events` | `name?: string`, `limit?: number` | List recently ingested events (default `limit: 25`) with optional name substring filter. |
 | 7 | `vein_list_runs` | `status?: enum`, `functionId?: string`, `limit?: number` | List runs filtered by status (`QUEUED`, `RUNNING`, `SLEEPING`, `WAITING`, `DEBOUNCING`, `BATCHING`, `COMPLETED`, `FAILED`, `CANCELLED`) or `functionId`. |
-| 8 | `vein_inspect_run` | `runId: string`, `compact?: boolean`, `stepId?: string`, `stepOffset?: number` | Read a trace, a summary page or one step. Large traces automatically use summaries. |
+| 8 | `vein_inspect_run` | `runId: string`, `view?: string`, `stepId?: string`, `compact?: boolean`, `stepOffset?: number`, `level?: string`, `search?: string`, `limit?: number`, `cursor?: string` | Choose `summary`, `step` (requires stepId), `logs` (live only) or `full` (bounded). Omit view for automatic summarization. |
 | 9 | `vein_replay_run` | `runId: string` *(required)* | Replay a single run from attempt 0 with fresh step state (`POST /v1/runs/{id}/replay`). |
 | 10 | `vein_replay_failed` | `functionId?: string`, `env?: string` | Bulk-replay all `FAILED` runs in the Dead-Letter Queue, optionally scoped to one `functionId`. |
 | 11 | `vein_cancel_run` | `runId?: string`, `functionId?: string`, `env?: string` | Cancel a single run by `runId`, OR bulk-cancel all active runs for a `functionId`. |
@@ -166,7 +215,7 @@ The SDK captures function logger calls in a separate response header up to 100 e
 | 20 | `vein_pause_function` | `functionId: string`, `env?: string`, guard | Pause dispatch. |
 | 21 | `vein_resume_function` | `functionId: string`, `env?: string`, guard | Release held runs. |
 | 22 | `vein_rewind_run` | `runId: string`, `stepId: string`, `env?: string`, guard | Re-execute the selected step and subsequent work. |
-| 23 | `vein_run_logs` | `runId: string`, `stepId?: string`, `level?: string`, `search?: string`, `limit?: number`, `cursor?: string` | Read one chronological page of logs. |
+| 23 | `vein_diff_runs` | `runA: string`, `runB: string` | Compare status, duration, trigger, steps and errors within 8 KiB. |
 
 For pause, resume and rewind, the guard requires either `dryRun: true` to show the validated request locally or `confirm: true` to execute. This applies on local engines and Cloud. A preview does not check run eligibility.
 

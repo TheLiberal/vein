@@ -9,6 +9,7 @@ export function GET() {
     "",
     "> Drop-in replacement for Inngest v3. Single ~7 MB Blood + SQLite WAL binary, O(1)-type TypeScript SDK (@vein-dev/sdk), CLI + 23-tool MCP server (@vein-dev/cli), and managed Vein Cloud (https://api.vein.run) with zero-lock-in `vein pull`.",
     "",
+    "- [Agent reference](https://vein.run/llms-full.txt)",
     "## Documentation",
     ...pages.map(
       (p) => `- [${p.data.title}](https://vein.run${p.url}): ${p.data.description ?? ""}`,

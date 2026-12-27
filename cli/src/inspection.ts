@@ -19,7 +19,7 @@ export async function logs(api: string, args: Record<string, any>, signal?: Abor
 
 const budget = 24576;
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "");
-const hint = "Use vein_inspect_run with stepId for one result or vein_run_logs for filtered logs.";
+const hint = "Use vein_inspect_run with stepId for one result or view=logs for filtered logs.";
 
 // Bound the serialized MCP response even against older engines and offline snapshots.
 export function inspect(run: any, args: Record<string, any>) {

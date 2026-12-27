@@ -357,6 +357,61 @@ afterAll(() => {
 });
 
 describe("Vein Blood Engine + TypeScript SDK E2E", () => {
+  test("embedded inspector serves offline assets and manages a run through the admin API", async () => {
+    const response = await fetch(VEIN_URL + "/");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/html");
+    const html = await response.text();
+    expect(html).toContain("Step waterfall");
+    expect(html).toContain("AES-GCM");
+    expect(html).not.toMatch(/<(script|link)\b[^>]*(src|href)=/i);
+    const script = html.match(/<script>([\s\S]+?)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+    expect(() => new Function(script!)).not.toThrow();
+
+    async function api(path: string, body?: object): Promise<any> {
+      const res = await fetch(VEIN_URL + "/v1/" + path, body && {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(200);
+      return res.json();
+    }
+    const functionId = "vein-e2e-child-worker";
+    const registration = async () => (await api("functions")).data.find((f: any) => f.id === functionId);
+    const { env, paused } = await registration();
+    expect(paused).toBe(false);
+    const scope = { env, functionId };
+    await api("functions/pause", scope);
+    try {
+      await vein.send({ name: "test/child-unused", data: { who: "inspector-probe" } });
+      expect(await registration()).toMatchObject({ paused: true, queued: 1, running: 0 });
+      const page = await api("runs?compact=true&query=inspector-probe&status=QUEUED&env=" + encodeURIComponent(env));
+      expect(page.data).toHaveLength(1);
+      const { id } = page.data[0];
+      const run = "runs/" + id;
+      await api(run + "/cancel", {});
+      expect((await api(run)).status).toBe("CANCELLED");
+      await api(run + "/replay", {});
+      expect((await api(run)).status).toBe("QUEUED");
+      await api("functions/unpause", scope);
+      const completed = await waitFor(async () => {
+        const detail = await api(run);
+        return detail.status === "COMPLETED" && detail;
+      });
+      expect(completed.output.greeting).toBe("hello inspector-probe");
+      expect(completed.stepTelemetry.length).toBeGreaterThan(0);
+      const [stepId] = Object.keys(completed.steps);
+      await api("functions/pause", scope);
+      await api(run + "/rewind", { env, stepId });
+      expect(await api(run)).toMatchObject({ status: "QUEUED", steps: {} });
+      expect((await api("runs?query=" + id)).data[0].id).toBe(id);
+      await api(run + "/cancel", {});
+    } finally {
+      await api("functions/unpause", scope);
+    }
+    expect(await registration()).toMatchObject({ paused: false, queued: 0 });
+  });
+
   test("bulk replay retries exhausted parallel steps and preserves their successful sibling", async () => {
     await vein.send({ name: "test/repair", data: {} });
     const read = async (status: string) => {
