@@ -285,6 +285,9 @@ export const baInvitation = pgTable("ba_invitation", {
   role: text("role"),
   status: text("status").notNull().default("pending"),
   expiresAt: timestamp("expiresAt", { withTimezone: true }).notNull(),
+  createdAt: timestamp("createdAt", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
   inviterId: text("inviterId")
     .notNull()
     .references(() => baUser.id, { onDelete: "cascade" }),

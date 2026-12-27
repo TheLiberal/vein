@@ -92,7 +92,10 @@ CREATE TABLE IF NOT EXISTS ba_invitation (
   role text,
   status text NOT NULL DEFAULT 'pending',
   "expiresAt" timestamptz NOT NULL,
+  "createdAt" timestamptz NOT NULL DEFAULT now(),
   "inviterId" text NOT NULL REFERENCES ba_user(id) ON DELETE CASCADE
 );
+
+ALTER TABLE ba_invitation ADD COLUMN IF NOT EXISTS "createdAt" timestamptz NOT NULL DEFAULT now();
 
 CREATE INDEX IF NOT EXISTS ba_invitation_org_idx ON ba_invitation("organizationId");

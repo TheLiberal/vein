@@ -874,7 +874,13 @@ app.all("/ops/*", (c) => ops.handle(c.req.raw));
 
 app.all("*", async (c) => {
   const ip = (c.env as { ip?: string } | undefined)?.ip;
-  return api(c.req.raw, ip);
+  try {
+    return await api(c.req.raw, ip);
+  } catch (err) {
+    if (err instanceof Response) return err;
+    const code = (err as { code?: string })?.code;
+    return new Response(null, { status: code === "23505" ? 409 : 500 });
+  }
 });
 
 Bun.serve({
