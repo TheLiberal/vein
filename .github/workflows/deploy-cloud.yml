@@ -78,7 +78,6 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      WRANGLER_SEND_METRICS: "false"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
@@ -92,9 +91,9 @@ jobs:
           bun install --frozen-lockfile
           bun run build
 
-      - name: Deploy console to Cloudflare Workers
-        working-directory: cloud
+      - name: Deploy console to Cloudflare via cf CLI
+        working-directory: cloud/console
         run: |
           test -n "$CLOUDFLARE_API_TOKEN"
-          bun install --frozen-lockfile
-          bunx wrangler deploy --config console/wrangler.toml
+          bun --cwd .. install --frozen-lockfile
+          ../node_modules/.bin/cf deploy dist --force
