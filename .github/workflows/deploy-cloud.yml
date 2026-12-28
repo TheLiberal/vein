@@ -95,5 +95,5 @@ jobs:
         working-directory: cloud/console
         run: |
           test -n "$CLOUDFLARE_API_TOKEN"
-          bun --cwd .. install --frozen-lockfile
+          (cd .. && bun install --frozen-lockfile)
           ../node_modules/.bin/cf deploy dist --force
